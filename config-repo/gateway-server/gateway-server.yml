@@ -163,6 +163,13 @@ spring:
               predicates:
                 - Path=/api/v1/projects/*/code-quality, /api/v1/projects/*/code-quality/**, /api/v1/projects/*/sonarqube, /api/v1/projects/*/sonarqube/**
 
+            # a8s-security-scanner - Project Security Report Routes (Port 20274)
+            # Placed BEFORE a8s-workspace routes so /api/v1/projects/*/security-report/** goes to security-scanner
+            - id: a8s-project-security-report-route
+              uri: lb://security-scanner
+              predicates:
+                - Path=/api/v1/projects/*/security-report, /api/v1/projects/*/security-report/**
+
             # a8s-workspace - CQRS Command (POST, PUT, DELETE, PATCH -> Port 20261)
             - id: a8s-workspace-command-route
               uri: lb://workspace-command

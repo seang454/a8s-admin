@@ -84,3 +84,7 @@ a8s:
     base-url: ${SONARQUBE_URL:https://sonarqube-production.seang.shop}
     token: ${SONARQUBE_TOKEN:}
     timeout-seconds: ${SONARQUBE_TIMEOUT_SECONDS:15}
+  security-report:
+    base-url: ${DEFECTDOJO_URL:https://defectdojo-production.seang.shop}
+    token: ${DEFECTDOJO_TOKEN:}
+    timeout-seconds: ${DEFECTDOJO_TIMEOUT_SECONDS:15}

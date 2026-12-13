@@ -137,6 +137,55 @@ public class FeatureFlagRegistryService {
                     "Real-time deployment alerts and notification feed",
                     "notification-service",
                     List.of("/api/v1/notifications/**")
+            ),
+            new ModuleDefinition(
+                    "deployments",
+                    "Deployments (CI/CD)",
+                    "Pipeline triggers, builds, rollouts, and redeployments",
+                    "orchestrator-service",
+                    List.of(
+                            "/api/v1/pipelines/**",
+                            "/api/v1/deployments/**"
+                    )
+            ),
+            new ModuleDefinition(
+                    "dbaas",
+                    "Managed Databases",
+                    "Provisioning and managing PostgreSQL, MySQL, MongoDB, and Redis instances",
+                    "dbaas-command",
+                    List.of(
+                            "/api/v1/databases/**",
+                            "/api/v1/dbaas/**"
+                    )
+            ),
+            new ModuleDefinition(
+                    "gitIntegration",
+                    "Git Import & Webhooks",
+                    "GitHub/GitLab repository scanning, branches, and auto-deploy webhooks",
+                    "git-integration-service",
+                    List.of(
+                            "/api/v1/git/**",
+                            "/api/v1/github/**",
+                            "/api/v1/gitlab/**",
+                            "/api/v1/webhooks/**"
+                    )
+            ),
+            new ModuleDefinition(
+                    "clusterProvisioning",
+                    "Cluster Provisioning",
+                    "Automated VM and Kubernetes cluster creation via OpenTofu",
+                    "provisioner-service",
+                    List.of("/api/v1/provisioner/**")
+            ),
+            new ModuleDefinition(
+                    "customDomains",
+                    "Custom Domains & DNS",
+                    "Custom domain bindings, TLS ingress, and Cloudflare DNS sync",
+                    "dns-ingress-service",
+                    List.of(
+                            "/api/v1/dns/**",
+                            "/api/v1/domains/**"
+                    )
             )
     );
 
