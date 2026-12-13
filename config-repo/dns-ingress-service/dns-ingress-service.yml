@@ -60,3 +60,10 @@ axon:
     general: jackson
     events: jackson
     messages: jackson
+
+a8s:
+  cloudflare:
+    api-token: ${CLOUDFLARE_API_TOKEN:}
+    zone-id: ${CLOUDFLARE_ZONE_ID:}
+    base-url: ${CLOUDFLARE_BASE_URL:https://api.cloudflare.com/client/v4}
+    platform-domain: ${PLATFORM_DOMAIN:seang.shop}

@@ -135,6 +135,18 @@ public class WorkspaceBillingFinOpsController {
         return ResponseEntity.ok(finOpsUseCase.checkClusterOrderPaymentStatus(userUuid, md5));
     }
 
+    @PostMapping("/api/v1/billing/cluster-orders/compensate-refund")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<Map<String, Object>> compensateClusterOrderRefund(
+            Principal principal,
+            @RequestBody Map<String, Object> body
+    ) {
+        UUID userUuid = resolveUserUuid(principal);
+        String md5 = body != null && body.get("md5") != null ? String.valueOf(body.get("md5")) : "";
+        String reason = body != null && body.get("reason") != null ? String.valueOf(body.get("reason")) : "Cluster provisioning failed";
+        return ResponseEntity.ok(finOpsUseCase.compensateClusterOrderFailure(userUuid, md5, reason));
+    }
+
     private UUID resolveUserUuid(Principal principal) {
         if (principal == null || principal.getName() == null || principal.getName().isBlank()) {
             return UUID.nameUUIDFromBytes("anonymous-user".getBytes(StandardCharsets.UTF_8));

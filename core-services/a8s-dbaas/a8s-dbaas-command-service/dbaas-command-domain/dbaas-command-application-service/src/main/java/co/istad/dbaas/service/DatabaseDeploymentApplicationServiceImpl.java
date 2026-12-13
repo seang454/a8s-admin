@@ -68,7 +68,18 @@ public class DatabaseDeploymentApplicationServiceImpl implements DeployDatabaseU
                 k8sProvisioningPort.provisionDatabaseInstance(aggregate, null);
                 log.info("Kubernetes DBaaS provisioning triggered for database '{}'", aggregate.getName());
             } catch (Exception ex) {
-                log.warn("Kubernetes provisioning failed for database '{}': {}", aggregate.getName(), ex.getMessage());
+                log.error("Saga compensating rollback: Kubernetes provisioning failed for database '{}' ({}), terminating record.",
+                        aggregate.getName(), databaseId, ex);
+                // Dispatch through Axon so the compensation event is ordered AFTER DatabaseDeployedEvent.
+                // A direct deleteById() can race the async 'dbaas-group' projection (which would re-insert the row)
+                // and would never reach dbaas-query-service.
+                try {
+                    commandGateway.sendAndWait(new co.istad.dbaas.domain.command.TerminateDatabaseCommand(databaseId));
+                } catch (Exception compensateEx) {
+                    log.error("Saga TerminateDatabaseCommand failed for database {}: {}", databaseId, compensateEx.getMessage());
+                    repositoryPort.deleteById(databaseId);
+                }
+                throw new IllegalStateException("Database provisioning failed and was rolled back: " + ex.getMessage(), ex);
             }
         }
 

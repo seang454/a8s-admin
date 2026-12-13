@@ -25,6 +25,8 @@ public interface WorkspaceBillingFinOpsUseCase {
 
     Map<String, Object> checkClusterOrderPaymentStatus(UUID userUuid, String md5);
 
+    Map<String, Object> compensateClusterOrderFailure(UUID userUuid, String md5, String reason);
+
     record PendingEducationRequest(
             String requestId,
             UUID userUuid,

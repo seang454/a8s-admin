@@ -44,6 +44,20 @@ public class DeploymentPipelineRepositoryAdapter implements DeploymentPipelineRe
     }
 
     @Override
+    public List<DeploymentPipelineAggregate> findAllByProjectIdOrderByCreatedAtDesc(UUID projectId) {
+        return repository.findAllByProjectIdOrderByCreatedAtDesc(projectId)
+                .stream()
+                .map(mapper::toDomain)
+                .collect(Collectors.toList());
+    }
+
+    @Override
+    public Optional<DeploymentPipelineAggregate> findByJobAndQueueItemId(String jenkinsJobName, Integer queueItemId) {
+        return repository.findFirstByJenkinsJobNameAndQueueItemIdOrderByCreatedAtDesc(jenkinsJobName, queueItemId)
+                .map(mapper::toDomain);
+    }
+
+    @Override
     public List<DeploymentPipelineAggregate> findAllByClusterId(UUID clusterId) {
         return repository.findAllByClusterId(clusterId)
                 .stream()

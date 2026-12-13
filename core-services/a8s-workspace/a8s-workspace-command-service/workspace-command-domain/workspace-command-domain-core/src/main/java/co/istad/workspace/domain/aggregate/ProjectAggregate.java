@@ -2,8 +2,10 @@ package co.istad.workspace.domain.aggregate;
 
 import co.istad.a8scommoncore.domain.AggregateRoot;
 import co.istad.workspace.domain.command.CreateProjectCommand;
+import co.istad.workspace.domain.command.DeleteProjectCommand;
 import co.istad.workspace.domain.command.UpdateProjectStatusCommand;
 import co.istad.workspace.domain.event.ProjectCreatedEvent;
+import co.istad.workspace.domain.event.ProjectDeletedEvent;
 import co.istad.workspace.domain.event.ProjectStatusUpdatedEvent;
 import lombok.*;
 import lombok.experimental.SuperBuilder;
@@ -43,6 +45,7 @@ public class ProjectAggregate extends AggregateRoot<UUID> {
     private String status;
     private String deployUrl;
     private boolean autoDeployEnabled;
+    private String servicesConfigJson;
     private Instant createdAt;
     private Instant updatedAt;
 
@@ -89,6 +92,15 @@ public class ProjectAggregate extends AggregateRoot<UUID> {
         AggregateLifecycle.apply(event);
     }
 
+    @CommandHandler
+    public void handle(DeleteProjectCommand command) {
+        log.info("Handling DeleteProjectCommand for project ID: {}", command.projectId());
+        AggregateLifecycle.apply(ProjectDeletedEvent.builder()
+                .projectId(this.id)
+                .deletedAt(Instant.now())
+                .build());
+    }
+
     @EventSourcingHandler
     public void on(ProjectCreatedEvent event) {
         this.id = event.projectId();
@@ -115,6 +127,11 @@ public class ProjectAggregate extends AggregateRoot<UUID> {
             this.deployUrl = event.deployUrl();
         }
         this.updatedAt = event.updatedAt();
+    }
+
+    @EventSourcingHandler
+    public void on(ProjectDeletedEvent event) {
+        AggregateLifecycle.markDeleted();
     }
 
     public static ProjectAggregate createNew(

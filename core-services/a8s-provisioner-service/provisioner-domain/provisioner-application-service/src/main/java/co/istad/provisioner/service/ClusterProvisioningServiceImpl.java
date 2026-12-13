@@ -362,6 +362,9 @@ public class ClusterProvisioningServiceImpl implements ClusterProvisioningUseCas
                     }
                 }
             } else {
+                if (action == ProvisioningAction.CREATE) {
+                    compensateFailedCreateProvisioning(driver, provider, region, plan, cluster, inputVars);
+                }
                 cluster.setStatus(ProvisionedClusterStatus.FAILED);
                 cluster.setUpdatedAt(Instant.now());
                 repositoryPort.saveCluster(cluster);
@@ -371,6 +374,14 @@ public class ClusterProvisioningServiceImpl implements ClusterProvisioningUseCas
             }
         } catch (Exception ex) {
             log.error("Provisioning job {} failed for cluster {}: {}", action, cluster.getClusterId(), ex.getMessage(), ex);
+            if (action == ProvisioningAction.CREATE) {
+                try {
+                    InfrastructureProvisionerPort driver = resolveDriver(provider.getDriverType());
+                    compensateFailedCreateProvisioning(driver, provider, region, plan, cluster, inputVars);
+                } catch (Exception cleanupEx) {
+                    log.error("Saga compensating destroy failed for cluster {}: {}", cluster.getClusterId(), cleanupEx.getMessage());
+                }
+            }
             job.setStatus(ProvisioningJobStatus.FAILED);
             job.setErrorMessage(ex.getMessage());
             job.setFinishedAt(Instant.now());
@@ -382,6 +393,22 @@ public class ClusterProvisioningServiceImpl implements ClusterProvisioningUseCas
             if (eventPublisherPort != null) {
                 eventPublisherPort.publishClusterProvisionFailed(cluster, ex.getMessage());
             }
+        }
+    }
+
+    private void compensateFailedCreateProvisioning(
+            InfrastructureProvisionerPort driver,
+            InfraProvider provider,
+            InfraRegion region,
+            ClusterNodePlan plan,
+            ProvisionedCluster cluster,
+            Map<String, Object> inputVars
+    ) {
+        try {
+            log.warn("Saga compensating rollback: destroying partial cloud resources for failed CREATE cluster {}", cluster.getClusterId());
+            driver.destroy(provider, region, plan, cluster, inputVars, ignored -> {});
+        } catch (Exception destroyEx) {
+            log.error("Saga compensating terraform destroy failed for cluster {}: {}", cluster.getClusterId(), destroyEx.getMessage());
         }
     }
 

@@ -1,19 +1,30 @@
 package co.istad.orchestrator.application.rest;
 
 import co.istad.orchestrator.domain.aggregate.DeploymentPipelineAggregate;
+import co.istad.orchestrator.domain.enums.PipelineStatus;
 import co.istad.orchestrator.service.port.input.TriggerDeploymentPipelineUseCase;
+import co.istad.orchestrator.service.port.output.DeploymentPipelineRepositoryPort;
 import co.istad.orchestrator.service.port.output.JenkinsPipelinePort;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.client.RestTemplate;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 @RestController
@@ -22,9 +33,15 @@ import java.util.UUID;
 public class MicroservicePipelineController {
 
     private final TriggerDeploymentPipelineUseCase triggerDeploymentPipelineUseCase;
+    private final DeploymentPipelineRepositoryPort pipelineRepositoryPort;
 
     @Autowired(required = false)
     private JenkinsPipelinePort jenkinsPipelinePort;
+
+    @Value("${workspace.service-url:http://localhost:20261}")
+    private String workspaceServiceUrl;
+
+    private final RestTemplate restTemplate = new RestTemplate();
 
     public record MicroservicesDeployRequest(
             UUID projectId,
@@ -45,16 +62,30 @@ public class MicroservicePipelineController {
     public ResponseEntity<Map<String, Object>> deployMicroservices(
             @RequestBody MicroservicesDeployRequest request
     ) {
+        UUID resolvedProjectId = request.projectId() != null ? request.projectId() : UUID.randomUUID();
+        UUID resolvedClusterId = request.clusterId();
+        if (resolvedClusterId == null) {
+            resolvedClusterId = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(resolvedProjectId)
+                    .stream()
+                    .map(DeploymentPipelineAggregate::getClusterId)
+                    .filter(Objects::nonNull)
+                    .findFirst()
+                    .orElse(null);
+        }
+        if (resolvedClusterId == null) {
+            resolvedClusterId = UUID.nameUUIDFromBytes("a8s-default-cluster".getBytes());
+        }
+
         String resolvedTargetCluster = (request.targetCluster() != null && !request.targetCluster().isBlank())
                 ? request.targetCluster().trim()
-                : (request.clusterId() != null ? "cluster-" + request.clusterId() : "");
+                : "cluster-" + resolvedClusterId;
 
         DeploymentPipelineAggregate pipeline = triggerDeploymentPipelineUseCase.triggerPipeline(
                 new TriggerDeploymentPipelineUseCase.TriggerPipelineCommand(
-                        request.projectId() != null ? request.projectId() : UUID.randomUUID(),
-                        request.clusterId(),
+                        resolvedProjectId,
+                        resolvedClusterId,
                         "deploy-microservices:" + (request.projectName() != null ? request.projectName() : "stack"),
-                        request.gitopsBranch() != null && !request.gitopsBranch().isBlank() ? request.gitopsBranch() : "main"
+                        request.gitopsBranch() != null && !request.gitopsBranch().isBlank() ? request.gitopsBranch() : "master"
                 )
         );
 
@@ -71,20 +102,36 @@ public class MicroservicePipelineController {
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
         }
 
-        JenkinsPipelinePort.JenkinsTriggerResult result = jenkinsPipelinePort.triggerMicroservicesBuild(
-                new JenkinsPipelinePort.MicroservicesBuildRequest(
-                        request.userId(),
-                        request.workspaceId(),
-                        request.projectName(),
-                        request.platformDomain(),
-                        request.gitopsBranch(),
-                        resolvedTargetCluster,
-                        request.servicesJson(),
-                        request.changedServices(),
-                        Boolean.TRUE.equals(request.enableSonarQubeScan()),
-                        request.uploadDefectDojo() == null || Boolean.TRUE.equals(request.uploadDefectDojo())
-                )
-        );
+        JenkinsPipelinePort.JenkinsTriggerResult result;
+        try {
+            result = jenkinsPipelinePort.triggerMicroservicesBuild(
+                    new JenkinsPipelinePort.MicroservicesBuildRequest(
+                            request.userId(),
+                            request.workspaceId(),
+                            request.projectName(),
+                            request.platformDomain(),
+                            request.gitopsBranch(),
+                            resolvedTargetCluster,
+                            request.servicesJson(),
+                            request.changedServices(),
+                            Boolean.TRUE.equals(request.enableSonarQubeScan()),
+                            request.uploadDefectDojo() == null || Boolean.TRUE.equals(request.uploadDefectDojo())
+                    )
+            );
+        } catch (Exception ex) {
+            pipeline.setStatus(PipelineStatus.FAILED);
+            pipeline.setErrorMessage(ex.getMessage());
+            pipelineRepositoryPort.save(pipeline);
+            throw ex;
+        }
+
+        pipeline.setJenkinsJobName(result.jobName());
+        pipeline.setQueueItemId(result.queueItemId());
+        pipeline.setStatus(result.triggered() ? PipelineStatus.RUNNING : PipelineStatus.FAILED);
+        if (!result.triggered()) {
+            pipeline.setErrorMessage(result.message());
+        }
+        pipelineRepositoryPort.save(pipeline);
 
         response.put("triggered", result.triggered());
         response.put("jenkinsJobName", result.jobName());
@@ -95,16 +142,111 @@ public class MicroservicePipelineController {
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
+    @GetMapping("/api/v1/pipelines/project/{projectId}")
+    public ResponseEntity<Map<String, Object>> getProjectDeployments(@PathVariable UUID projectId) {
+        List<DeploymentPipelineAggregate> runs = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(projectId);
+        int refreshed = 0;
+        java.time.Instant staleCutoff = java.time.Instant.now().minus(java.time.Duration.ofMinutes(15));
+        for (DeploymentPipelineAggregate run : runs) {
+            boolean isActive = run.getStatus() == PipelineStatus.RUNNING || run.getStatus() == PipelineStatus.PENDING;
+            if (!isActive) {
+                continue;
+            }
+            if (run.getBuildNumber() == null && run.getQueueItemId() == null) {
+                java.time.Instant created = run.getCreatedAt() != null ? run.getCreatedAt() : run.getStartedAt();
+                if (created != null && created.isBefore(staleCutoff)) {
+                    run.setStatus(PipelineStatus.FAILED);
+                    if (run.getErrorMessage() == null || run.getErrorMessage().isBlank()) {
+                        run.setErrorMessage("Build did not report completion (recorded before live tracking was enabled).");
+                    }
+                    pipelineRepositoryPort.save(run);
+                }
+                continue;
+            }
+            if (jenkinsPipelinePort != null && refreshed < 5) {
+                refreshed++;
+                try {
+                    String jobName = (run.getJenkinsJobName() != null && !run.getJenkinsJobName().isBlank())
+                            ? run.getJenkinsJobName()
+                            : "deploy-microservices";
+                    JenkinsPipelinePort.JenkinsLogChunk probe = jenkinsPipelinePort.fetchProgressiveLogs(
+                            jobName, run.getQueueItemId(), run.getBuildNumber(), 0L
+                    );
+                    boolean changed = false;
+                    if (probe.buildNumber() != null && !probe.buildNumber().equals(run.getBuildNumber())) {
+                        run.setBuildNumber(probe.buildNumber());
+                        changed = true;
+                    }
+                    if (!probe.moreData() && !probe.queued() && probe.result() != null && !probe.result().isBlank()) {
+                        PipelineStatus mapped = mapJenkinsResultToStatus(probe.result());
+                        if (mapped != run.getStatus()) {
+                            run.setStatus(mapped);
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        pipelineRepositoryPort.save(run);
+                    }
+                } catch (Exception ex) {
+                    log.debug("Could not refresh Jenkins status for pipeline {}: {}", run.getId(), ex.getMessage());
+                }
+            }
+        }
+
+        int total = runs.size();
+        int success = 0;
+        int failed = 0;
+        int running = 0;
+        List<Map<String, Object>> runItems = new ArrayList<>();
+        for (DeploymentPipelineAggregate run : runs) {
+            PipelineStatus st = run.getStatus() != null ? run.getStatus() : PipelineStatus.PENDING;
+            if (st == PipelineStatus.SUCCESS) success++;
+            else if (st == PipelineStatus.FAILED || st == PipelineStatus.CANCELED) failed++;
+            else running++;
+
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("pipelineId", run.getId());
+            item.put("projectId", run.getProjectId());
+            item.put("clusterId", run.getClusterId());
+            item.put("pipelineName", run.getPipelineName());
+            item.put("jenkinsJobName", run.getJenkinsJobName() != null ? run.getJenkinsJobName() : "deploy-microservices");
+            item.put("queueItemId", run.getQueueItemId());
+            item.put("buildNumber", run.getBuildNumber());
+            item.put("branch", run.getGitCommitHash());
+            item.put("status", st.name());
+            item.put("errorMessage", run.getErrorMessage());
+            item.put("createdAt", run.getCreatedAt() != null ? run.getCreatedAt() : run.getStartedAt());
+            item.put("updatedAt", run.getUpdatedAt());
+            runItems.add(item);
+        }
+
+        Map<String, Object> summary = Map.of(
+                "total", total,
+                "success", success,
+                "failed", failed,
+                "running", running
+        );
+        return ResponseEntity.ok(Map.of(
+                "projectId", projectId.toString(),
+                "summary", summary,
+                "runs", runItems
+        ));
+    }
+
     @GetMapping(value = "/api/v1/jenkins/logs/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamJenkinsLogs(
             @RequestParam(value = "job", required = false, defaultValue = "deploy-microservices") String job,
             @RequestParam(value = "queueItem", required = false) Integer queueItem,
-            @RequestParam(value = "build", required = false) Integer build
+            @RequestParam(value = "build", required = false) Integer build,
+            @RequestParam(value = "projectId", required = false) UUID projectId,
+            @RequestParam(value = "pipelineId", required = false) UUID pipelineId,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader
     ) {
         SseEmitter emitter = new SseEmitter(0L);
         Thread.ofVirtual().start(() -> {
             long offset = 0L;
             Integer currentBuild = build;
+            boolean buildNumberSaved = false;
             try {
                 if (jenkinsPipelinePort == null) {
                     emitter.send(SseEmitter.event().name("error").data("Jenkins log streamer is not configured."));
@@ -118,6 +260,10 @@ public class MicroservicePipelineController {
                     );
                     if (chunk.buildNumber() != null) {
                         currentBuild = chunk.buildNumber();
+                        if (!buildNumberSaved && currentBuild > 0) {
+                            buildNumberSaved = true;
+                            updatePipelineRunState(pipelineId, job, queueItem, currentBuild, null);
+                        }
                     }
                     if (chunk.text() != null && !chunk.text().isEmpty()) {
                         emitter.send(SseEmitter.event()
@@ -138,11 +284,20 @@ public class MicroservicePipelineController {
                     offset = chunk.nextOffset();
 
                     if (!chunk.moreData() && !chunk.queued()) {
+                        String finalResult = chunk.result() != null ? chunk.result() : "SUCCESS";
+                        updatePipelineRunState(pipelineId, job, queueItem, currentBuild, mapJenkinsResultToStatus(finalResult));
+                        if (projectId != null) {
+                            syncProjectStatusToWorkspace(
+                                    projectId,
+                                    "SUCCESS".equalsIgnoreCase(finalResult) ? "DEPLOYED" : "FAILED",
+                                    authHeader
+                            );
+                        }
                         emitter.send(SseEmitter.event()
                                 .name("complete")
                                 .data(Map.of(
                                         "buildNumber", currentBuild != null ? currentBuild : 0,
-                                        "result", chunk.result() != null ? chunk.result() : "SUCCESS"
+                                        "result", finalResult
                                 )));
                         emitter.complete();
                         return;
@@ -160,5 +315,112 @@ public class MicroservicePipelineController {
             }
         });
         return emitter;
+    }
+
+    @PostMapping("/api/v1/pipelines/callback")
+    public ResponseEntity<Map<String, Object>> handlePipelineCallback(
+            @RequestBody Map<String, Object> payload,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader
+    ) {
+        if (payload == null || payload.get("projectId") == null) {
+            return ResponseEntity.badRequest().body(Map.of("message", "projectId is required."));
+        }
+        try {
+            UUID projectId = UUID.fromString(String.valueOf(payload.get("projectId")).trim());
+            String result = payload.get("result") != null ? String.valueOf(payload.get("result")).trim() : "FAILED";
+            String mappedStatus = "SUCCESS".equalsIgnoreCase(result) ? "DEPLOYED" : "FAILED";
+            syncProjectStatusToWorkspace(projectId, mappedStatus, authHeader);
+            return ResponseEntity.ok(Map.of("projectId", projectId.toString(), "status", mappedStatus));
+        } catch (Exception ex) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Invalid callback payload: " + ex.getMessage()));
+        }
+    }
+
+    private void syncProjectStatusToWorkspace(UUID projectId, String status, String authHeader) {
+        try {
+            String url = workspaceServiceUrl.replaceAll("/+$", "") + "/api/v1/projects/" + projectId + "/status";
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.APPLICATION_JSON);
+            if (authHeader != null && !authHeader.isBlank()) {
+                headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+            }
+            restTemplate.exchange(
+                    url,
+                    HttpMethod.PATCH,
+                    new HttpEntity<>(Map.of("status", status), headers),
+                    Map.class
+            );
+            log.info("Saga async status sync: updated project {} -> {}", projectId, status);
+        } catch (Exception ex) {
+            log.warn("Saga async status sync failed for project {} -> {}: {}", projectId, status, ex.getMessage());
+        }
+    }
+
+    @DeleteMapping("/api/v1/pipelines/{pipelineId}")
+    public ResponseEntity<Void> deletePipelineRun(@PathVariable UUID pipelineId) {
+        if (pipelineRepositoryPort.findById(pipelineId).isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        pipelineRepositoryPort.deleteById(pipelineId);
+        return ResponseEntity.noContent().build();
+    }
+
+    @DeleteMapping("/api/v1/pipelines/project/{projectId}/failed")
+    public ResponseEntity<Map<String, Object>> clearFailedPipelineRuns(@PathVariable UUID projectId) {
+        List<DeploymentPipelineAggregate> runs = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(projectId);
+        int deleted = 0;
+        for (DeploymentPipelineAggregate run : runs) {
+            if (run.getStatus() == PipelineStatus.FAILED || run.getStatus() == PipelineStatus.CANCELED) {
+                pipelineRepositoryPort.deleteById(run.getId());
+                deleted++;
+            }
+        }
+        return ResponseEntity.ok(Map.of("deleted", deleted));
+    }
+
+    private void updatePipelineRunState(
+            UUID pipelineId,
+            String jobName,
+            Integer queueItemId,
+            Integer buildNumber,
+            PipelineStatus terminalStatus
+    ) {
+        try {
+            Optional<DeploymentPipelineAggregate> opt = Optional.empty();
+            if (pipelineId != null) {
+                opt = pipelineRepositoryPort.findById(pipelineId);
+            }
+            if (opt.isEmpty() && queueItemId != null) {
+                opt = pipelineRepositoryPort.findByJobAndQueueItemId(
+                        jobName != null ? jobName : "deploy-microservices",
+                        queueItemId
+                );
+            }
+            if (opt.isEmpty()) {
+                return;
+            }
+            DeploymentPipelineAggregate run = opt.get();
+            if (buildNumber != null && buildNumber > 0) {
+                run.setBuildNumber(buildNumber);
+            }
+            if (terminalStatus != null) {
+                run.setStatus(terminalStatus);
+            }
+            pipelineRepositoryPort.save(run);
+        } catch (Exception ex) {
+            log.debug("Could not persist pipeline run state: {}", ex.getMessage());
+        }
+    }
+
+    private static PipelineStatus mapJenkinsResultToStatus(String result) {
+        if (result == null) {
+            return PipelineStatus.RUNNING;
+        }
+        return switch (result.trim().toUpperCase()) {
+            case "SUCCESS" -> PipelineStatus.SUCCESS;
+            case "ABORTED" -> PipelineStatus.CANCELED;
+            case "FAILURE", "FAILED", "UNSTABLE", "ERROR" -> PipelineStatus.FAILED;
+            default -> PipelineStatus.RUNNING;
+        };
     }
 }

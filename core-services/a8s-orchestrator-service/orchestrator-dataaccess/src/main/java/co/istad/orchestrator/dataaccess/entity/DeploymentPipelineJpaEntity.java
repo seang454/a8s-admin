@@ -42,9 +42,37 @@ public class DeploymentPipelineJpaEntity {
     @Column(name = "argo_app_sync_status", length = 50)
     private String argoAppSyncStatus;
 
+    @Column(name = "jenkins_job_name", length = 120)
+    private String jenkinsJobName;
+
+    @Column(name = "queue_item_id")
+    private Integer queueItemId;
+
+    @Column(name = "build_number")
+    private Integer buildNumber;
+
+    @Column(name = "error_message", columnDefinition = "text")
+    private String errorMessage;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
     @Column(name = "updated_at")
     private Instant updatedAt;
+
+    @PrePersist
+    protected void onCreate() {
+        Instant now = Instant.now();
+        if (this.createdAt == null) {
+            this.createdAt = now;
+        }
+        if (this.updatedAt == null) {
+            this.updatedAt = now;
+        }
+    }
+
+    @PreUpdate
+    protected void onUpdate() {
+        this.updatedAt = Instant.now();
+    }
 }

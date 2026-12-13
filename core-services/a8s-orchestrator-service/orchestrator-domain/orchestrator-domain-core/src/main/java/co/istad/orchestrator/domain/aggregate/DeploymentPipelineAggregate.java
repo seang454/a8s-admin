@@ -42,7 +42,13 @@ public class DeploymentPipelineAggregate extends AggregateRoot<UUID> {
     private PipelineStage currentStage;
     private PipelineStatus status;
     private String argoAppSyncStatus;
+    private String jenkinsJobName;
+    private Integer queueItemId;
+    private Integer buildNumber;
+    private String errorMessage;
     private Instant startedAt;
+    private Instant createdAt;
+    private Instant updatedAt;
 
     @CommandHandler
     public DeploymentPipelineAggregate(TriggerPipelineCommand command) {

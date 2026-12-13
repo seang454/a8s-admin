@@ -5,6 +5,8 @@ import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.dns.application.dto.CreateDnsRecordRequest;
 import co.istad.dns.application.dto.DnsRecordResponse;
 import co.istad.dns.domain.aggregate.DnsRecordAggregate;
+import co.istad.dns.domain.enums.DnsRecordType;
+import co.istad.dns.service.DnsRecordApplicationServiceImpl;
 import co.istad.dns.service.port.input.CreateDnsRecordUseCase;
 import co.istad.dns.service.port.input.GetDnsRecordUseCase;
 import jakarta.validation.Valid;
@@ -25,6 +27,7 @@ public class DnsRecordController {
 
     private final CreateDnsRecordUseCase createDnsRecordUseCase;
     private final GetDnsRecordUseCase getDnsRecordUseCase;
+    private final DnsRecordApplicationServiceImpl dnsRecordService;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final PlanEntitlementGuard planEntitlementGuard;
 
@@ -86,5 +89,44 @@ public class DnsRecordController {
                 .map(DnsRecordResponse::fromDomain)
                 .toList();
         return ResponseEntity.ok(list);
+    }
+
+    @PostMapping("/cluster-wildcard")
+    public ResponseEntity<?> upsertClusterWildcard(@RequestBody Map<String, Object> body) {
+        UUID workspaceId = parseUuid(body.get("workspaceId"));
+        UUID clusterId = parseUuid(body.get("clusterId"));
+        String clusterDomain = body.get("clusterDomain") != null ? String.valueOf(body.get("clusterDomain")).trim() : "";
+        String targetIp = body.get("targetIp") != null ? String.valueOf(body.get("targetIp")).trim() : "";
+        if (workspaceId == null || clusterId == null || clusterDomain.isBlank() || targetIp.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("message", "workspaceId, clusterId, clusterDomain, and targetIp are required."));
+        }
+        String wildcardHost = clusterDomain.startsWith("*.") ? clusterDomain : "*." + clusterDomain;
+        DnsRecordAggregate saved = createDnsRecordUseCase.createDnsRecord(
+                new CreateDnsRecordUseCase.CreateDnsRecordCommand(
+                        workspaceId,
+                        clusterId,
+                        wildcardHost,
+                        DnsRecordType.A,
+                        targetIp,
+                        1,
+                        false
+                )
+        );
+        return ResponseEntity.status(HttpStatus.CREATED).body(DnsRecordResponse.fromDomain(saved));
+    }
+
+    @DeleteMapping("/cluster/{clusterId}")
+    public ResponseEntity<Map<String, Object>> deleteByClusterId(@PathVariable UUID clusterId) {
+        int deleted = dnsRecordService.deleteRecordsByClusterId(clusterId);
+        return ResponseEntity.ok(Map.of("clusterId", clusterId.toString(), "deletedCount", deleted));
+    }
+
+    private static UUID parseUuid(Object raw) {
+        if (raw == null) return null;
+        try {
+            return UUID.fromString(String.valueOf(raw).trim());
+        } catch (Exception ex) {
+            return null;
+        }
     }
 }

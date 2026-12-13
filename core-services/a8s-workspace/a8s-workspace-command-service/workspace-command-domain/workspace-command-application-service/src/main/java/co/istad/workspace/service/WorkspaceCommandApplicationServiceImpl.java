@@ -7,7 +7,9 @@ import co.istad.workspace.domain.enums.SubscriptionTier;
 import co.istad.workspace.domain.valueobject.ResourceQuota;
 import co.istad.workspace.service.port.input.CreateProjectUseCase;
 import co.istad.workspace.service.port.input.CreateWorkspaceUseCase;
+import co.istad.workspace.service.port.input.DeleteProjectUseCase;
 import co.istad.workspace.service.port.input.GetProjectUseCase;
+import co.istad.workspace.service.port.input.UpdateProjectStatusUseCase;
 import co.istad.workspace.service.port.input.GetWorkspaceUseCase;
 import co.istad.workspace.service.port.output.ProjectRepositoryPort;
 import co.istad.workspace.service.port.output.WorkspaceEventPublisherPort;
@@ -31,6 +33,8 @@ public class WorkspaceCommandApplicationServiceImpl implements
         CreateWorkspaceUseCase,
         GetWorkspaceUseCase,
         CreateProjectUseCase,
+        DeleteProjectUseCase,
+        UpdateProjectStatusUseCase,
         GetProjectUseCase {
 
     private final WorkspaceRepositoryPort repositoryPort;
@@ -143,5 +147,39 @@ public class WorkspaceCommandApplicationServiceImpl implements
     @Transactional(readOnly = true)
     public List<ProjectAggregate> getAllProjects() {
         return projectRepositoryPort.findAll();
+    }
+
+    @Override
+    @Transactional
+    public void deleteProject(UUID projectId) {
+        log.warn("Saga compensating rollback: deleting uncommitted project {}", projectId);
+        try {
+            commandGateway.sendAndWait(new co.istad.workspace.domain.command.DeleteProjectCommand(projectId));
+        } catch (Exception ex) {
+            log.warn("Axon DeleteProjectCommand skipped for project {}: {}", projectId, ex.getMessage());
+        }
+        projectRepositoryPort.deleteById(projectId);
+    }
+
+    @Override
+    @Transactional
+    public void updateProjectStatus(UUID projectId, String status, String deployUrl) {
+        log.info("Saga status sync: updating project {} -> status={}", projectId, status);
+        try {
+            commandGateway.sendAndWait(new co.istad.workspace.domain.command.UpdateProjectStatusCommand(
+                    projectId,
+                    status,
+                    deployUrl
+            ));
+        } catch (Exception ex) {
+            log.warn("Axon UpdateProjectStatusCommand skipped for project {}: {}", projectId, ex.getMessage());
+        }
+        projectRepositoryPort.findById(projectId).ifPresent(project -> {
+            project.setStatus(status);
+            if (deployUrl != null && !deployUrl.isBlank()) {
+                project.setDeployUrl(deployUrl);
+            }
+            projectRepositoryPort.save(project);
+        });
     }
 }

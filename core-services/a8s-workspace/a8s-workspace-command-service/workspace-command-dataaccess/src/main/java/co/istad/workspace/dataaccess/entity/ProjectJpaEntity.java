@@ -57,6 +57,9 @@ public class ProjectJpaEntity {
     @Column(name = "auto_deploy_enabled")
     private boolean autoDeployEnabled;
 
+    @Column(name = "services_config_json", columnDefinition = "text")
+    private String servicesConfigJson;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 

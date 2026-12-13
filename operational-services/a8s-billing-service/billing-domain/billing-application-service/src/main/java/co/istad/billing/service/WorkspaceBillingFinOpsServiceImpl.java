@@ -41,6 +41,7 @@ public class WorkspaceBillingFinOpsServiceImpl implements WorkspaceBillingFinOps
 
     private final Map<String, PendingQuotaRequest> pendingKhqrRequests = new ConcurrentHashMap<>();
     private final Map<String, PendingClusterOrder> pendingClusterOrders = new ConcurrentHashMap<>();
+    private final Map<UUID, BigDecimal> refundedClusterCredits = new ConcurrentHashMap<>();
     private final Map<String, PendingEducationRequest> pendingEducationRequests = new ConcurrentHashMap<>();
 
     @Override
@@ -508,6 +509,35 @@ public class WorkspaceBillingFinOpsServiceImpl implements WorkspaceBillingFinOps
         } catch (Exception ex) {
             return fallback;
         }
+    }
+
+    @Override
+    public Map<String, Object> compensateClusterOrderFailure(UUID userUuid, String md5, String reason) {
+        if (md5 == null || md5.isBlank()) {
+            return Map.of("compensated", false, "message", "md5 is required for cluster order refund compensation.");
+        }
+        PendingClusterOrder order = pendingClusterOrders.remove(md5.trim());
+        if (order == null || !order.paid()) {
+            return Map.of(
+                    "compensated", false,
+                    "md5", md5.trim(),
+                    "message", "No paid cluster order found for refund compensation."
+            );
+        }
+        UUID creditOwner = order.userUuid() != null ? order.userUuid() : userUuid;
+        BigDecimal creditAmount = order.amount() != null ? order.amount() : BigDecimal.ZERO;
+        BigDecimal totalCredit = refundedClusterCredits.merge(creditOwner, creditAmount, BigDecimal::add);
+        log.warn("Saga billing compensation: credited ${} to user {} for failed cluster '{}' (reason: {})",
+                creditAmount, creditOwner, order.clusterName(), reason);
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("compensated", true);
+        response.put("status", "REFUND_CREDITED");
+        response.put("orderId", order.orderId().toString());
+        response.put("clusterName", order.clusterName());
+        response.put("creditedAmount", creditAmount);
+        response.put("availableCreditBalance", totalCredit);
+        response.put("reason", reason != null ? reason : "Cluster provisioning failed");
+        return response;
     }
 
     private record PendingClusterOrder(

@@ -55,6 +55,7 @@ public class SecurityConfig {
                                 "/actuator/health/**",
                                 "/actuator/info",
                                 "/fallback/**",
+                                "/api/v1/system/capabilities",
                                 "/favicon.ico"
                         ).permitAll()
 

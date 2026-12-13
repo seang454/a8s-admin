@@ -29,6 +29,14 @@ spring:
     enabled: true
     change-log: classpath:db/changelog/db.changelog-master.yaml
 
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092,localhost:29094,localhost:29096}
+    properties:
+      security.protocol: PLAINTEXT
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
+
   cloud:
     stream:
       kafka:
@@ -86,5 +94,5 @@ jenkins:
   api-token: ${JENKINS_API_TOKEN:}
   microservice-job-name: ${JENKINS_MICROSERVICE_JOB:deploy-microservices}
   default-platform-domain: ${PLATFORM_DOMAIN:seang.shop}
-  gitops-branch: ${GITOPS_BRANCH:main}
+  gitops-branch: ${GITOPS_BRANCH:master}
   bypass-ssl-verification: ${JENKINS_BYPASS_SSL:true}

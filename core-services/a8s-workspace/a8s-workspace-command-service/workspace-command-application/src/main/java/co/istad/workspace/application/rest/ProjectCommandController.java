@@ -7,7 +7,9 @@ import co.istad.workspace.application.dto.CreateProjectRequest;
 import co.istad.workspace.application.dto.ProjectResponse;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.service.port.input.CreateProjectUseCase;
+import co.istad.workspace.service.port.input.DeleteProjectUseCase;
 import co.istad.workspace.service.port.input.GetProjectUseCase;
+import co.istad.workspace.service.port.input.UpdateProjectStatusUseCase;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -27,6 +29,8 @@ import java.util.UUID;
 public class ProjectCommandController {
 
     private final CreateProjectUseCase createProjectUseCase;
+    private final DeleteProjectUseCase deleteProjectUseCase;
+    private final UpdateProjectStatusUseCase updateProjectStatusUseCase;
     private final GetProjectUseCase getProjectUseCase;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final PlanEntitlementGuard planEntitlementGuard;
@@ -177,5 +181,95 @@ public class ProjectCommandController {
         return ResponseEntity.ok(List.of(
                 Map.of("name", "pod-" + id.toString().substring(0, 8), "status", "Running", "ready", true)
         ));
+    }
+
+    @PatchMapping("/{id}/status")
+    public ResponseEntity<Map<String, Object>> updateProjectStatus(
+            @PathVariable UUID id,
+            @RequestBody Map<String, String> body,
+            Authentication authentication
+    ) {
+        return getProjectUseCase.getProjectById(id)
+                .map(project -> {
+                    if (!TenantSecurityUtils.canAccessOwner(project.getUserUuid(), authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<Map<String, Object>>build();
+                    }
+                    String status = body != null && body.get("status") != null ? body.get("status").trim().toUpperCase() : "FAILED";
+                    String deployUrl = body != null ? body.get("deployUrl") : null;
+                    updateProjectStatusUseCase.updateProjectStatus(id, status, deployUrl);
+                    return ResponseEntity.ok(Map.<String, Object>of(
+                            "projectId", id.toString(),
+                            "status", status
+                    ));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Map<String, Object>> deleteProject(
+            @PathVariable UUID id,
+            Authentication authentication
+    ) {
+        return getProjectUseCase.getProjectById(id)
+                .map(project -> {
+                    if (!TenantSecurityUtils.canAccessOwner(project.getUserUuid(), authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<Map<String, Object>>build();
+                    }
+                    deleteProjectUseCase.deleteProject(id);
+                    return ResponseEntity.ok(Map.<String, Object>of(
+                            "projectId", id.toString(),
+                            "deleted", true
+                    ));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @GetMapping("/{id}/sonarqube")
+    public ResponseEntity<Map<String, Object>> getProjectCodeQuality(
+            @PathVariable UUID id,
+            Authentication authentication
+    ) {
+        return getProjectUseCase.getProjectById(id)
+                .map(project -> {
+                    if (!TenantSecurityUtils.canAccessOwner(project.getUserUuid(), authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<Map<String, Object>>build();
+                    }
+                    Map<String, Object> resp = new java.util.LinkedHashMap<>();
+                    resp.put("projectId", id.toString());
+                    resp.put("projectKey", project.getName());
+                    resp.put("available", false);
+                    resp.put("qualityGateStatus", "PENDING");
+                    resp.put("bugs", 0);
+                    resp.put("vulnerabilities", 0);
+                    resp.put("codeSmells", 0);
+                    resp.put("coverage", null);
+                    resp.put("duplicatedLinesDensity", null);
+                    resp.put("conditions", List.of());
+                    resp.put("message", "Enable Code Quality & Static Analysis during deployment to populate quality metrics.");
+                    return ResponseEntity.ok(resp);
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @GetMapping("/{id}/defectdojo")
+    public ResponseEntity<Map<String, Object>> getProjectSecurityFindings(
+            @PathVariable UUID id,
+            Authentication authentication
+    ) {
+        return getProjectUseCase.getProjectById(id)
+                .map(project -> {
+                    if (!TenantSecurityUtils.canAccessOwner(project.getUserUuid(), authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<Map<String, Object>>build();
+                    }
+                    Map<String, Object> resp = new java.util.LinkedHashMap<>();
+                    resp.put("projectId", id.toString());
+                    resp.put("available", false);
+                    resp.put("accessStatus", "PENDING");
+                    resp.put("productName", project.getName());
+                    resp.put("findingsCount", 0);
+                    resp.put("message", "Container vulnerability findings will appear here after the first completed security scan.");
+                    return ResponseEntity.ok(resp);
+                })
+                .orElse(ResponseEntity.notFound().build());
     }
 }

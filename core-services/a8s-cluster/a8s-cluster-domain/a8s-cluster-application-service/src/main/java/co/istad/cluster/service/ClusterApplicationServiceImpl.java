@@ -16,12 +16,20 @@ import co.istad.cluster.service.port.output.ClusterRepositoryPort;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
@@ -40,6 +48,17 @@ public class ClusterApplicationServiceImpl implements CreateClusterUseCase, GetC
 
     @Autowired(required = false)
     private ClusterAgentPort clusterAgentPort;
+
+    @Value("${a8s.dns.service-url:http://localhost:20268}")
+    private String dnsServiceUrl;
+
+    @Value("${a8s.dns.platform-domain:seang.shop}")
+    private String defaultPlatformDomain;
+
+    private static final Pattern IPV4_PATTERN = Pattern.compile("\\b((?:\\d{1,3}\\.){3}\\d{1,3})\\b");
+    private final HttpClient dnsHttpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .build();
 
     @Override
     public ClusterAggregate createCluster(CreateClusterCommand command) {
@@ -60,6 +79,7 @@ public class ClusterApplicationServiceImpl implements CreateClusterUseCase, GetC
 
         // Run automated bootstrap flow if bootstrapper is available
         executeBootstrapPipeline(saved);
+        ensureClusterDomainAndSyncDns(saved);
 
         return repositoryPort.save(saved);
     }
@@ -114,6 +134,7 @@ public class ClusterApplicationServiceImpl implements CreateClusterUseCase, GetC
                 || cluster.getStatus() == co.istad.cluster.domain.enums.ClusterStatus.DISCONNECTED) {
             cluster.markConnected();
         }
+        ensureClusterDomainAndSyncDns(cluster);
         return repositoryPort.save(cluster);
     }
 
@@ -217,6 +238,7 @@ public class ClusterApplicationServiceImpl implements CreateClusterUseCase, GetC
                 }
             } finally {
                 agentLog.accept("Cluster teardown finished. Removing cluster record...");
+                cleanupClusterWildcardDns(clusterId);
                 cluster.markDecommissioned();
                 repositoryPort.deleteById(clusterId);
                 log.info("Cluster '{}' ({}) teardown finished and removed from database.", cluster.getName(), clusterId);
@@ -294,5 +316,88 @@ public class ClusterApplicationServiceImpl implements CreateClusterUseCase, GetC
     @Transactional(readOnly = true)
     public List<ClusterAggregate> getAllClusters() {
         return repositoryPort.findAll();
+    }
+
+    private void ensureClusterDomainAndSyncDns(ClusterAggregate cluster) {
+        if (cluster == null || cluster.getId() == null) {
+            return;
+        }
+        String baseDomain = (defaultPlatformDomain != null && !defaultPlatformDomain.isBlank())
+                ? defaultPlatformDomain.trim()
+                : "seang.shop";
+        String clusterDomain = cluster.getDefaultIngressDomain();
+        if (clusterDomain == null || clusterDomain.isBlank()) {
+            String shortId = cluster.getId().toString().replace("-", "").substring(0, 8);
+            clusterDomain = "c-" + shortId + "." + baseDomain;
+            cluster.setDefaultIngressDomain(clusterDomain);
+        }
+
+        String publicIp = extractPublicIpv4(cluster.getApiServerEndpoint());
+        if (publicIp == null) {
+            log.debug("No public IPv4 detected for cluster '{}' (endpoint={}); skipping automatic Cloudflare wildcard DNS sync.",
+                    cluster.getName(), cluster.getApiServerEndpoint());
+            return;
+        }
+
+        try {
+            String url = dnsServiceUrl.replaceAll("/+$", "") + "/api/v1/dns-records/cluster-wildcard";
+            String json = String.format(
+                    "{\"workspaceId\":\"%s\",\"clusterId\":\"%s\",\"clusterDomain\":\"%s\",\"targetIp\":\"%s\"}",
+                    cluster.getWorkspaceId(),
+                    cluster.getId(),
+                    clusterDomain.replace("\"", ""),
+                    publicIp
+            );
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(json))
+                    .build();
+            HttpResponse<String> resp = dnsHttpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                log.info("Auto-synced Cloudflare wildcard DNS *.{} -> {} for cluster '{}'",
+                        clusterDomain, publicIp, cluster.getName());
+            } else {
+                log.warn("DNS service returned HTTP {} when syncing *.{} -> {}: {}",
+                        resp.statusCode(), clusterDomain, publicIp, resp.body());
+            }
+        } catch (Exception ex) {
+            log.warn("Best-effort Cloudflare wildcard DNS sync skipped for cluster '{}' (*.{} -> {}): {}",
+                    cluster.getName(), clusterDomain, publicIp, ex.getMessage());
+        }
+    }
+
+    private void cleanupClusterWildcardDns(UUID clusterId) {
+        if (clusterId == null) {
+            return;
+        }
+        try {
+            String url = dnsServiceUrl.replaceAll("/+$", "") + "/api/v1/dns-records/cluster/" + clusterId;
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(10))
+                    .DELETE()
+                    .build();
+            dnsHttpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            log.info("Requested Cloudflare DNS cleanup for cluster {}", clusterId);
+        } catch (Exception ex) {
+            log.debug("Best-effort DNS cleanup skipped for cluster {}: {}", clusterId, ex.getMessage());
+        }
+    }
+
+    private static String extractPublicIpv4(String endpoint) {
+        if (endpoint == null || endpoint.isBlank()) {
+            return null;
+        }
+        Matcher m = IPV4_PATTERN.matcher(endpoint);
+        if (!m.find()) {
+            return null;
+        }
+        String ip = m.group(1);
+        if (ip.startsWith("127.") || ip.startsWith("10.") || ip.startsWith("192.168.") || ip.startsWith("0.")) {
+            return null;
+        }
+        return ip;
     }
 }

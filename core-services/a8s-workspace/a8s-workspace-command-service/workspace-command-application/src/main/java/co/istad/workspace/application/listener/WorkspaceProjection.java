@@ -112,4 +112,12 @@ public class WorkspaceProjection {
             });
         }
     }
+
+    @EventHandler
+    public void on(ProjectDeletedEvent event) {
+        log.info("Projection handling ProjectDeletedEvent for project ID: {}", event.projectId());
+        if (projectRepositoryPort != null) {
+            projectRepositoryPort.deleteById(event.projectId());
+        }
+    }
 }

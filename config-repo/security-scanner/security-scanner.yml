@@ -78,3 +78,9 @@ axon:
     producer:
       retries: 5
       event-processor-mode: subscribing
+
+a8s:
+  code-quality:
+    base-url: ${SONARQUBE_URL:https://sonarqube-production.seang.shop}
+    token: ${SONARQUBE_TOKEN:}
+    timeout-seconds: ${SONARQUBE_TIMEOUT_SECONDS:15}
