@@ -88,6 +88,12 @@ spring:
               predicates:
                 - Path=/api/v1/front/**, /auth/**
 
+            # a8s-security-scanner Admin Runtime Security & Policy Compliance APIs (Port 20274 — placed BEFORE admin-bff-route)
+            - id: a8s-admin-security-route
+              uri: lb://security-scanner
+              predicates:
+                - Path=/api/v1/admin/security/**
+
             # a8s-cluster Admin Managed Cluster APIs (Port 20260 — placed BEFORE admin-bff-route)
             - id: a8s-admin-clusters-route
               uri: lb://a8s-cluster

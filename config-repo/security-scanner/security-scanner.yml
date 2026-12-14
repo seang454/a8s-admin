@@ -88,3 +88,13 @@ a8s:
     base-url: ${DEFECTDOJO_URL:https://defectdojo-production.seang.shop}
     token: ${DEFECTDOJO_TOKEN:}
     timeout-seconds: ${DEFECTDOJO_TIMEOUT_SECONDS:15}
+  harbor:
+    base-url: ${HARBOR_URL:https://harbor-production.seang.shop}
+    username: ${HARBOR_USERNAME:}
+    password: ${HARBOR_PASSWORD:}
+    project: ${HARBOR_PROJECT:microservices-deployment}
+  runtime-security:
+    webhook-token: ${RUNTIME_ALERT_WEBHOOK_TOKEN:}
+    notification-service-url: ${NOTIFICATION_SERVICE_URL:http://localhost:20272}
+    alert-admin-email: ${SECURITY_ALERT_ADMIN_EMAIL:}
+    alert-cooldown-seconds: ${SECURITY_ALERT_COOLDOWN_SECONDS:300}

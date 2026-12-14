@@ -592,4 +592,310 @@ public class AdminClusterController {
         deleteClusterUseCase.deleteCluster(id);
         return ResponseEntity.noContent().build();
     }
+
+    private final java.util.concurrent.ConcurrentHashMap<UUID, java.util.List<String>> securityAddonLogs =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Set<UUID> securityAddonRunning =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private void appendSecurityLog(UUID clusterId, String line) {
+        if (clusterId == null || line == null) return;
+        String stamped = "[" + java.time.Instant.now().toString().substring(11, 19) + "] " + line;
+        securityAddonLogs
+                .computeIfAbsent(clusterId, k -> java.util.Collections.synchronizedList(new java.util.ArrayList<>()))
+                .add(stamped);
+    }
+
+    @GetMapping("/{id}/security-addons/logs")
+    public ResponseEntity<Map<String, Object>> getClusterSecurityAddonLogs(@PathVariable UUID id) {
+        var list = securityAddonLogs.get(id);
+        List<String> snapshot;
+        if (list == null) {
+            snapshot = List.of();
+        } else {
+            synchronized (list) {
+                snapshot = new java.util.ArrayList<>(list);
+            }
+        }
+        return ResponseEntity.ok(Map.of(
+                "clusterId", id.toString(),
+                "running", securityAddonRunning.contains(id),
+                "lines", snapshot
+        ));
+    }
+
+    public record SecurityAddonInstallRequest(
+            Boolean includeFalco,
+            String runtimeAlertWebhookUrl,
+            String callbackUrl,
+            String callbackToken
+    ) {}
+
+    @PostMapping("/{id}/security-addons/install")
+    public ResponseEntity<Map<String, Object>> installClusterSecurityAddons(
+            @PathVariable UUID id,
+            @RequestBody(required = false) SecurityAddonInstallRequest req
+    ) {
+        if (clusterBootstrapPort == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "Cluster bootstrap adapter is not available."));
+        }
+        var clusterOpt = getClusterUseCase.getClusterById(id);
+        if (clusterOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Cluster not found: " + id));
+        }
+
+        ClusterAggregate cluster = clusterOpt.get();
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        if (!hasKubeconfig && !agentSessionRegistry.isConnected(cluster.getId())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("message", "A8S Agent is currently offline for cluster '" + cluster.getName() + "'."));
+        }
+
+        boolean includeFalco = req != null && Boolean.TRUE.equals(req.includeFalco());
+        String webhookUrl = req != null && req.runtimeAlertWebhookUrl() != null ? req.runtimeAlertWebhookUrl().trim() : "";
+        String callbackUrl = req != null && req.callbackUrl() != null ? req.callbackUrl().trim() : "";
+        String callbackToken = req != null && req.callbackToken() != null ? req.callbackToken().trim() : "";
+
+        securityAddonLogs.put(cluster.getId(), java.util.Collections.synchronizedList(new java.util.ArrayList<>()));
+        securityAddonRunning.add(cluster.getId());
+        appendSecurityLog(cluster.getId(), "Dispatch accepted for '" + cluster.getName() + "' (Policy Engine" + (includeFalco ? " + Runtime Guard" : "") + ")");
+
+        Thread.startVirtualThread(() -> {
+            boolean success = false;
+            String errorMessage = "";
+            try {
+                clusterBootstrapPort.installSecurityAddons(
+                        cluster,
+                        includeFalco,
+                        webhookUrl,
+                        line -> appendSecurityLog(cluster.getId(), line)
+                );
+                success = true;
+            } catch (Exception ex) {
+                errorMessage = ex.getMessage() != null ? ex.getMessage() : "Security add-on installation failed.";
+                appendSecurityLog(cluster.getId(), "FAILED: " + errorMessage);
+            } finally {
+                securityAddonRunning.remove(cluster.getId());
+            }
+
+            postSecurityAddonCallback(
+                    cluster.getId(),
+                    "agent-report",
+                    callbackUrl,
+                    callbackToken,
+                    success,
+                    errorMessage
+            );
+        });
+
+        return ResponseEntity.accepted().body(Map.of(
+                "dispatched", true,
+                "clusterId", cluster.getId().toString(),
+                "clusterName", cluster.getName(),
+                "includeFalco", includeFalco,
+                "viaAgentTunnel", !hasKubeconfig
+        ));
+    }
+
+    public record SecurityAddonUninstallRequest(
+            Boolean removeKyverno,
+            Boolean removeFalco,
+            String callbackUrl,
+            String callbackToken
+    ) {}
+
+    @PostMapping("/{id}/security-addons/uninstall")
+    public ResponseEntity<Map<String, Object>> uninstallClusterSecurityAddons(
+            @PathVariable UUID id,
+            @RequestBody(required = false) SecurityAddonUninstallRequest req
+    ) {
+        if (clusterBootstrapPort == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "Cluster bootstrap adapter is not available."));
+        }
+        var clusterOpt = getClusterUseCase.getClusterById(id);
+        if (clusterOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Cluster not found: " + id));
+        }
+
+        ClusterAggregate cluster = clusterOpt.get();
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        if (!hasKubeconfig && !agentSessionRegistry.isConnected(cluster.getId())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("message", "A8S Agent is currently offline for cluster '" + cluster.getName() + "'."));
+        }
+
+        boolean removeKyverno = req == null || req.removeKyverno() == null || Boolean.TRUE.equals(req.removeKyverno());
+        boolean removeFalco = req == null || req.removeFalco() == null || Boolean.TRUE.equals(req.removeFalco());
+        String callbackUrl = req != null && req.callbackUrl() != null ? req.callbackUrl().trim() : "";
+        String callbackToken = req != null && req.callbackToken() != null ? req.callbackToken().trim() : "";
+
+        securityAddonLogs.put(cluster.getId(), java.util.Collections.synchronizedList(new java.util.ArrayList<>()));
+        securityAddonRunning.add(cluster.getId());
+        appendSecurityLog(cluster.getId(), "Uninstall dispatched for '" + cluster.getName() + "'");
+
+        Thread.startVirtualThread(() -> {
+            boolean success = false;
+            String errorMessage = "";
+            try {
+                clusterBootstrapPort.uninstallSecurityAddons(
+                        cluster,
+                        removeKyverno,
+                        removeFalco,
+                        line -> appendSecurityLog(cluster.getId(), line)
+                );
+                success = true;
+            } catch (Exception ex) {
+                errorMessage = ex.getMessage() != null ? ex.getMessage() : "Security add-on uninstallation failed.";
+                appendSecurityLog(cluster.getId(), "FAILED: " + errorMessage);
+            } finally {
+                securityAddonRunning.remove(cluster.getId());
+            }
+
+            postSecurityAddonCallback(
+                    cluster.getId(),
+                    "agent-uninstall-report",
+                    callbackUrl,
+                    callbackToken,
+                    success,
+                    errorMessage
+            );
+        });
+
+        return ResponseEntity.accepted().body(Map.of(
+                "uninstalling", true,
+                "clusterId", cluster.getId().toString(),
+                "clusterName", cluster.getName(),
+                "removeKyverno", removeKyverno,
+                "removeFalco", removeFalco
+        ));
+    }
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.security-scanner.base-url:http://localhost:20274}")
+    private String securityScannerBaseUrl;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.runtime-security.webhook-token:}")
+    private String securityWebhookToken;
+
+    @GetMapping("/{id}/security-addons/health")
+    public ResponseEntity<Map<String, Object>> getClusterSecurityAddonsHealth(@PathVariable UUID id) {
+        if (clusterBootstrapPort == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "Cluster bootstrap adapter is not available."));
+        }
+        return getClusterUseCase.getClusterById(id)
+                .map(cluster -> ResponseEntity.ok(clusterBootstrapPort.inspectSecurityAddonsHealth(cluster)))
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @PostMapping("/{id}/security-addons/sync-policies")
+    public ResponseEntity<Map<String, Object>> syncClusterPolicyReports(@PathVariable UUID id) {
+        if (clusterBootstrapPort == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "Cluster bootstrap adapter is not available."));
+        }
+        var clusterOpt = getClusterUseCase.getClusterById(id);
+        if (clusterOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        ClusterAggregate cluster = clusterOpt.get();
+        List<Map<String, Object>> reports = clusterBootstrapPort.fetchKyvernoPolicyReports(cluster);
+        int posted = postPolicyReportsToScanner(reports);
+        return ResponseEntity.ok(Map.of(
+                "clusterId", cluster.getId().toString(),
+                "clusterName", cluster.getName(),
+                "reportsFound", reports.size(),
+                "reportsSynced", posted
+        ));
+    }
+
+    private void postSecurityAddonCallback(
+            UUID clusterId,
+            String actionPath,
+            String externalCallbackUrl,
+            String callbackToken,
+            boolean success,
+            String errorMessage
+    ) {
+        var list = securityAddonLogs.get(clusterId);
+        List<String> logSnapshot = list == null ? List.of() : new java.util.ArrayList<>(list);
+        String payload;
+        try {
+            payload = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(
+                    Map.of("success", success, "errorMessage", errorMessage == null ? "" : errorMessage, "logs", logSnapshot)
+            );
+        } catch (Exception ex) {
+            K8S_AUDIT.warn("Failed to serialize security add-on callback payload: {}", ex.getMessage());
+            return;
+        }
+
+        String internalBase = securityScannerBaseUrl != null && !securityScannerBaseUrl.isBlank()
+                ? securityScannerBaseUrl.replaceAll("/+$", "")
+                : "http://localhost:20274";
+        String directUrl = internalBase + "/api/v1/security/cluster-addons/" + clusterId + "/" + actionPath;
+        String effectiveToken = (callbackToken != null && !callbackToken.isBlank())
+                ? callbackToken
+                : (securityWebhookToken != null ? securityWebhookToken : "");
+
+        List<String> candidates = new java.util.ArrayList<>();
+        candidates.add(directUrl);
+        if (externalCallbackUrl != null && !externalCallbackUrl.isBlank() && !externalCallbackUrl.equals(directUrl)) {
+            candidates.add(externalCallbackUrl);
+        }
+
+        var http = java.net.http.HttpClient.newHttpClient();
+        for (String target : candidates) {
+            try {
+                var builder = java.net.http.HttpRequest.newBuilder()
+                        .uri(java.net.URI.create(target))
+                        .timeout(java.time.Duration.ofSeconds(10))
+                        .header("Content-Type", "application/json")
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofString(payload));
+                if (!effectiveToken.isBlank()) {
+                    builder.header("X-A8S-Runtime-Token", effectiveToken);
+                }
+                var resp = http.send(builder.build(), java.net.http.HttpResponse.BodyHandlers.discarding());
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    return;
+                }
+                K8S_AUDIT.warn("Security add-on callback to {} returned HTTP {}", target, resp.statusCode());
+            } catch (Exception cbEx) {
+                K8S_AUDIT.warn("Failed to post security add-on callback to {}: {}", target, cbEx.getMessage());
+            }
+        }
+    }
+
+    private int postPolicyReportsToScanner(List<Map<String, Object>> reports) {
+        if (reports == null || reports.isEmpty()) return 0;
+        String base = securityScannerBaseUrl != null && !securityScannerBaseUrl.isBlank()
+                ? securityScannerBaseUrl.replaceAll("/+$", "")
+                : "http://localhost:20274";
+        String endpoint = base + "/api/v1/security/policy-reports/webhook";
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var client = java.net.http.HttpClient.newHttpClient();
+        int posted = 0;
+        for (Map<String, Object> report : reports) {
+            try {
+                String json = mapper.writeValueAsString(report);
+                var reqBuilder = java.net.http.HttpRequest.newBuilder()
+                        .uri(java.net.URI.create(endpoint))
+                        .timeout(java.time.Duration.ofSeconds(10))
+                        .header("Content-Type", "application/json")
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofString(json));
+                if (securityWebhookToken != null && !securityWebhookToken.isBlank()) {
+                    reqBuilder.header("X-A8S-Runtime-Token", securityWebhookToken);
+                }
+                var resp = client.send(reqBuilder.build(), java.net.http.HttpResponse.BodyHandlers.discarding());
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    posted++;
+                }
+            } catch (Exception ex) {
+                K8S_AUDIT.warn("Failed posting policy report to {}: {}", endpoint, ex.getMessage());
+            }
+        }
+        return posted;
+    }
 }

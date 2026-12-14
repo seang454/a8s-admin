@@ -2,6 +2,7 @@ package co.istad.security.application.rest;
 
 import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.security.service.port.input.SecurityPostureUseCase;
 import co.istad.security.service.port.input.SecurityReportUseCase;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -24,7 +25,61 @@ import java.util.UUID;
 public class ProjectSecurityReportController {
 
     private final SecurityReportUseCase securityReportUseCase;
+    private final SecurityPostureUseCase securityPostureUseCase;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
+
+    @GetMapping("/posture")
+    public ResponseEntity<Map<String, Object>> getWorkspacePosture(
+            @PathVariable UUID projectId,
+            @RequestParam(required = false, defaultValue = "") String productName,
+            @RequestParam(required = false, defaultValue = "") String fallbackProjectName,
+            Authentication authentication
+    ) {
+        if (!canAccessWorkspaceProduct(projectId, productName, authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        String effectiveProduct = resolveEffectiveProductName(productName, authentication);
+        String wsNamespace = effectiveProduct.startsWith("Workspace - ")
+                ? effectiveProduct.substring("Workspace - ".length()).trim()
+                : effectiveProduct;
+        String effectiveProject = resolveEffectiveFallback(productName, fallbackProjectName);
+        return ResponseEntity.ok(securityPostureUseCase.getWorkspacePosture(wsNamespace, effectiveProject));
+    }
+
+    @PostMapping("/request-addon")
+    public ResponseEntity<Map<String, Object>> requestClusterSecurityAddon(
+            @PathVariable UUID projectId,
+            @RequestBody(required = false) Map<String, Object> body,
+            Authentication authentication
+    ) {
+        Map<String, Object> safeBody = body == null ? Map.of() : body;
+        String productName = str(safeBody.get("productName"));
+        if (!canAccessWorkspaceProduct(projectId, productName, authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        String effectiveProduct = resolveEffectiveProductName(productName, authentication);
+        String wsNamespace = effectiveProduct.startsWith("Workspace - ")
+                ? effectiveProduct.substring("Workspace - ".length()).trim()
+                : effectiveProduct;
+        UUID callerId = TenantSecurityUtils.resolveCallerUserId(authentication);
+        String requesterUserId = callerId != null ? callerId.toString() : "";
+        String requesterEmail = "";
+        if (authentication != null && authentication.getPrincipal() instanceof Jwt jwt) {
+            String email = jwt.getClaimAsString("email");
+            if (email != null && !email.isBlank()) {
+                requesterEmail = email.trim();
+            }
+        }
+        return ResponseEntity.status(HttpStatus.CREATED).body(securityPostureUseCase.requestClusterSecurityAddon(
+                wsNamespace,
+                str(safeBody.get("clusterId")),
+                str(safeBody.get("clusterName")),
+                str(safeBody.get("clusterType")),
+                resolveActor(authentication),
+                requesterUserId,
+                requesterEmail
+        ));
+    }
 
     @GetMapping("/overview")
     public ResponseEntity<Map<String, Object>> getOverview(

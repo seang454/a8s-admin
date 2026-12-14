@@ -34,7 +34,11 @@ public class SecurityConfig {
                         "/api/v1/clusters/agent/ws",
                         "/api/v1/agent/connect",
                         "/ws/notifications",
-                        "/ws/notifications/**"
+                        "/ws/notifications/**",
+                        "/api/v1/security/runtime-alerts/webhook",
+                        "/api/v1/security/policy-reports/webhook",
+                        "/api/v1/security/cluster-addons/*/agent-report",
+                        "/api/v1/security/cluster-addons/*/agent-uninstall-report"
                 ))
                 .authorizeExchange(exchange -> exchange.anyExchange().permitAll())
                 .csrf(ServerHttpSecurity.CsrfSpec::disable)

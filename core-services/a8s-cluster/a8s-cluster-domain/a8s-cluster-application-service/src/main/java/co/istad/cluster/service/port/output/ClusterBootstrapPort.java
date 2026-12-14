@@ -36,4 +36,27 @@ public interface ClusterBootstrapPort {
     default ArgoCdAgentStatusInfo disconnectArgoCdAgent(ClusterAggregate cluster) {
         return new ArgoCdAgentStatusInfo(cluster.getId(), false, false, false, "NOT_CONNECTED", null, null, "Not supported");
     }
+    default void installSecurityAddons(ClusterAggregate cluster, boolean includeFalco, String runtimeAlertWebhookUrl) {
+        installSecurityAddons(cluster, includeFalco, runtimeAlertWebhookUrl, null);
+    }
+    default void installSecurityAddons(ClusterAggregate cluster, boolean includeFalco, String runtimeAlertWebhookUrl, java.util.function.Consumer<String> logConsumer) {
+        throw new UnsupportedOperationException("Security add-on installation not supported");
+    }
+    default void uninstallSecurityAddons(ClusterAggregate cluster, boolean removeKyverno, boolean removeFalco) {
+        uninstallSecurityAddons(cluster, removeKyverno, removeFalco, null);
+    }
+    default void uninstallSecurityAddons(ClusterAggregate cluster, boolean removeKyverno, boolean removeFalco, java.util.function.Consumer<String> logConsumer) {
+        throw new UnsupportedOperationException("Security add-on uninstallation not supported");
+    }
+    default java.util.Map<String, Object> inspectSecurityAddonsHealth(ClusterAggregate cluster) {
+        return java.util.Map.of(
+                "clusterId", cluster != null && cluster.getId() != null ? cluster.getId().toString() : "",
+                "agentConnected", false,
+                "policyEngine", java.util.Map.of("installed", false, "healthy", false, "ready", 0, "desired", 0, "status", "UNKNOWN"),
+                "runtimeGuard", java.util.Map.of("installed", false, "healthy", false, "ready", 0, "desired", 0, "status", "UNKNOWN")
+        );
+    }
+    default java.util.List<java.util.Map<String, Object>> fetchKyvernoPolicyReports(ClusterAggregate cluster) {
+        return java.util.List.of();
+    }
 }

@@ -3621,4 +3621,742 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         if (path.endsWith(".woff")) return "font/woff";
         return "application/octet-stream";
     }
+
+    @Override
+    public void installSecurityAddons(
+            ClusterAggregate cluster,
+            boolean includeFalco,
+            String runtimeAlertWebhookUrl,
+            java.util.function.Consumer<String> logConsumer
+    ) {
+        if (cluster == null || cluster.getId() == null) {
+            throw new IllegalArgumentException("Cluster is required");
+        }
+        java.util.function.Consumer<String> emit = line -> {
+            if (line == null || line.isBlank()) return;
+            log.info("[security-addon:{}] {}", cluster.getName(), line);
+            if (logConsumer != null) logConsumer.accept(line);
+        };
+
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        boolean agentOnline = agentProxyPort.isAgentConnected(cluster.getId());
+        emit.accept("Target cluster: " + cluster.getName() + " (" + cluster.getId() + ")");
+        emit.accept("Connection mode: " + (hasKubeconfig ? "Direct kubeconfig" : (agentOnline ? "A8S Agent gRPC Tunnel (CONNECTED)" : "OFFLINE")));
+
+        if (!hasKubeconfig && !agentOnline) {
+            String msg = "A8S Agent is offline for cluster '" + cluster.getName() + "' and no direct kubeconfig is stored.";
+            emit.accept("ERROR: " + msg);
+            throw new IllegalStateException(msg);
+        }
+
+        try {
+            emit.accept("Verifying Helm CLI availability...");
+            ensureHelmInstalled();
+            emit.accept("Helm CLI ready. Opening Kubernetes API tunnel...");
+
+            emit.accept("Adding Helm repository: kyverno (https://kyverno.github.io/kyverno/)");
+            runHelmCommandStreaming(List.of("helm", "repo", "add", "kyverno", "https://kyverno.github.io/kyverno/"), List.of(), emit);
+            if (includeFalco) {
+                emit.accept("Adding Helm repository: falcosecurity (https://falcosecurity.github.io/charts)");
+                runHelmCommandStreaming(List.of("helm", "repo", "add", "falcosecurity", "https://falcosecurity.github.io/charts"), List.of(), emit);
+            }
+            emit.accept("Updating Helm chart repositories...");
+            runHelmCommandStreaming(List.of("helm", "repo", "update"), List.of(), emit);
+
+            if (hasKubeconfig) {
+                try (HelmKubeconfigContext helmCtx = prepareHelmKubeconfig(cluster, "a8s-security-")) {
+                    emit.accept("Installing Policy Engine (Kyverno v3.3.7) with Prometheus metrics into namespace 'kyverno'...");
+                    runHelmCommandStreaming(
+                            List.of("helm", "upgrade", "--install", "kyverno", "kyverno/kyverno",
+                                    "--namespace", "kyverno",
+                                    "--create-namespace",
+                                    "--version", "3.3.7",
+                                    "--set", "admissionController.replicas=1",
+                                    "--set", "backgroundController.replicas=1",
+                                    "--set", "cleanupController.replicas=1",
+                                    "--set", "reportsController.replicas=1",
+                                    "--set", "admissionController.metricsService.create=true",
+                                    "--set", "backgroundController.metricsService.create=true",
+                                    "--set", "reportsController.metricsService.create=true",
+                                    "--wait",
+                                    "--timeout", "6m"),
+                            helmCtx.kubeconfigArgs(),
+                            emit
+                    );
+                    emit.accept("Policy Engine (Kyverno) installed and healthy.");
+
+                    // Apply starter Pod Security ClusterPolicies in Audit mode (non-breaking)
+                    applyStarterKyvernoPolicies(cluster, emit);
+
+                    if (includeFalco) {
+                        emit.accept("Installing Runtime Guard (Falco + Falcosidekick, modern_ebpf + Prometheus metrics) into namespace 'falco'...");
+                        List<String> falcoCmd = new ArrayList<>(List.of(
+                                "helm", "upgrade", "--install", "falco", "falcosecurity/falco",
+                                "--namespace", "falco",
+                                "--create-namespace",
+                                "--set", "driver.kind=modern_ebpf",
+                                "--set", "tty=true",
+                                "--set", "metrics.enabled=true",
+                                "--set", "falcosidekick.enabled=true",
+                                "--set", "falcosidekick.webui.enabled=true",
+                                "--set", "falcosidekick.config.prometheus.enabled=true",
+                                "--wait",
+                                "--timeout", "6m"
+                        ));
+                        if (runtimeAlertWebhookUrl != null && !runtimeAlertWebhookUrl.isBlank()) {
+                            emit.accept("Configuring Runtime Guard alert webhook -> " + runtimeAlertWebhookUrl.trim());
+                            falcoCmd.add("--set");
+                            falcoCmd.add("falcosidekick.config.webhook.address=" + runtimeAlertWebhookUrl.trim());
+                        }
+                        runHelmCommandStreaming(falcoCmd, helmCtx.kubeconfigArgs(), emit);
+                        emit.accept("Runtime Guard (Falco + Falcosidekick) installed and healthy.");
+                    }
+                }
+            } else {
+                // Agent tunnel mode: render Helm charts locally and apply via JSON Fabric8 KubernetesClient
+                // (avoids Helm's binary Protobuf Secret wire format over the JSON Agent tunnel)
+                try (KubernetesClient client = getClient(cluster)) {
+                    emit.accept("Rendering Policy Engine (Kyverno v3.3.7) manifests with Prometheus metrics...");
+                    String kyvernoYaml = runHelmTemplateCapture(
+                            List.of("helm", "template", "kyverno", "kyverno/kyverno",
+                                    "--namespace", "kyverno",
+                                    "--include-crds",
+                                    "--version", "3.3.7",
+                                    "--set", "admissionController.replicas=1",
+                                    "--set", "backgroundController.replicas=1",
+                                    "--set", "cleanupController.replicas=1",
+                                    "--set", "reportsController.replicas=1",
+                                    "--set", "admissionController.metricsService.create=true",
+                                    "--set", "backgroundController.metricsService.create=true",
+                                    "--set", "reportsController.metricsService.create=true"),
+                            emit
+                    );
+                    applyRenderedHelmManifests(client, kyvernoYaml, "kyverno", emit);
+                    emit.accept("Policy Engine (Kyverno) manifests applied via A8S Agent tunnel.");
+
+                    // Give kube-apiserver a moment to establish Kyverno CRDs before applying starter policies
+                    try { Thread.sleep(2500); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    applyStarterKyvernoPolicies(cluster, emit);
+
+                    if (includeFalco) {
+                        emit.accept("Rendering Runtime Guard (Falco + Falcosidekick, modern_ebpf + Prometheus metrics) manifests...");
+                        List<String> falcoTplCmd = new ArrayList<>(List.of(
+                                "helm", "template", "falco", "falcosecurity/falco",
+                                "--namespace", "falco",
+                                "--include-crds",
+                                "--set", "driver.kind=modern_ebpf",
+                                "--set", "tty=true",
+                                "--set", "metrics.enabled=true",
+                                "--set", "falcosidekick.enabled=true",
+                                "--set", "falcosidekick.webui.enabled=true",
+                                "--set", "falcosidekick.config.prometheus.enabled=true"
+                        ));
+                        if (runtimeAlertWebhookUrl != null && !runtimeAlertWebhookUrl.isBlank()) {
+                            emit.accept("Configuring Runtime Guard alert webhook -> " + runtimeAlertWebhookUrl.trim());
+                            falcoTplCmd.add("--set");
+                            falcoTplCmd.add("falcosidekick.config.webhook.address=" + runtimeAlertWebhookUrl.trim());
+                        }
+                        String falcoYaml = runHelmTemplateCapture(falcoTplCmd, emit);
+                        applyRenderedHelmManifests(client, falcoYaml, "falco", emit);
+                        emit.accept("Runtime Guard (Falco + Falcosidekick) manifests applied via A8S Agent tunnel.");
+                    }
+                }
+            }
+            emit.accept("SUCCESS: Security add-on dispatch completed on cluster '" + cluster.getName() + "'.");
+        } catch (Exception ex) {
+            emit.accept("ERROR: " + ex.getMessage());
+            throw new IllegalStateException("Security add-on install failed on cluster '" + cluster.getName() + "': " + ex.getMessage(), ex);
+        }
+    }
+
+    private String runHelmTemplateCapture(List<String> cmd, java.util.function.Consumer<String> emit) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        Process process = pb.start();
+        StringBuilder stdout = new StringBuilder();
+        StringBuilder stderr = new StringBuilder();
+        Thread errReader = Thread.startVirtualThread(() -> {
+            try (java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    stderr.append(line).append('\n');
+                }
+            } catch (Exception ignored) {}
+        });
+        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                stdout.append(line).append('\n');
+            }
+        }
+        int exitCode = process.waitFor();
+        try { errReader.join(2000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+        if (exitCode != 0) {
+            throw new IllegalStateException("helm template exited with code " + exitCode + ": " + stderr.toString().trim());
+        }
+        if (emit != null && !stderr.isEmpty()) {
+            for (String w : stderr.toString().split("\n")) {
+                if (!w.isBlank()) emit.accept(w.trim());
+            }
+        }
+        return stdout.toString();
+    }
+
+    private void applyRenderedHelmManifests(
+            KubernetesClient client,
+            String renderedYaml,
+            String targetNamespace,
+            java.util.function.Consumer<String> emit
+    ) {
+        ensureNamespace(client, targetNamespace);
+        emit.accept("Ensured namespace '" + targetNamespace + "'. Parsing rendered Kubernetes manifests...");
+
+        Set<String> clusterScopedKinds = Set.of(
+                "Namespace", "ClusterRole", "ClusterRoleBinding", "CustomResourceDefinition",
+                "PriorityClass", "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration",
+                "ClusterPolicy", "StorageClass", "IngressClass", "RuntimeClass", "APIService"
+        );
+
+        List<io.fabric8.kubernetes.api.model.HasMetadata> crds = new ArrayList<>();
+        List<io.fabric8.kubernetes.api.model.HasMetadata> workloads = new ArrayList<>();
+
+        String[] docs = renderedYaml.split("(?m)^---\\s*$");
+        for (String rawDoc : docs) {
+            String trimmed = rawDoc.trim();
+            if (trimmed.isEmpty()) continue;
+            // Skip pure-comment YAML chunks
+            boolean hasYamlKey = false;
+            for (String l : trimmed.split("\n")) {
+                String lt = l.trim();
+                if (!lt.isEmpty() && !lt.startsWith("#")) {
+                    hasYamlKey = true;
+                    break;
+                }
+            }
+            if (!hasYamlKey) continue;
+
+            try (java.io.ByteArrayInputStream is = new java.io.ByteArrayInputStream(trimmed.getBytes(StandardCharsets.UTF_8))) {
+                List<io.fabric8.kubernetes.api.model.HasMetadata> items = client.load(is).items();
+                if (items == null) continue;
+                for (var item : items) {
+                    if (item == null || item.getKind() == null) continue;
+                    // Skip Helm lifecycle hook Jobs (pre-delete, post-delete, pre-upgrade, test, etc.)
+                    if (item.getMetadata() != null && item.getMetadata().getAnnotations() != null) {
+                        String hook = item.getMetadata().getAnnotations().get("helm.sh/hook");
+                        if (hook != null && !hook.isBlank()) {
+                            continue;
+                        }
+                    }
+                    if (!clusterScopedKinds.contains(item.getKind())
+                            && item.getMetadata() != null
+                            && (item.getMetadata().getNamespace() == null || item.getMetadata().getNamespace().isBlank())) {
+                        item.getMetadata().setNamespace(targetNamespace);
+                    }
+                    if ("CustomResourceDefinition".equals(item.getKind())) {
+                        crds.add(item);
+                    } else {
+                        workloads.add(item);
+                    }
+                }
+            } catch (Exception parseEx) {
+                log.debug("Skipping non-standard YAML document in {}: {}", targetNamespace, parseEx.getMessage());
+            }
+        }
+
+        if (!crds.isEmpty()) {
+            emit.accept("Applying " + crds.size() + " CustomResourceDefinition(s) for '" + targetNamespace + "'...");
+            int crdOk = 0;
+            for (var crd : crds) {
+                try {
+                    client.resource(crd).forceConflicts().serverSideApply();
+                    crdOk++;
+                } catch (Exception ex) {
+                    emit.accept("WARN: CRD " + (crd.getMetadata() != null ? crd.getMetadata().getName() : "?") + " -> " + ex.getMessage());
+                }
+            }
+            emit.accept("Applied " + crdOk + "/" + crds.size() + " CRD(s).");
+        }
+
+        emit.accept("Applying " + workloads.size() + " Kubernetes resource(s) into '" + targetNamespace + "'...");
+        int applied = 0;
+        int failed = 0;
+        for (var item : workloads) {
+            try {
+                client.resource(item).forceConflicts().serverSideApply();
+                applied++;
+            } catch (Exception ex) {
+                failed++;
+                String rName = item.getKind() + "/" + (item.getMetadata() != null ? item.getMetadata().getName() : "?");
+                emit.accept("WARN: " + rName + " -> " + ex.getMessage());
+            }
+        }
+        emit.accept("Applied " + applied + "/" + workloads.size() + " resource(s) for '" + targetNamespace + "'"
+                + (failed > 0 ? " (" + failed + " warning(s))" : "") + ".");
+        if (applied == 0 && !workloads.isEmpty()) {
+            throw new IllegalStateException("Failed to apply any resources for '" + targetNamespace + "' over Agent tunnel.");
+        }
+    }
+
+    private void applyStarterKyvernoPolicies(ClusterAggregate cluster, java.util.function.Consumer<String> emit) {
+        emit.accept("Applying starter Kubernetes Pod Security policies (Audit mode)...");
+        List<String> policyYamls = List.of(
+                """
+                apiVersion: kyverno.io/v1
+                kind: ClusterPolicy
+                metadata:
+                  name: a8s-disallow-privileged-containers
+                  annotations:
+                    policies.kyverno.io/title: Disallow Privileged Containers
+                    policies.kyverno.io/category: Pod Security Standards (Baseline)
+                    policies.kyverno.io/severity: high
+                    policies.kyverno.io/description: Privileged mode disables container isolation. Disallowed by default in Audit mode.
+                spec:
+                  validationFailureAction: Audit
+                  background: true
+                  rules:
+                    - name: check-privileged
+                      match:
+                        any:
+                          - resources:
+                              kinds:
+                                - Pod
+                      exclude:
+                        any:
+                          - resources:
+                              namespaces:
+                                - kube-system
+                                - kyverno
+                                - falco
+                                - longhorn-system
+                      validate:
+                        message: "Privileged mode is disallowed (securityContext.privileged must not be true)."
+                        pattern:
+                          spec:
+                            =(initContainers):
+                              - =(securityContext):
+                                  =(privileged): "false"
+                            containers:
+                              - =(securityContext):
+                                  =(privileged): "false"
+                """,
+                """
+                apiVersion: kyverno.io/v1
+                kind: ClusterPolicy
+                metadata:
+                  name: a8s-require-resource-limits
+                  annotations:
+                    policies.kyverno.io/title: Require CPU and Memory Limits
+                    policies.kyverno.io/category: Best Practices
+                    policies.kyverno.io/severity: medium
+                    policies.kyverno.io/description: Containers should define CPU and memory limits to prevent noisy-neighbor resource exhaustion.
+                spec:
+                  validationFailureAction: Audit
+                  background: true
+                  rules:
+                    - name: validate-resources
+                      match:
+                        any:
+                          - resources:
+                              kinds:
+                                - Pod
+                      exclude:
+                        any:
+                          - resources:
+                              namespaces:
+                                - kube-system
+                                - kyverno
+                                - falco
+                                - longhorn-system
+                      validate:
+                        message: "CPU and memory limits are required on all containers."
+                        pattern:
+                          spec:
+                            containers:
+                              - resources:
+                                  limits:
+                                    memory: "?*"
+                                    cpu: "?*"
+                """,
+                """
+                apiVersion: kyverno.io/v1
+                kind: ClusterPolicy
+                metadata:
+                  name: a8s-disallow-host-namespaces
+                  annotations:
+                    policies.kyverno.io/title: Disallow Host Namespaces
+                    policies.kyverno.io/category: Pod Security Standards (Baseline)
+                    policies.kyverno.io/severity: high
+                    policies.kyverno.io/description: Sharing host PID, IPC, or network namespaces breaks pod isolation.
+                spec:
+                  validationFailureAction: Audit
+                  background: true
+                  rules:
+                    - name: host-namespaces
+                      match:
+                        any:
+                          - resources:
+                              kinds:
+                                - Pod
+                      exclude:
+                        any:
+                          - resources:
+                              namespaces:
+                                - kube-system
+                                - kyverno
+                                - falco
+                                - longhorn-system
+                      validate:
+                        message: "Sharing the host namespaces (hostPID, hostIPC, hostNetwork) is disallowed."
+                        pattern:
+                          spec:
+                            =(hostPID): "false"
+                            =(hostIPC): "false"
+                            =(hostNetwork): "false"
+                """
+        );
+
+        try (KubernetesClient client = getClient(cluster)) {
+            io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext ctx =
+                    new io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext.Builder()
+                            .withGroup("kyverno.io")
+                            .withVersion("v1")
+                            .withKind("ClusterPolicy")
+                            .withPlural("clusterpolicies")
+                            .withNamespaced(false)
+                            .build();
+            int applied = 0;
+            for (String yaml : policyYamls) {
+                try (java.io.ByteArrayInputStream is = new java.io.ByteArrayInputStream(yaml.getBytes(StandardCharsets.UTF_8))) {
+                    io.fabric8.kubernetes.api.model.GenericKubernetesResource resource =
+                            client.genericKubernetesResources(ctx).load(is).item();
+                    client.genericKubernetesResources(ctx).resource(resource).forceConflicts().serverSideApply();
+                    applied++;
+                    emit.accept("Applied ClusterPolicy: " + (resource.getMetadata() != null ? resource.getMetadata().getName() : "policy"));
+                } catch (Exception pEx) {
+                    emit.accept("WARN: Could not apply starter policy (" + pEx.getMessage() + ")");
+                }
+            }
+            emit.accept("Starter Pod Security policies applied (" + applied + "/" + policyYamls.size() + ") in Audit mode.");
+        } catch (Exception ex) {
+            emit.accept("WARN: Starter policy application skipped: " + ex.getMessage());
+        }
+    }
+
+    @Override
+    public Map<String, Object> inspectSecurityAddonsHealth(ClusterAggregate cluster) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("clusterId", cluster != null && cluster.getId() != null ? cluster.getId().toString() : "");
+        if (cluster == null || cluster.getId() == null) {
+            result.put("agentConnected", false);
+            return result;
+        }
+
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        boolean agentOnline = agentProxyPort.isAgentConnected(cluster.getId());
+        result.put("agentConnected", hasKubeconfig || agentOnline);
+        result.put("checkedAt", java.time.Instant.now().toString());
+
+        if (!hasKubeconfig && !agentOnline) {
+            result.put("policyEngine", Map.of("installed", false, "healthy", false, "ready", 0, "desired", 0, "status", "AGENT_OFFLINE"));
+            result.put("runtimeGuard", Map.of("installed", false, "healthy", false, "ready", 0, "desired", 0, "status", "AGENT_OFFLINE"));
+            return result;
+        }
+
+        try (KubernetesClient client = getClient(cluster)) {
+            // Policy Engine (kyverno namespace deployments)
+            int kyDesired = 0;
+            int kyReady = 0;
+            int kyDeployCount = 0;
+            try {
+                var kyDeps = client.apps().deployments().inNamespace("kyverno").list();
+                if (kyDeps != null && kyDeps.getItems() != null) {
+                    for (Deployment d : kyDeps.getItems()) {
+                        kyDeployCount++;
+                        int desired = d.getSpec() != null && d.getSpec().getReplicas() != null ? d.getSpec().getReplicas() : 1;
+                        int ready = d.getStatus() != null && d.getStatus().getReadyReplicas() != null ? d.getStatus().getReadyReplicas() : 0;
+                        kyDesired += desired;
+                        kyReady += ready;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Namespace may not exist yet
+            }
+            boolean kyInstalled = kyDeployCount > 0;
+            boolean kyHealthy = kyInstalled && kyDesired > 0 && kyReady >= kyDesired;
+            String kyStatus = !kyInstalled ? "NOT_INSTALLED" : (kyHealthy ? "HEALTHY" : "DEGRADED");
+            result.put("policyEngine", Map.of(
+                    "installed", kyInstalled,
+                    "healthy", kyHealthy,
+                    "ready", kyReady,
+                    "desired", kyDesired,
+                    "status", kyStatus
+            ));
+
+            // Runtime Guard (falco namespace DaemonSet + Falcosidekick Deployment)
+            int faDesired = 0;
+            int faReady = 0;
+            int faWorkloads = 0;
+            try {
+                var faDsList = client.apps().daemonSets().inNamespace("falco").list();
+                if (faDsList != null && faDsList.getItems() != null) {
+                    for (DaemonSet ds : faDsList.getItems()) {
+                        faWorkloads++;
+                        int desired = ds.getStatus() != null && ds.getStatus().getDesiredNumberScheduled() != null
+                                ? ds.getStatus().getDesiredNumberScheduled() : 0;
+                        int ready = ds.getStatus() != null && ds.getStatus().getNumberReady() != null
+                                ? ds.getStatus().getNumberReady() : 0;
+                        faDesired += desired;
+                        faReady += ready;
+                    }
+                }
+                var faDeps = client.apps().deployments().inNamespace("falco").list();
+                if (faDeps != null && faDeps.getItems() != null) {
+                    for (Deployment d : faDeps.getItems()) {
+                        faWorkloads++;
+                        int desired = d.getSpec() != null && d.getSpec().getReplicas() != null ? d.getSpec().getReplicas() : 1;
+                        int ready = d.getStatus() != null && d.getStatus().getReadyReplicas() != null ? d.getStatus().getReadyReplicas() : 0;
+                        faDesired += desired;
+                        faReady += ready;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Namespace may not exist yet
+            }
+            boolean faInstalled = faWorkloads > 0;
+            boolean faHealthy = faInstalled && faDesired > 0 && faReady >= faDesired;
+            String faStatus = !faInstalled ? "NOT_INSTALLED" : (faHealthy ? "HEALTHY" : "DEGRADED");
+            result.put("runtimeGuard", Map.of(
+                    "installed", faInstalled,
+                    "healthy", faHealthy,
+                    "ready", faReady,
+                    "desired", faDesired,
+                    "status", faStatus
+            ));
+        } catch (Exception ex) {
+            log.warn("Failed inspecting security add-on health for cluster '{}': {}", cluster.getName(), ex.getMessage());
+            result.put("policyEngine", Map.of("installed", false, "healthy", false, "ready", 0, "desired", 0, "status", "ERROR"));
+            result.put("runtimeGuard", Map.of("installed", false, "healthy", false, "ready", 0, "desired", 0, "status", "ERROR"));
+            result.put("error", ex.getMessage());
+        }
+        return result;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public List<Map<String, Object>> fetchKyvernoPolicyReports(ClusterAggregate cluster) {
+        if (cluster == null || cluster.getId() == null) return List.of();
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        boolean agentOnline = agentProxyPort.isAgentConnected(cluster.getId());
+        if (!hasKubeconfig && !agentOnline) return List.of();
+
+        try (KubernetesClient client = getClient(cluster)) {
+            io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext prCtx =
+                    new io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext.Builder()
+                            .withGroup("wgpolicyk8s.io")
+                            .withVersion("v1alpha2")
+                            .withKind("PolicyReport")
+                            .withPlural("policyreports")
+                            .withNamespaced(true)
+                            .build();
+
+            var list = client.genericKubernetesResources(prCtx).inAnyNamespace().list();
+            if (list == null || list.getItems() == null || list.getItems().isEmpty()) {
+                return List.of();
+            }
+
+            Map<String, Map<String, Object>> byNamespace = new LinkedHashMap<>();
+            for (var item : list.getItems()) {
+                String ns = item.getMetadata() != null && item.getMetadata().getNamespace() != null
+                        ? item.getMetadata().getNamespace() : "default";
+                if (ns.equals("kube-system") || ns.equals("kube-public") || ns.equals("kube-node-lease")
+                        || ns.equals("kyverno") || ns.equals("falco")) {
+                    continue;
+                }
+
+                Map<String, Object> agg = byNamespace.computeIfAbsent(ns, k -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("namespace", k);
+                    m.put("clusterName", cluster.getName() != null ? cluster.getName() : cluster.getId().toString());
+                    m.put("enforcementMode", "Audit");
+                    m.put("passCount", 0);
+                    m.put("failCount", 0);
+                    m.put("warnCount", 0);
+                    m.put("errorCount", 0);
+                    m.put("skipCount", 0);
+                    m.put("policies", new ArrayList<Map<String, Object>>());
+                    return m;
+                });
+
+                Map<String, Object> props = item.getAdditionalProperties();
+                if (props != null && props.get("summary") instanceof Map<?, ?> summary) {
+                    agg.put("passCount", ((Number) agg.get("passCount")).intValue() + toSafeInt(summary.get("pass")));
+                    agg.put("failCount", ((Number) agg.get("failCount")).intValue() + toSafeInt(summary.get("fail")));
+                    agg.put("warnCount", ((Number) agg.get("warnCount")).intValue() + toSafeInt(summary.get("warn")));
+                    agg.put("errorCount", ((Number) agg.get("errorCount")).intValue() + toSafeInt(summary.get("error")));
+                    agg.put("skipCount", ((Number) agg.get("skipCount")).intValue() + toSafeInt(summary.get("skip")));
+                }
+
+                if (props != null && props.get("results") instanceof List<?> results) {
+                    List<Map<String, Object>> policies = (List<Map<String, Object>>) agg.get("policies");
+                    for (Object rObj : results) {
+                        if (!(rObj instanceof Map<?, ?> r) || policies.size() >= 30) continue;
+                        String resultStatus = String.valueOf(r.get("result") != null ? r.get("result") : "pass");
+                        if ("pass".equalsIgnoreCase(resultStatus) && policies.size() >= 10) continue;
+                        Map<String, Object> pEntry = new LinkedHashMap<>();
+                        pEntry.put("policy", String.valueOf(r.get("policy") != null ? r.get("policy") : "policy"));
+                        pEntry.put("rule", String.valueOf(r.get("rule") != null ? r.get("rule") : ""));
+                        pEntry.put("result", resultStatus);
+                        pEntry.put("severity", String.valueOf(r.get("severity") != null ? r.get("severity") : "medium"));
+                        pEntry.put("message", String.valueOf(r.get("message") != null ? r.get("message") : ""));
+                        policies.add(pEntry);
+                    }
+                }
+            }
+            return new ArrayList<>(byNamespace.values());
+        } catch (Exception ex) {
+            log.debug("PolicyReport fetch skipped for cluster '{}': {}", cluster.getName(), ex.getMessage());
+            return List.of();
+        }
+    }
+
+    private int toSafeInt(Object v) {
+        if (v instanceof Number n) return n.intValue();
+        try {
+            return v == null ? 0 : Integer.parseInt(String.valueOf(v).trim());
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    @Override
+    public void uninstallSecurityAddons(
+            ClusterAggregate cluster,
+            boolean removeKyverno,
+            boolean removeFalco,
+            java.util.function.Consumer<String> logConsumer
+    ) {
+        if (cluster == null || cluster.getId() == null) {
+            throw new IllegalArgumentException("Cluster is required");
+        }
+        java.util.function.Consumer<String> emit = line -> {
+            if (line == null || line.isBlank()) return;
+            log.info("[security-addon-uninstall:{}] {}", cluster.getName(), line);
+            if (logConsumer != null) logConsumer.accept(line);
+        };
+
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        boolean agentOnline = agentProxyPort.isAgentConnected(cluster.getId());
+        emit.accept("Starting security add-on uninstall on cluster '" + cluster.getName() + "'...");
+        if (!hasKubeconfig && !agentOnline) {
+            String msg = "A8S Agent is offline for cluster '" + cluster.getName() + "' and no direct kubeconfig is stored.";
+            emit.accept("ERROR: " + msg);
+            throw new IllegalStateException(msg);
+        }
+
+        try {
+            if (hasKubeconfig) {
+                try (HelmKubeconfigContext helmCtx = prepareHelmKubeconfig(cluster, "a8s-security-uninstall-")) {
+                    ensureHelmInstalled();
+                    if (removeFalco) {
+                        emit.accept("Uninstalling Runtime Guard (falco) from namespace 'falco'...");
+                        runHelmCommandStreaming(
+                                List.of("helm", "uninstall", "falco", "--namespace", "falco", "--ignore-not-found"),
+                                helmCtx.kubeconfigArgs(),
+                                emit
+                        );
+                    }
+                    if (removeKyverno) {
+                        emit.accept("Uninstalling Policy Engine (kyverno) from namespace 'kyverno'...");
+                        runHelmCommandStreaming(
+                                List.of("helm", "uninstall", "kyverno", "--namespace", "kyverno", "--ignore-not-found"),
+                                helmCtx.kubeconfigArgs(),
+                                emit
+                        );
+                    }
+                }
+            } else {
+                // Agent tunnel mode: delete security add-on namespaces and cluster-scoped resources over JSON tunnel
+                try (KubernetesClient client = getClient(cluster)) {
+                    if (removeFalco) {
+                        emit.accept("Removing Runtime Guard (namespace 'falco' & cluster RBAC) via A8S Agent tunnel...");
+                        try { client.rbac().clusterRoleBindings().withLabel("app.kubernetes.io/instance", "falco").delete(); } catch (Exception ignored) {}
+                        try { client.rbac().clusterRoles().withLabel("app.kubernetes.io/instance", "falco").delete(); } catch (Exception ignored) {}
+                        try {
+                            if (client.namespaces().withName("falco").get() != null) {
+                                client.namespaces().withName("falco").delete();
+                            }
+                        } catch (Exception ignored) {}
+                        emit.accept("Runtime Guard (falco) removed.");
+                    }
+                    if (removeKyverno) {
+                        emit.accept("Removing Policy Engine (namespace 'kyverno', webhooks, policies & RBAC) via A8S Agent tunnel...");
+                        try {
+                            var vwcList = client.admissionRegistration().v1().validatingWebhookConfigurations().list();
+                            if (vwcList != null && vwcList.getItems() != null) {
+                                for (var vwc : vwcList.getItems()) {
+                                    String name = vwc.getMetadata() != null ? vwc.getMetadata().getName() : "";
+                                    if (name.startsWith("kyverno-")) {
+                                        client.admissionRegistration().v1().validatingWebhookConfigurations().withName(name).delete();
+                                    }
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                        try {
+                            var mwcList = client.admissionRegistration().v1().mutatingWebhookConfigurations().list();
+                            if (mwcList != null && mwcList.getItems() != null) {
+                                for (var mwc : mwcList.getItems()) {
+                                    String name = mwc.getMetadata() != null ? mwc.getMetadata().getName() : "";
+                                    if (name.startsWith("kyverno-")) {
+                                        client.admissionRegistration().v1().mutatingWebhookConfigurations().withName(name).delete();
+                                    }
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                        try { client.rbac().clusterRoleBindings().withLabel("app.kubernetes.io/instance", "kyverno").delete(); } catch (Exception ignored) {}
+                        try { client.rbac().clusterRoles().withLabel("app.kubernetes.io/instance", "kyverno").delete(); } catch (Exception ignored) {}
+                        try {
+                            if (client.namespaces().withName("kyverno").get() != null) {
+                                client.namespaces().withName("kyverno").delete();
+                            }
+                        } catch (Exception ignored) {}
+                        emit.accept("Policy Engine (kyverno) removed.");
+                    }
+                }
+            }
+            emit.accept("SUCCESS: Security add-ons uninstalled cleanly on cluster '" + cluster.getName() + "'.");
+        } catch (Exception ex) {
+            emit.accept("ERROR: " + ex.getMessage());
+            throw new IllegalStateException("Security add-on uninstall failed on cluster '" + cluster.getName() + "': " + ex.getMessage(), ex);
+        }
+    }
+
+    private void runHelmCommandStreaming(
+            List<String> baseCmd,
+            List<String> extraArgs,
+            java.util.function.Consumer<String> emit
+    ) throws Exception {
+        List<String> fullCmd = new ArrayList<>(baseCmd);
+        if (extraArgs != null) {
+            fullCmd.addAll(extraArgs);
+        }
+        ProcessBuilder pb = new ProcessBuilder(fullCmd);
+        pb.redirectErrorStream(true);
+        Process process = pb.start();
+        StringBuilder lastLines = new StringBuilder();
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                emit.accept(line);
+                if (lastLines.length() < 1200) {
+                    lastLines.append(line).append('\n');
+                }
+            }
+        }
+        int exitCode = process.waitFor();
+        if (exitCode != 0) {
+            throw new IllegalStateException("Helm exited with code " + exitCode + ": " + lastLines.toString().trim());
+        }
+    }
 }
