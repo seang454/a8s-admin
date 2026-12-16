@@ -176,6 +176,13 @@ spring:
               predicates:
                 - Path=/api/v1/projects/*/security-report, /api/v1/projects/*/security-report/**
 
+            # a8s-workspace - Public Git Webhook Receiver (HMAC-SHA256 authenticated -> Port 20261)
+            - id: a8s-git-webhooks-route
+              uri: lb://workspace-command
+              predicates:
+                - Path=/api/v1/webhooks/git/**
+                - Method=POST
+
             # a8s-workspace - CQRS Command (POST, PUT, DELETE, PATCH -> Port 20261)
             - id: a8s-workspace-command-route
               uri: lb://workspace-command

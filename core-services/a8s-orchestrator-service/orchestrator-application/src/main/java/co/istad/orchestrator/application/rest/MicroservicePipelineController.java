@@ -41,6 +41,9 @@ public class MicroservicePipelineController {
     @Value("${workspace.service-url:http://localhost:20261}")
     private String workspaceServiceUrl;
 
+    @Value("${a8s.internal-webhook-key:a8s-internal-webhook-dispatch-key}")
+    private String internalWebhookKey;
+
     private final RestTemplate restTemplate = new RestTemplate();
 
     public record MicroservicesDeployRequest(
@@ -57,6 +60,184 @@ public class MicroservicePipelineController {
             Boolean enableSonarQubeScan,
             Boolean uploadDefectDojo
     ) {}
+
+    public record MonolithDeployRequest(
+            UUID projectId,
+            UUID clusterId,
+            String userId,
+            String workspaceId,
+            String projectName,
+            String repoUrl,
+            String branch,
+            String rootDirectory,
+            Integer appPort,
+            String platformDomain,
+            String gitopsBranch,
+            String targetCluster,
+            String envJson,
+            Boolean enableSonarQubeScan,
+            Boolean enableTrivyScan,
+            Boolean uploadDefectDojo
+    ) {}
+
+    @PostMapping("/api/v1/pipelines/monolithic/deploy")
+    public ResponseEntity<Map<String, Object>> deployMonolith(
+            @RequestBody MonolithDeployRequest request
+    ) {
+        UUID resolvedProjectId = request.projectId() != null ? request.projectId() : UUID.randomUUID();
+        UUID resolvedClusterId = request.clusterId();
+        if (resolvedClusterId == null) {
+            resolvedClusterId = UUID.nameUUIDFromBytes("a8s-default-cluster".getBytes());
+        }
+        String resolvedTargetCluster = (request.targetCluster() != null && !request.targetCluster().isBlank())
+                ? request.targetCluster().trim()
+                : (request.clusterId() != null ? "cluster-" + request.clusterId() : "");
+
+        String effectivePlatformDomain = (request.platformDomain() != null && !request.platformDomain().isBlank())
+                ? request.platformDomain().trim()
+                : "seang.shop";
+        if (resolvedTargetCluster.startsWith("cluster-")
+                && !effectivePlatformDomain.toLowerCase(java.util.Locale.ROOT).startsWith("c-")) {
+            String rawClusterId = resolvedTargetCluster.substring("cluster-".length()).replace("-", "");
+            if (rawClusterId.length() >= 8) {
+                effectivePlatformDomain = "c-" + rawClusterId.substring(0, 8) + "." + effectivePlatformDomain;
+            }
+        }
+
+        DeploymentPipelineAggregate pipeline = triggerDeploymentPipelineUseCase.triggerPipeline(
+                new TriggerDeploymentPipelineUseCase.TriggerPipelineCommand(
+                        resolvedProjectId,
+                        resolvedClusterId,
+                        "monolith-deploy-pipeline:" + (request.projectName() != null ? request.projectName() : "app"),
+                        request.branch() != null && !request.branch().isBlank() ? request.branch() : "main"
+                )
+        );
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("pipelineId", pipeline.getId());
+        response.put("projectId", pipeline.getProjectId());
+        response.put("targetCluster", resolvedTargetCluster);
+        response.put("platformDomain", effectivePlatformDomain);
+        response.put("status", pipeline.getStatus().name());
+
+        if (jenkinsPipelinePort == null) {
+            response.put("triggered", false);
+            response.put("jenkinsJobName", "monolith-deploy-pipeline");
+            response.put("message", "Jenkins adapter bean is not configured.");
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
+        }
+
+        JenkinsPipelinePort.JenkinsTriggerResult result;
+        try {
+            result = jenkinsPipelinePort.triggerMonolithBuild(
+                    new JenkinsPipelinePort.MonolithBuildRequest(
+                            request.userId(),
+                            request.workspaceId(),
+                            request.projectName(),
+                            request.repoUrl(),
+                            request.branch(),
+                            request.rootDirectory(),
+                            request.appPort() != null ? request.appPort() : 3000,
+                            effectivePlatformDomain,
+                            request.gitopsBranch() != null && !request.gitopsBranch().isBlank() ? request.gitopsBranch() : "main",
+                            resolvedTargetCluster,
+                            request.envJson(),
+                            request.enableSonarQubeScan() == null || Boolean.TRUE.equals(request.enableSonarQubeScan()),
+                            request.enableTrivyScan() == null || Boolean.TRUE.equals(request.enableTrivyScan()),
+                            request.uploadDefectDojo() == null || Boolean.TRUE.equals(request.uploadDefectDojo())
+                    )
+            );
+        } catch (Exception ex) {
+            pipeline.setStatus(PipelineStatus.FAILED);
+            pipeline.setErrorMessage(ex.getMessage());
+            pipelineRepositoryPort.save(pipeline);
+            throw ex;
+        }
+
+        pipeline.setJenkinsJobName(result.jobName());
+        pipeline.setQueueItemId(result.queueItemId());
+        pipeline.setStatus(result.triggered() ? PipelineStatus.RUNNING : PipelineStatus.FAILED);
+        if (!result.triggered()) {
+            pipeline.setErrorMessage(result.message());
+        }
+        pipelineRepositoryPort.save(pipeline);
+
+        response.put("triggered", result.triggered());
+        response.put("jenkinsJobName", result.jobName());
+        response.put("queueUrl", result.queueUrl());
+        response.put("queueItemId", result.queueItemId());
+        response.put("status", pipeline.getStatus().name());
+        response.put("message", result.message());
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
+    }
+
+    @PostMapping("/api/v1/pipelines/microservices/webhook-deploy")
+    public ResponseEntity<Map<String, Object>> webhookDeployMicroservices(
+            @RequestHeader(value = "X-A8S-Internal-Key", required = false) String providedKey,
+            @RequestBody MicroservicesDeployRequest request
+    ) {
+        if (providedKey == null || !java.security.MessageDigest.isEqual(
+                providedKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                internalWebhookKey.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("message", "Invalid internal webhook key."));
+        }
+        return deployMicroservices(request);
+    }
+
+    @PostMapping("/api/v1/pipelines/microservices/destroy")
+    public ResponseEntity<Map<String, Object>> destroyMicroservices(
+            @RequestBody MicroservicesDeployRequest request
+    ) {
+        UUID resolvedProjectId = request.projectId();
+        UUID resolvedClusterId = request.clusterId();
+        if (resolvedClusterId == null && resolvedProjectId != null) {
+            resolvedClusterId = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(resolvedProjectId)
+                    .stream()
+                    .map(DeploymentPipelineAggregate::getClusterId)
+                    .filter(Objects::nonNull)
+                    .findFirst()
+                    .orElse(null);
+        }
+        String resolvedTargetCluster = (request.targetCluster() != null && !request.targetCluster().isBlank())
+                ? request.targetCluster().trim()
+                : (resolvedClusterId != null ? "cluster-" + resolvedClusterId : "");
+
+        if (jenkinsPipelinePort == null) {
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
+                    "triggered", false,
+                    "message", "Jenkins adapter bean is not configured."
+            ));
+        }
+
+        String servicesJson = (request.servicesJson() != null && !request.servicesJson().isBlank() && !"[]".equals(request.servicesJson().trim()))
+                ? request.servicesJson()
+                : "[{\"name\":\"teardown\"}]";
+
+        JenkinsPipelinePort.JenkinsTriggerResult result = jenkinsPipelinePort.triggerMicroservicesBuild(
+                new JenkinsPipelinePort.MicroservicesBuildRequest(
+                        request.userId(),
+                        request.workspaceId(),
+                        request.projectName(),
+                        request.platformDomain() != null && !request.platformDomain().isBlank() ? request.platformDomain() : "seang.shop",
+                        request.gitopsBranch() != null && !request.gitopsBranch().isBlank() ? request.gitopsBranch() : "master",
+                        resolvedTargetCluster,
+                        servicesJson,
+                        "",
+                        false,
+                        false,
+                        true
+                )
+        );
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("triggered", result.triggered());
+        body.put("jenkinsJobName", result.jobName());
+        body.put("queueItemId", result.queueItemId());
+        body.put("targetCluster", resolvedTargetCluster);
+        body.put("message", result.message());
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(body);
+    }
 
     @PostMapping("/api/v1/pipelines/microservices/deploy")
     public ResponseEntity<Map<String, Object>> deployMicroservices(
@@ -102,6 +283,17 @@ public class MicroservicePipelineController {
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
         }
 
+        String effectivePlatformDomain = (request.platformDomain() != null && !request.platformDomain().isBlank())
+                ? request.platformDomain().trim()
+                : "seang.shop";
+        if (resolvedTargetCluster != null && resolvedTargetCluster.startsWith("cluster-")
+                && !effectivePlatformDomain.toLowerCase(java.util.Locale.ROOT).startsWith("c-")) {
+            String rawClusterId = resolvedTargetCluster.substring("cluster-".length()).replace("-", "");
+            if (rawClusterId.length() >= 8) {
+                effectivePlatformDomain = "c-" + rawClusterId.substring(0, 8) + "." + effectivePlatformDomain;
+            }
+        }
+
         JenkinsPipelinePort.JenkinsTriggerResult result;
         try {
             result = jenkinsPipelinePort.triggerMicroservicesBuild(
@@ -109,7 +301,7 @@ public class MicroservicePipelineController {
                             request.userId(),
                             request.workspaceId(),
                             request.projectName(),
-                            request.platformDomain(),
+                            effectivePlatformDomain,
                             request.gitopsBranch(),
                             resolvedTargetCluster,
                             request.servicesJson(),
@@ -279,6 +471,13 @@ public class MicroservicePipelineController {
                                 .data(Map.of(
                                         "status", "QUEUED",
                                         "message", chunk.result() != null ? chunk.result() : "Queued in Jenkins..."
+                                )));
+                    } else if (tick % 5 == 0) {
+                        emitter.send(SseEmitter.event()
+                                .name("heartbeat")
+                                .data(Map.of(
+                                        "buildNumber", currentBuild != null ? currentBuild : 0,
+                                        "status", "RUNNING"
                                 )));
                     }
                     offset = chunk.nextOffset();

@@ -5,6 +5,7 @@ import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
 import co.istad.cluster.application.agent.AgentManifestRenderer;
 import co.istad.cluster.application.agent.AgentSessionRegistry;
 import co.istad.cluster.application.agent.AgentWebSocketHandler;
+import co.istad.cluster.application.agent.ClusterHealthAgentService;
 import co.istad.cluster.application.config.AgentProperties;
 import co.istad.cluster.application.dto.AgentClusterResponse;
 import co.istad.cluster.application.dto.AgentStatusResponse;
@@ -54,6 +55,12 @@ public class ClusterController {
 
     @Autowired(required = false)
     private ClusterBootstrapPort clusterBootstrapPort;
+
+    @Autowired(required = false)
+    private ClusterHealthAgentService clusterHealthAgentService;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.dns.platform-domain:seang.shop}")
+    private String defaultPlatformDomain;
 
     @GetMapping
     public ResponseEntity<List<ClusterResponse>> getAllClusters(
@@ -278,6 +285,198 @@ public class ClusterController {
         }
         deleteClusterUseCase.deleteCluster(id);
         return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping("/namespace-readiness")
+    public ResponseEntity<java.util.Map<String, Object>> getNamespaceReadiness(
+            @RequestParam("namespace") String namespace,
+            @RequestParam(value = "clusterId", required = false) UUID clusterId,
+            Authentication authentication
+    ) {
+        if (namespace == null || namespace.isBlank() || clusterHealthAgentService == null) {
+            return ResponseEntity.ok(java.util.Map.of(
+                    "reachable", false,
+                    "deployments", List.of(),
+                    "services", List.of()
+            ));
+        }
+
+        List<ClusterAggregate> candidates;
+        if (clusterId != null) {
+            candidates = getClusterUseCase.getClusterById(clusterId)
+                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .map(List::of)
+                    .orElse(List.of());
+        } else {
+            candidates = getClusterUseCase.getAllClusters().stream()
+                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> c.getId() != null && agentSessionRegistry.isConnected(c.getId()))
+                    .collect(Collectors.toList());
+        }
+
+        boolean anyReachable = false;
+        List<java.util.Map<String, Object>> fallbackDeployments = List.of();
+        List<java.util.Map<String, Object>> fallbackServices = List.of();
+
+        for (ClusterAggregate cluster : candidates) {
+            ClusterHealthAgentService.K8sResourceListResponse depsResp =
+                    clusterHealthAgentService.fetchResources(cluster.getId(), "deployments", namespace.trim());
+            if (!depsResp.connected()) continue;
+            anyReachable = true;
+            ClusterHealthAgentService.K8sResourceListResponse svcsResp =
+                    clusterHealthAgentService.fetchResources(cluster.getId(), "services", namespace.trim());
+            ClusterHealthAgentService.K8sResourceListResponse ingResp =
+                    clusterHealthAgentService.fetchResources(cluster.getId(), "ingresses", namespace.trim());
+            List<java.util.Map<String, Object>> deps = depsResp.items() != null ? depsResp.items() : List.of();
+            List<java.util.Map<String, Object>> svcs = svcsResp.items() != null ? svcsResp.items() : List.of();
+            List<java.util.Map<String, Object>> ings = ingResp.items() != null ? ingResp.items() : List.of();
+            String baseDomain = (defaultPlatformDomain != null && !defaultPlatformDomain.isBlank())
+                    ? defaultPlatformDomain.trim() : "seang.shop";
+            String clusterDomain = cluster.getDefaultIngressDomain();
+            if (clusterDomain == null || clusterDomain.isBlank() || baseDomain.equalsIgnoreCase(clusterDomain.trim())) {
+                clusterDomain = "c-" + cluster.getId().toString().replace("-", "").substring(0, 8) + "." + baseDomain;
+            }
+            if (!deps.isEmpty() || !svcs.isEmpty()) {
+                return ResponseEntity.ok(java.util.Map.of(
+                        "reachable", true,
+                        "clusterId", cluster.getId().toString(),
+                        "clusterName", cluster.getName() != null ? cluster.getName() : "",
+                        "clusterDomain", clusterDomain,
+                        "deployments", deps,
+                        "services", svcs,
+                        "ingresses", ings
+                ));
+            }
+            fallbackDeployments = deps;
+            fallbackServices = svcs;
+        }
+
+        return ResponseEntity.ok(java.util.Map.of(
+                "reachable", anyReachable,
+                "deployments", fallbackDeployments,
+                "services", fallbackServices,
+                "ingresses", List.of()
+        ));
+    }
+
+    @GetMapping("/namespace-pods")
+    public ResponseEntity<java.util.Map<String, Object>> getNamespacePods(
+            @RequestParam("namespace") String namespace,
+            @RequestParam(value = "clusterId", required = false) UUID clusterId,
+            Authentication authentication
+    ) {
+        if (namespace == null || namespace.isBlank() || clusterHealthAgentService == null) {
+            return ResponseEntity.ok(java.util.Map.of(
+                    "reachable", false,
+                    "pods", List.of()
+            ));
+        }
+
+        List<ClusterAggregate> candidates;
+        if (clusterId != null) {
+            candidates = getClusterUseCase.getClusterById(clusterId)
+                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .map(List::of)
+                    .orElse(List.of());
+        } else {
+            candidates = getClusterUseCase.getAllClusters().stream()
+                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> c.getId() != null && agentSessionRegistry.isConnected(c.getId()))
+                    .collect(Collectors.toList());
+        }
+
+        boolean anyReachable = false;
+        List<java.util.Map<String, Object>> fallbackPods = List.of();
+        for (ClusterAggregate cluster : candidates) {
+            ClusterHealthAgentService.K8sResourceListResponse podsResp =
+                    clusterHealthAgentService.fetchResources(cluster.getId(), "pods", namespace.trim());
+            if (!podsResp.connected()) continue;
+            anyReachable = true;
+            List<java.util.Map<String, Object>> pods = podsResp.items() != null ? podsResp.items() : List.of();
+            if (!pods.isEmpty()) {
+                return ResponseEntity.ok(java.util.Map.of(
+                        "reachable", true,
+                        "clusterId", cluster.getId().toString(),
+                        "clusterName", cluster.getName() != null ? cluster.getName() : "",
+                        "pods", pods
+                ));
+            }
+            fallbackPods = pods;
+        }
+
+        return ResponseEntity.ok(java.util.Map.of(
+                "reachable", anyReachable,
+                "pods", fallbackPods
+        ));
+    }
+
+    @GetMapping("/pod-logs")
+    public ResponseEntity<java.util.Map<String, Object>> getNamespacePodLogs(
+            @RequestParam("namespace") String namespace,
+            @RequestParam("podName") String podName,
+            @RequestParam(value = "container", required = false) String container,
+            @RequestParam(value = "tailLines", defaultValue = "200") int tailLines,
+            @RequestParam(value = "clusterId", required = false) UUID clusterId,
+            Authentication authentication
+    ) {
+        if (namespace == null || namespace.isBlank() || podName == null || podName.isBlank() || clusterHealthAgentService == null) {
+            return ResponseEntity.ok(java.util.Map.of(
+                    "connected", false,
+                    "logs", "",
+                    "containers", List.of(),
+                    "error", "Namespace and podName are required."
+            ));
+        }
+
+        int safeTailLines = Math.max(10, Math.min(tailLines, 2000));
+        List<ClusterAggregate> candidates;
+        if (clusterId != null) {
+            candidates = getClusterUseCase.getClusterById(clusterId)
+                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .map(List::of)
+                    .orElse(List.of());
+        } else {
+            candidates = getClusterUseCase.getAllClusters().stream()
+                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> c.getId() != null && agentSessionRegistry.isConnected(c.getId()))
+                    .collect(Collectors.toList());
+        }
+
+        ClusterHealthAgentService.K8sPodLogsResponse lastResponse = null;
+        for (ClusterAggregate cluster : candidates) {
+            ClusterHealthAgentService.K8sPodLogsResponse resp = clusterHealthAgentService.fetchPodLogs(
+                    cluster.getId(),
+                    namespace.trim(),
+                    podName.trim(),
+                    container,
+                    safeTailLines
+            );
+            lastResponse = resp;
+            if (resp.connected() && (resp.errorMessage() == null || resp.errorMessage().isBlank())) {
+                java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+                body.put("connected", true);
+                body.put("clusterId", cluster.getId().toString());
+                body.put("namespace", resp.namespace());
+                body.put("podName", resp.podName());
+                body.put("container", resp.container());
+                body.put("containers", resp.containers() != null ? resp.containers() : List.of());
+                body.put("logs", resp.logs() != null ? resp.logs() : "");
+                body.put("error", null);
+                return ResponseEntity.ok(body);
+            }
+        }
+
+        java.util.Map<String, Object> fallback = new java.util.LinkedHashMap<>();
+        fallback.put("connected", lastResponse != null && lastResponse.connected());
+        fallback.put("namespace", namespace.trim());
+        fallback.put("podName", podName.trim());
+        fallback.put("container", container);
+        fallback.put("containers", lastResponse != null && lastResponse.containers() != null ? lastResponse.containers() : List.of());
+        fallback.put("logs", lastResponse != null && lastResponse.logs() != null ? lastResponse.logs() : "");
+        fallback.put("error", lastResponse != null && lastResponse.errorMessage() != null
+                ? lastResponse.errorMessage()
+                : "No connected cluster found containing pod " + podName.trim() + ".");
+        return ResponseEntity.ok(fallback);
     }
 
     @GetMapping("/{id}")

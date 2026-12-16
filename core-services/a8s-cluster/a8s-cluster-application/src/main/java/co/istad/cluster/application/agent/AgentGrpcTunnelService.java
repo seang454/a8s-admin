@@ -105,9 +105,13 @@ public class AgentGrpcTunnelService extends AgentTunnelServiceGrpc.AgentTunnelSe
                 ClusterAggregate cluster = clusterOpt.get();
                 this.clusterId = cluster.getId();
                 sessionRegistry.registerGrpcStream(clusterId, responseObserver);
+                String remoteIp = AgentGrpcServerLifecycle.CLIENT_IP_CTX_KEY.get();
+                if (remoteIp != null && !remoteIp.isBlank()) {
+                    sessionRegistry.setAgentRemoteIp(clusterId, remoteIp);
+                }
 
-                log.info("Agent gRPC stream authenticated for cluster '{}' ({}) [k8s={}]",
-                        cluster.getName(), clusterId, hello.getK8SVersion());
+                log.info("Agent gRPC stream authenticated for cluster '{}' ({}) [k8s={}, ip={}]",
+                        cluster.getName(), clusterId, hello.getK8SVersion(), remoteIp != null ? remoteIp : "unknown");
 
                 String apiEndpoint = hello.getApiServerEndpoint().isBlank()
                         ? "https://kubernetes.default.svc"

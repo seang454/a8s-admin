@@ -66,7 +66,9 @@ public class A8sResourceServerSecurityConfig {
                                 "/swagger-ui/**",
                                 "/swagger-ui.html",
                                 "/webjars/**",
-                                "/favicon.ico"
+                                "/favicon.ico",
+                                "/api/v1/webhooks/git/**",
+                                "/api/v1/pipelines/microservices/webhook-deploy"
                         ).permitAll()
                         .requestMatchers("/actuator/**").hasAnyRole("ADMIN", "SUPER_ADMIN")
                         .anyRequest().authenticated()

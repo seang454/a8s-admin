@@ -12,13 +12,22 @@ import co.istad.workspace.service.port.input.GetProjectUseCase;
 import co.istad.workspace.service.port.input.UpdateProjectStatusUseCase;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.client.RestTemplate;
 
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -34,6 +43,13 @@ public class ProjectCommandController {
     private final GetProjectUseCase getProjectUseCase;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final PlanEntitlementGuard planEntitlementGuard;
+    private final RestTemplate restTemplate = new RestTemplate();
+
+    @Value("${a8s.orchestrator.base-url:http://localhost:20266}")
+    private String orchestratorServiceUrl;
+
+    @Value("${a8s.security-scanner.base-url:http://localhost:20274}")
+    private String securityScannerServiceUrl;
 
     @GetMapping
     public ResponseEntity<List<ProjectResponse>> getAllProjects(
@@ -165,10 +181,98 @@ public class ProjectCommandController {
     }
 
     @GetMapping("/{id}/releases")
-    public ResponseEntity<List<Map<String, Object>>> getProjectReleases(@PathVariable UUID id) {
-        return ResponseEntity.ok(List.of(
-                Map.of("id", UUID.randomUUID().toString(), "version", "v1.0.0", "status", "DEPLOYED", "commit", "main")
-        ));
+    @SuppressWarnings("unchecked")
+    public ResponseEntity<List<Map<String, Object>>> getProjectReleases(
+            @PathVariable UUID id,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader
+    ) {
+        ProjectAggregate project = getProjectUseCase.getProjectById(id).orElse(null);
+        String appName = project != null && StringUtils.hasText(project.getName()) ? project.getName() : "monolith-app";
+        String defaultBranch = project != null && StringUtils.hasText(project.getBranch()) ? project.getBranch() : "main";
+        String framework = project != null ? project.getFramework() : null;
+        Integer appPort = project != null ? project.getAppPort() : 3000;
+        String deployUrl = project != null ? project.getDeployUrl() : null;
+        String repoUrl = project != null ? project.getRepoUrl() : null;
+        String repoFullName = project != null ? project.getRepoFullName() : null;
+
+        List<Map<String, Object>> releases = new ArrayList<>();
+        try {
+            String historyUrl = orchestratorServiceUrl.replaceAll("/+$", "") + "/api/v1/pipelines/project/" + id;
+            HttpHeaders headers = new HttpHeaders();
+            if (StringUtils.hasText(authHeader)) {
+                headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+            }
+            ResponseEntity<Map> resp = restTemplate.exchange(historyUrl, HttpMethod.GET, new HttpEntity<>(headers), Map.class);
+            if (resp.getStatusCode().is2xxSuccessful() && resp.getBody() != null) {
+                Object runsObj = resp.getBody().get("runs");
+                if (runsObj instanceof List<?> runsList) {
+                    int total = runsList.size();
+                    for (int i = 0; i < total; i++) {
+                        Object item = runsList.get(i);
+                        if (!(item instanceof Map<?, ?> run)) continue;
+                        int versionNum = total - i;
+                        Object runId = run.get("pipelineId") != null ? run.get("pipelineId") : run.get("id");
+                        Object buildNumObj = run.get("buildNumber");
+                        Object queueItemObj = run.get("queueItemId");
+                        String rawStatus = run.get("status") != null ? String.valueOf(run.get("status")) : "PENDING";
+                        String mappedStatus = "SUCCESS".equalsIgnoreCase(rawStatus) ? "DEPLOYED" : rawStatus.toUpperCase();
+                        String created = run.get("createdAt") != null ? String.valueOf(run.get("createdAt")) : Instant.now().toString();
+                        String updated = run.get("updatedAt") != null ? String.valueOf(run.get("updatedAt")) : created;
+                        String runBranch = run.get("branch") != null && StringUtils.hasText(String.valueOf(run.get("branch")))
+                                ? String.valueOf(run.get("branch"))
+                                : defaultBranch;
+
+                        // Backfill project status & deployUrl when latest Jenkins build already succeeded
+                        if (i == 0 && project != null && "DEPLOYED".equals(mappedStatus)) {
+                            String effectiveUrl = deployUrl;
+                            if (!StringUtils.hasText(effectiveUrl) && run.get("clusterId") != null) {
+                                String clusterHex = String.valueOf(run.get("clusterId")).replace("-", "");
+                                String domain = clusterHex.length() >= 8
+                                        ? "c-" + clusterHex.substring(0, 8) + ".seang.shop"
+                                        : "seang.shop";
+                                String slug = appName.toLowerCase().replaceAll("[^a-z0-9-]+", "-").replaceAll("^-+|-+$", "");
+                                String wsPart = project.getWorkspaceId() != null ? "ws-seang-" + project.getUserUuid().toString().replace("-", "").substring(0, 6) : "";
+                                String host = StringUtils.hasText(wsPart) ? (slug + "-" + wsPart) : slug;
+                                effectiveUrl = "https://" + host + "." + domain;
+                                deployUrl = effectiveUrl;
+                            }
+                            if (!"DEPLOYED".equalsIgnoreCase(project.getStatus()) || !StringUtils.hasText(project.getDeployUrl())) {
+                                try {
+                                    updateProjectStatusUseCase.updateProjectStatus(id, "DEPLOYED", effectiveUrl);
+                                } catch (Exception ignored2) {
+                                }
+                            }
+                        }
+
+                        Map<String, Object> rel = new LinkedHashMap<>();
+                        rel.put("id", runId != null ? String.valueOf(runId) : UUID.randomUUID().toString());
+                        rel.put("projectId", id.toString());
+                        rel.put("appName", appName);
+                        rel.put("versionNumber", versionNum);
+                        rel.put("versionName", buildNumObj != null ? "Build #" + buildNumObj : "v" + versionNum);
+                        rel.put("branch", runBranch);
+                        if (framework != null) rel.put("framework", framework);
+                        if (appPort != null) rel.put("appPort", appPort);
+                        if (deployUrl != null) rel.put("url", deployUrl);
+                        if (repoUrl != null) rel.put("repoUrl", repoUrl);
+                        if (repoFullName != null) rel.put("repoFullName", repoFullName);
+                        rel.put("triggerType", "MANUAL");
+                        rel.put("status", mappedStatus);
+                        if (buildNumObj != null) rel.put("buildNumber", buildNumObj);
+                        if (queueItemObj != null) rel.put("queueItemId", String.valueOf(queueItemObj));
+                        rel.put("jenkinsJobName", run.get("jenkinsJobName") != null ? String.valueOf(run.get("jenkinsJobName")) : "monolith-deploy-pipeline");
+                        rel.put("createdAt", created);
+                        rel.put("updatedAt", updated);
+                        if ("DEPLOYED".equals(mappedStatus)) rel.put("deployedAt", updated);
+                        releases.add(rel);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through cleanly if orchestrator is temporarily unavailable
+        }
+
+        return ResponseEntity.ok(releases);
     }
 
     @PostMapping({"/{id}/sync", "/{id}/redeploy"})
@@ -208,6 +312,7 @@ public class ProjectCommandController {
     @DeleteMapping("/{id}")
     public ResponseEntity<Map<String, Object>> deleteProject(
             @PathVariable UUID id,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         return getProjectUseCase.getProjectById(id)
@@ -215,7 +320,23 @@ public class ProjectCommandController {
                     if (!TenantSecurityUtils.canAccessOwner(project.getUserUuid(), authentication)) {
                         return ResponseEntity.status(HttpStatus.FORBIDDEN).<Map<String, Object>>build();
                     }
+                    String projectName = project.getName();
                     deleteProjectUseCase.deleteProject(id);
+                    if (StringUtils.hasText(projectName)) {
+                        Thread.ofVirtual().start(() -> {
+                            try {
+                                String url = securityScannerServiceUrl.replaceAll("/+$", "")
+                                        + "/api/v1/projects/" + id + "/security-report?fallbackProjectName="
+                                        + java.net.URLEncoder.encode(projectName.trim(), java.nio.charset.StandardCharsets.UTF_8);
+                                HttpHeaders headers = new HttpHeaders();
+                                if (StringUtils.hasText(authHeader)) {
+                                    headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+                                }
+                                restTemplate.exchange(url, HttpMethod.DELETE, new HttpEntity<>(headers), Map.class);
+                            } catch (Exception ignored) {
+                            }
+                        });
+                    }
                     return ResponseEntity.ok(Map.<String, Object>of(
                             "projectId", id.toString(),
                             "deleted", true

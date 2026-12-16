@@ -28,6 +28,7 @@ public class SecurityReportApplicationServiceImpl implements SecurityReportUseCa
             String severity,
             String status,
             String service,
+            String version,
             Boolean slaBreached,
             Boolean hasFix,
             String query,
@@ -42,6 +43,7 @@ public class SecurityReportApplicationServiceImpl implements SecurityReportUseCa
                 sanitize(severity),
                 sanitize(status),
                 sanitize(service),
+                sanitize(version),
                 slaBreached,
                 hasFix,
                 sanitize(query),
@@ -128,6 +130,11 @@ public class SecurityReportApplicationServiceImpl implements SecurityReportUseCa
                 sanitize(text),
                 sanitize(actor)
         );
+    }
+
+    @Override
+    public Map<String, Object> deleteProjectProduct(String productName, String fallbackProjectName) {
+        return securityReportEnginePort.deleteProjectProduct(sanitize(productName), sanitize(fallbackProjectName));
     }
 
     private String sanitize(String value) {

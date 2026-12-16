@@ -57,8 +57,9 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiErrorResponse> handleUnexpectedException(Exception ex, WebRequest request) {
         if (ex instanceof ErrorResponse errorResponse
-                && errorResponse.getStatusCode().value() == HttpStatus.NOT_FOUND.value()) {
-            return buildResponse(HttpStatus.NOT_FOUND, ex.getMessage(), request);
+                && errorResponse.getStatusCode().is4xxClientError()) {
+            HttpStatus status = HttpStatus.resolve(errorResponse.getStatusCode().value());
+            return buildResponse(status != null ? status : HttpStatus.BAD_REQUEST, ex.getMessage(), request);
         }
         String traceId = getOrCreateTraceId(request);
         log.error("Unhandled error [traceId={}]: {}", traceId, ex.getMessage(), ex);

@@ -1,0 +1,235 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    
+    {
+      "type": "java",
+      "name": "[Cloud] Eureka Server",
+      "request": "launch",
+      "mainClass": "co.istad.eurekaserver.EurekaserverApplication",
+      "projectName": "eurekaserver",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Cloud] Config Server",
+      "request": "launch",
+      "mainClass": "co.istad.configserver.ConfigserverApplication",
+      "projectName": "configserver",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Cloud] IAM Service",
+      "request": "launch",
+      "mainClass": "co.istad.iam_service.IamServiceApplication",
+      "projectName": "iam-service",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Cloud] Gateway Server",
+      "request": "launch",
+      "mainClass": "co.istad.gateway_server.GatewayServerApplication",
+      "projectName": "gateway-server",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Cloud] Front BFF",
+      "request": "launch",
+      "mainClass": "co.istad.front_bff.FrontBffApplication",
+      "projectName": "front-bff",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Cloud] Admin BFF",
+      "request": "launch",
+      "mainClass": "co.istad.admin_bff.AdminBffApplication",
+      "projectName": "admin-bff",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] A8s Agent",
+      "request": "launch",
+      "mainClass": "co.istad.agent.A8sAgentApplication",
+      "projectName": "a8s-agent",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] Cluster Main",
+      "request": "launch",
+      "mainClass": "co.istad.cluster.main.A8sClusterMainApplication",
+      "projectName": "a8s-cluster-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] DBaaS Command",
+      "request": "launch",
+      "mainClass": "co.istad.dbaas.main.DbaasCommandMainApplication",
+      "projectName": "dbaas-command-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] DBaaS Query",
+      "request": "launch",
+      "mainClass": "co.istad.dbaas.main.DbaasQueryMainApplication",
+      "projectName": "dbaas-query-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] Git Integration",
+      "request": "launch",
+      "mainClass": "co.istad.git.main.GitMainApplication",
+      "projectName": "git-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] Orchestrator",
+      "request": "launch",
+      "mainClass": "co.istad.orchestrator.main.OrchestratorMainApplication",
+      "projectName": "orchestrator-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] Provisioner",
+      "request": "launch",
+      "mainClass": "co.istad.provisioner.A8sProvisionerServiceApplication",
+      "projectName": "provisioner-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] Workspace Command",
+      "request": "launch",
+      "mainClass": "co.istad.workspace.main.WorkspaceCommandMainApplication",
+      "projectName": "workspace-command-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Core] Workspace Query",
+      "request": "launch",
+      "mainClass": "co.istad.workspace.main.WorkspaceQueryMainApplication",
+      "projectName": "workspace-query-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[DevTools] DNS Ingress",
+      "request": "launch",
+      "mainClass": "co.istad.dns.main.DnsMainApplication",
+      "projectName": "dns-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[DevTools] Secret Manager",
+      "request": "launch",
+      "mainClass": "co.istad.secret.main.SecretMainApplication",
+      "projectName": "secret-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[DevTools] Terminal Console",
+      "request": "launch",
+      "mainClass": "co.istad.terminal.main.TerminalMainApplication",
+      "projectName": "terminal-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Ops] AI Copilot",
+      "request": "launch",
+      "mainClass": "co.istad.ai.main.AiCopilotMainApplication",
+      "projectName": "ai-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Ops] Audit",
+      "request": "launch",
+      "mainClass": "co.istad.audit.main.AuditMainApplication",
+      "projectName": "audit-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Ops] Backup",
+      "request": "launch",
+      "mainClass": "co.istad.backup.main.BackupMainApplication",
+      "projectName": "backup-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Ops] Billing",
+      "request": "launch",
+      "mainClass": "co.istad.billing.main.BillingMainApplication",
+      "projectName": "billing-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Ops] Monitoring Metrics",
+      "request": "launch",
+      "mainClass": "co.istad.monitoring.main.MonitoringMainApplication",
+      "projectName": "monitoring-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Ops] Notification",
+      "request": "launch",
+      "mainClass": "co.istad.notification.main.NotificationMainApplication",
+      "projectName": "notification-main",
+      "console": "integratedTerminal"
+    },
+    {
+      "type": "java",
+      "name": "[Ops] Security Scanner",
+      "request": "launch",
+      "mainClass": "co.istad.security.main.SecurityScannerMainApplication",
+      "projectName": "security-main",
+      "console": "integratedTerminal"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Group 1: Spring Cloud Core (Eureka + Config + IAM)",
+      "configurations": [
+        "[Cloud] Eureka Server",
+        "[Cloud] Config Server",
+        "[Cloud] IAM Service"
+      ],
+      "stopAll": true
+    },
+    {
+      "name": "Group 2: Spring Cloud Edge (Gateway + BFFs)",
+      "configurations": [
+        "[Cloud] Gateway Server",
+        "[Cloud] Front BFF",
+        "[Cloud] Admin BFF"
+      ],
+      "stopAll": true
+    },
+    {
+      "name": "Group 3: DevTools Services",
+      "configurations": [
+        "[DevTools] DNS Ingress",
+        "[DevTools] Secret Manager",
+        "[DevTools] Terminal Console"
+      ],
+      "stopAll": true
+    }
+  ]
+}

@@ -2,6 +2,14 @@
 # Shared defaults loaded by ALL microservices from Spring Cloud Config Server.
 # Individual <service-name>.yml files override any property defined here.
 # ==============================================================================
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: ${HIKARI_MAX_POOL_SIZE:4}
+      minimum-idle: ${HIKARI_MIN_IDLE:1}
+      idle-timeout: 60000
+      max-lifetime: 600000
+
 eureka:
   instance:
     instance-id: ${spring.application.name}:${server.port}

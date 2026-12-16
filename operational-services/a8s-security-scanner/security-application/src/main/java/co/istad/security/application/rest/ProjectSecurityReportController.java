@@ -104,6 +104,7 @@ public class ProjectSecurityReportController {
             @RequestParam(required = false, defaultValue = "") String severity,
             @RequestParam(required = false, defaultValue = "") String status,
             @RequestParam(required = false, defaultValue = "") String service,
+            @RequestParam(required = false, defaultValue = "") String version,
             @RequestParam(required = false) Boolean slaBreached,
             @RequestParam(required = false) Boolean hasFix,
             @RequestParam(required = false, defaultValue = "") String query,
@@ -117,7 +118,7 @@ public class ProjectSecurityReportController {
         String effectiveProduct = resolveEffectiveProductName(productName, authentication);
         String effectiveFallback = resolveEffectiveFallback(productName, fallbackProjectName);
         return ResponseEntity.ok(securityReportUseCase.searchFindings(
-                effectiveProduct, effectiveFallback, severity, status, service, slaBreached, hasFix, query, page, pageSize
+                effectiveProduct, effectiveFallback, severity, status, service, version, slaBreached, hasFix, query, page, pageSize
         ));
     }
 
@@ -256,6 +257,21 @@ public class ProjectSecurityReportController {
                 str(body.get("text")),
                 resolveActor(authentication)
         ));
+    }
+
+    @DeleteMapping
+    public ResponseEntity<Map<String, Object>> deleteProjectSecurityReport(
+            @PathVariable UUID projectId,
+            @RequestParam(value = "productName", required = false) String productName,
+            @RequestParam(value = "fallbackProjectName", required = false) String fallbackProjectName,
+            Authentication authentication
+    ) {
+        if (!canAccessWorkspaceProduct(projectId, productName, authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        String effectiveProduct = resolveEffectiveProductName(productName, authentication);
+        String effectiveFallback = resolveEffectiveFallback(productName, fallbackProjectName);
+        return ResponseEntity.ok(securityReportUseCase.deleteProjectProduct(effectiveProduct, effectiveFallback));
     }
 
     private boolean canAccessWorkspaceProduct(UUID projectId, String productName, Authentication authentication) {

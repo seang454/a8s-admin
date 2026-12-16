@@ -15,6 +15,7 @@ public interface SecurityReportUseCase {
             String severity,
             String status,
             String service,
+            String version,
             Boolean slaBreached,
             Boolean hasFix,
             String query,
@@ -55,4 +56,6 @@ public interface SecurityReportUseCase {
             String text,
             String actor
     );
+
+    Map<String, Object> deleteProjectProduct(String productName, String fallbackProjectName);
 }

@@ -22,6 +22,13 @@ public interface AgentProxyPort {
     boolean isAgentConnected(UUID clusterId);
 
     /**
+     * Returns the detected public remote IP of the connected agent (e.g. from cf-connecting-ip / x-forwarded-for / socket), if known.
+     */
+    default String getAgentRemoteIp(UUID clusterId) {
+        return null;
+    }
+
+    /**
      * Sends a Kubernetes API request through the agent WebSocket tunnel and returns the response.
      * Blocks until response arrives or times out.
      */

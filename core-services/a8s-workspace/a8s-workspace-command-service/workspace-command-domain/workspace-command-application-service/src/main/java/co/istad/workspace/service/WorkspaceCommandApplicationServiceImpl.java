@@ -162,7 +162,6 @@ public class WorkspaceCommandApplicationServiceImpl implements
     }
 
     @Override
-    @Transactional
     public void updateProjectStatus(UUID projectId, String status, String deployUrl) {
         log.info("Saga status sync: updating project {} -> status={}", projectId, status);
         try {

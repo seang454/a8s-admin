@@ -68,6 +68,130 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
     private final Map<UUID, LonghornPortForwardInfo> activeLonghornInfos = new ConcurrentHashMap<>();
     private final Set<UUID> cancelledBootstraps = ConcurrentHashMap.newKeySet();
 
+    @org.springframework.beans.factory.annotation.Value("${a8s.registry.url:${HARBOR_REGISTRY_URL:harbor-production.seang.shop}}")
+    private String registryUrl;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.registry.username:${HARBOR_USERNAME:}}")
+    private String registryUsername;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.registry.password:${HARBOR_PASSWORD:}}")
+    private String registryPassword;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.registry.secret-name:${HARBOR_PULL_SECRET_NAME:registry-secret}}")
+    private String registrySecretName;
+
+    @org.springframework.beans.factory.annotation.Value("${argocd.gitops-repo-token:${GITOPS_GITHUB_TOKEN:}}")
+    private String gitopsRepoTokenFallback;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.tls.cluster-issuer-name:${A8S_TLS_CLUSTER_ISSUER:letsencrypt-prod}}")
+    private String tlsClusterIssuerName;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.tls.acme-email:${A8S_TLS_ACME_EMAIL:pengseangsim210@gmail.com}}")
+    private String tlsAcmeEmail;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.tls.acme-server:${A8S_TLS_ACME_SERVER:https://acme-v02.api.letsencrypt.org/directory}}")
+    private String tlsAcmeServer;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.tls.ingress-class-name:${A8S_INGRESS_CLASS_NAME:traefik}}")
+    private String tlsIngressClassName;
+
+    private String resolveGitopsRepoToken() {
+        String token = argoCdProperties.getGitopsRepoToken();
+        if (token != null && !token.isBlank()) return token.trim();
+        return gitopsRepoTokenFallback != null ? gitopsRepoTokenFallback.trim() : "";
+    }
+
+    /**
+     * On service startup, automatically ensures the centralized Argo CD Hub cluster has
+     * the GitOps repository credentials Secret (using GITOPS_GITHUB_TOKEN from secrets.properties),
+     * eliminating manual kubectl secret creation on the Hub.
+     */
+    @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
+    public void ensureHubGitOpsRepoCredsOnStartup() {
+        if (!argoCdProperties.isEnabled()) return;
+        Thread t = new Thread(() -> {
+            try (KubernetesClient hubClient = buildHubKubernetesClient()) {
+                ensureHubGitOpsRepoCreds(hubClient);
+                ensureHubControllerScopedForAgent(hubClient);
+            } catch (Exception ex) {
+                log.warn("Could not auto-configure Central Argo CD Hub on startup: {}", ex.getMessage());
+            }
+        }, "argocd-hub-repo-creds-init");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * In Argo CD Agent managed mode, the Hub's argocd-application-controller must NOT reconcile
+     * cluster-* namespaces (spoke agents do that and stream live status back to Hub).
+     * Ensuring ARGOCD_APPLICATION_NAMESPACES="" on the Hub controller prevents Hub from overwriting
+     * spoke status with "error getting openapi resources" even on a fresh Hub VM.
+     */
+    private void ensureHubControllerScopedForAgent(KubernetesClient hubClient) {
+        try {
+            StatefulSet sts = hubClient.apps().statefulSets()
+                    .inNamespace("argocd")
+                    .withName("argocd-application-controller")
+                    .get();
+            if (sts == null || sts.getSpec() == null || sts.getSpec().getTemplate() == null
+                    || sts.getSpec().getTemplate().getSpec() == null
+                    || sts.getSpec().getTemplate().getSpec().getContainers() == null
+                    || sts.getSpec().getTemplate().getSpec().getContainers().isEmpty()) {
+                return;
+            }
+            Container container = sts.getSpec().getTemplate().getSpec().getContainers().get(0);
+            List<EnvVar> env = container.getEnv();
+            boolean alreadyScoped = env != null && env.stream().anyMatch(e ->
+                    "ARGOCD_APPLICATION_NAMESPACES".equals(e.getName()) && "argocd".equals(e.getValue()));
+            if (alreadyScoped) {
+                return;
+            }
+            hubClient.apps().statefulSets()
+                    .inNamespace("argocd")
+                    .withName("argocd-application-controller")
+                    .edit(s -> {
+                        Container c = s.getSpec().getTemplate().getSpec().getContainers().get(0);
+                        List<EnvVar> updated = c.getEnv() != null ? new ArrayList<>(c.getEnv()) : new ArrayList<>();
+                        updated.removeIf(e -> "ARGOCD_APPLICATION_NAMESPACES".equals(e.getName()));
+                        updated.add(new EnvVarBuilder().withName("ARGOCD_APPLICATION_NAMESPACES").withValue("argocd").build());
+                        c.setEnv(updated);
+                        return s;
+                    });
+            log.info("Configured Central Argo CD Hub 'argocd-application-controller' with ARGOCD_APPLICATION_NAMESPACES=\"argocd\" for Agent managed mode.");
+        } catch (Exception ex) {
+            log.debug("Could not scope Hub argocd-application-controller for Agent mode: {}", ex.getMessage());
+        }
+    }
+
+    private void ensureHubGitOpsRepoCreds(KubernetesClient hubClient) {
+        String token = resolveGitopsRepoToken();
+        if (token.isBlank()) return;
+
+        String secretName = (argoCdProperties.getGitopsRepoSecretName() != null && !argoCdProperties.getGitopsRepoSecretName().isBlank())
+                ? argoCdProperties.getGitopsRepoSecretName().trim() : "github-seang454-repo-creds";
+        String repoUrl = (argoCdProperties.getGitopsRepoUrl() != null && !argoCdProperties.getGitopsRepoUrl().isBlank())
+                ? argoCdProperties.getGitopsRepoUrl().trim() : "https://github.com/seang454";
+        String repoUser = (argoCdProperties.getGitopsRepoUsername() != null && !argoCdProperties.getGitopsRepoUsername().isBlank())
+                ? argoCdProperties.getGitopsRepoUsername().trim() : "seang454";
+
+        ensureNamespace(hubClient, "argocd");
+        Secret repoCreds = new SecretBuilder()
+                .withNewMetadata()
+                .withName(secretName)
+                .withNamespace("argocd")
+                .addToLabels("argocd.argoproj.io/secret-type", "repo-creds")
+                .addToLabels("app.kubernetes.io/managed-by", "a8s-cluster")
+                .endMetadata()
+                .withType("Opaque")
+                .addToStringData("type", "git")
+                .addToStringData("url", repoUrl)
+                .addToStringData("username", repoUser)
+                .addToStringData("password", token.trim())
+                .build();
+        hubClient.secrets().inNamespace("argocd").resource(repoCreds).forceConflicts().serverSideApply();
+        log.info("Ensured Central Argo CD Hub repo-creds Secret 'argocd/{}' for '{}'.", secretName, repoUrl);
+    }
+
     @Override
     public void cancelBootstrap(UUID clusterId) {
         if (clusterId != null) {
@@ -651,6 +775,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .withArgs(
                             "--entrypoints.web.address=:80",
                             "--entrypoints.websecure.address=:443",
+                            "--entrypoints.websecure.http.tls=true",
                             "--entrypoints.pgsql.address=:5432",
                             "--entrypoints.mysql.address=:3306",
                             "--entrypoints.mongodb.address=:27017",
@@ -880,7 +1005,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .withPlural(plural)
                     .withSingular(singular)
                     .endNames()
-                    .withScope("Namespaced");
+                    .withScope(crdName != null && crdName.startsWith("cluster") ? "Cluster" : "Namespaced");
             for (int i = 0; i < versions.length; i++) {
                 String v = versions[i];
                 boolean isStorage = (i == versions.length - 1);
@@ -888,6 +1013,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                         .withName(v)
                         .withServed(true)
                         .withStorage(isStorage)
+                        .withNewSubresources()
+                        .withNewStatus()
+                        .endStatus()
+                        .endSubresources()
                         .withNewSchema()
                         .withNewOpenAPIV3Schema()
                         .withType("object")
@@ -3506,6 +3635,18 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                 log.info("Created central hub namespace '{}' for argocd-agent spoke.", agentIdentity);
             }
 
+            // Sign spoke client certificate with CN=cluster-<uuid>
+            ArgoCdClientCertSigner.SignedClientCert signed = ArgoCdClientCertSigner.issueClientCert(
+                    agentIdentity, caCertPem, caKeyPem
+            );
+
+            // Build mTLS cluster config JSON (argocd-agent-resource-proxy:9090 requires client cert mTLS)
+            String certB64 = Base64.getEncoder().encodeToString(signed.certPem().getBytes(StandardCharsets.UTF_8));
+            String keyB64 = Base64.getEncoder().encodeToString(signed.keyPem().getBytes(StandardCharsets.UTF_8));
+            String caB64 = caSecret.getData().get("tls.crt");
+            String clusterConfigJson = "{\"tlsClientConfig\":{\"insecure\":false,\"caData\":\""
+                    + caB64 + "\",\"certData\":\"" + certB64 + "\",\"keyData\":\"" + keyB64 + "\"}}";
+
             // Ensure Argo CD cluster Secret exists in vm1's 'argocd' namespace so principal & Central UI map this agent
             Secret hubClusterSecret = new SecretBuilder()
                     .withNewMetadata()
@@ -3519,16 +3660,11 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .withStringData(Map.of(
                             "name", agentIdentity,
                             "server", "https://argocd-agent-resource-proxy:9090?agentName=" + agentIdentity,
-                            "config", "{\"tlsClientConfig\":{\"insecure\":true}}"
+                            "config", clusterConfigJson
                     ))
                     .build();
             hubClient.secrets().inNamespace("argocd").resource(hubClusterSecret).forceConflicts().serverSideApply();
-            log.info("Registered Argo CD cluster Secret 'argocd/{}' on central hub.", agentIdentity);
-
-            // Sign spoke client certificate with CN=cluster-<uuid>
-            ArgoCdClientCertSigner.SignedClientCert signed = ArgoCdClientCertSigner.issueClientCert(
-                    agentIdentity, caCertPem, caKeyPem
-            );
+            log.info("Registered mTLS Argo CD cluster Secret 'argocd/{}' on central hub.", agentIdentity);
 
             // Push Secret/argocd-agent-client-tls into the private spoke cluster via a8s-agent
             Secret clientTlsSecret = new SecretBuilder()
@@ -3545,6 +3681,64 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .build();
             spokeClient.secrets().inNamespace("argocd").resource(clientTlsSecret).forceConflicts().serverSideApply();
             log.info("Issued and applied mTLS Secret 'argocd/argocd-agent-client-tls' (CN={}) on spoke cluster.", agentIdentity);
+
+            // Mirror Hub Argo CD repo-creds & repository Secrets into the spoke cluster's 'argocd' namespace
+            // so spoke Argo CD can pull private GitOps repositories without manual SSH to client clusters.
+            mirrorHubRepoCredsToSpoke(hubClient, spokeClient, agentIdentity);
+        }
+    }
+
+    private void mirrorHubRepoCredsToSpoke(
+            KubernetesClient hubClient,
+            KubernetesClient spokeClient,
+            String agentIdentity
+    ) {
+        try {
+            ensureHubGitOpsRepoCreds(hubClient);
+            int mirrored = 0;
+            for (String secretType : List.of("repo-creds", "repository")) {
+                var hubSecrets = hubClient.secrets()
+                        .inNamespace("argocd")
+                        .withLabel("argocd.argoproj.io/secret-type", secretType)
+                        .list();
+                if (hubSecrets == null || hubSecrets.getItems() == null) continue;
+                for (Secret s : hubSecrets.getItems()) {
+                    if (s == null || s.getMetadata() == null || s.getMetadata().getName() == null) continue;
+                    Map<String, String> data = s.getData() != null ? new LinkedHashMap<>(s.getData()) : Map.of();
+                    Secret copy = new SecretBuilder()
+                            .withNewMetadata()
+                            .withName(s.getMetadata().getName())
+                            .withNamespace("argocd")
+                            .addToLabels("argocd.argoproj.io/secret-type", secretType)
+                            .addToLabels("a8s.istad.co/managed-by", "a8s-cluster")
+                            .endMetadata()
+                            .withType(s.getType() != null ? s.getType() : "Opaque")
+                            .withData(data)
+                            .build();
+                    spokeClient.secrets().inNamespace("argocd").resource(copy).forceConflicts().serverSideApply();
+                    mirrored++;
+                }
+            }
+            // Ensure spoke Argo CD enables Kustomize Helm inflation (--enable-helm) for app-template stacks
+            ConfigMap argocdCm = new ConfigMapBuilder()
+                    .withNewMetadata()
+                    .withName("argocd-cm")
+                    .withNamespace("argocd")
+                    .addToLabels("app.kubernetes.io/name", "argocd-cm")
+                    .addToLabels("app.kubernetes.io/part-of", "argocd")
+                    .endMetadata()
+                    .addToData("kustomize.buildOptions", "--enable-helm --load-restrictor LoadRestrictionsNone")
+                    .build();
+            spokeClient.configMaps().inNamespace("argocd").resource(argocdCm).forceConflicts().serverSideApply();
+            log.info("Ensured 'argocd/argocd-cm' has kustomize.buildOptions=--enable-helm --load-restrictor LoadRestrictionsNone on spoke '{}'.", agentIdentity);
+
+            syncRegistryPullSecretToSpoke(spokeClient, agentIdentity);
+
+            if (mirrored > 0) {
+                log.info("Mirrored {} Argo CD GitOps credential Secret(s) from Hub to spoke '{}'.", mirrored, agentIdentity);
+            }
+        } catch (Exception ex) {
+            log.warn("Could not mirror Hub repo-creds to spoke '{}': {}", agentIdentity, ex.getMessage());
         }
     }
 
@@ -3734,8 +3928,8 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     applyRenderedHelmManifests(client, kyvernoYaml, "kyverno", emit);
                     emit.accept("Policy Engine (Kyverno) manifests applied via A8S Agent tunnel.");
 
-                    // Give kube-apiserver a moment to establish Kyverno CRDs before applying starter policies
-                    try { Thread.sleep(2500); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    // Wait for kyverno-admission-controller webhook to be Ready before applying ClusterPolicies & Falco
+                    waitForDeploymentReady(client, "kyverno", "kyverno-admission-controller", 75, emit);
                     applyStarterKyvernoPolicies(cluster, emit);
 
                     if (includeFalco) {
@@ -3803,12 +3997,77 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         return stdout.toString();
     }
 
+    private void waitForNamespaceNotTerminating(
+            KubernetesClient client,
+            String namespaceName,
+            int maxWaitSeconds,
+            java.util.function.Consumer<String> emit
+    ) {
+        long deadline = System.currentTimeMillis() + (maxWaitSeconds * 1000L);
+        boolean announced = false;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                Namespace ns = client.namespaces().withName(namespaceName).get();
+                if (ns == null || ns.getMetadata() == null || ns.getMetadata().getDeletionTimestamp() == null) {
+                    return;
+                }
+                if (!announced) {
+                    emit.accept("Namespace '" + namespaceName + "' is finishing cleanup (Terminating) — waiting up to " + maxWaitSeconds + "s...");
+                    announced = true;
+                }
+            } catch (Exception ignored) {
+                return;
+            }
+            try {
+                Thread.sleep(2000);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        emit.accept("WARN: Namespace '" + namespaceName + "' is still terminating after " + maxWaitSeconds + "s.");
+    }
+
+    private void waitForDeploymentReady(
+            KubernetesClient client,
+            String namespaceName,
+            String deploymentName,
+            int maxWaitSeconds,
+            java.util.function.Consumer<String> emit
+    ) {
+        emit.accept("Waiting for " + namespaceName + "/" + deploymentName + " to become Ready...");
+        long deadline = System.currentTimeMillis() + (maxWaitSeconds * 1000L);
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                Deployment dep = client.apps().deployments().inNamespace(namespaceName).withName(deploymentName).get();
+                if (dep != null && dep.getStatus() != null
+                        && dep.getStatus().getReadyReplicas() != null
+                        && dep.getStatus().getReadyReplicas() >= 1) {
+                    emit.accept(namespaceName + "/" + deploymentName + " is Ready (1/1).");
+                    // Brief pause so kube-proxy/Service endpoints propagate
+                    try { Thread.sleep(2000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    return;
+                }
+            } catch (Exception ignored) {
+                // Keep polling
+            }
+            try {
+                Thread.sleep(2000);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        emit.accept("WARN: Timed out waiting for " + namespaceName + "/" + deploymentName + " readiness; continuing...");
+    }
+
     private void applyRenderedHelmManifests(
             KubernetesClient client,
             String renderedYaml,
             String targetNamespace,
             java.util.function.Consumer<String> emit
     ) {
+        waitForNamespaceNotTerminating(client, targetNamespace, 60, emit);
         ensureNamespace(client, targetNamespace);
         emit.accept("Ensured namespace '" + targetNamespace + "'. Parsing rendered Kubernetes manifests...");
 
@@ -4140,6 +4399,316 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             result.put("error", ex.getMessage());
         }
         return result;
+    }
+
+    @Override
+    public String detectClusterPublicIp(ClusterAggregate cluster) {
+        if (cluster == null || cluster.getId() == null) return null;
+        String fromEndpoint = extractPublicIpv4FromText(cluster.getApiServerEndpoint());
+        if (fromEndpoint != null) return fromEndpoint;
+
+        String fromAgentRemote = extractPublicIpv4FromText(agentProxyPort.getAgentRemoteIp(cluster.getId()));
+        if (fromAgentRemote != null) return fromAgentRemote;
+
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        boolean agentOnline = agentProxyPort.isAgentConnected(cluster.getId());
+        if (!hasKubeconfig && !agentOnline) return null;
+
+        try (KubernetesClient client = getClient(cluster)) {
+            // 1. Check LoadBalancer Services (e.g. a8s-system/traefik-ingress)
+            for (String ns : List.of("a8s-system", "ingress-nginx", "kube-system")) {
+                try {
+                    ServiceList svcs = client.services().inNamespace(ns).list();
+                    if (svcs != null && svcs.getItems() != null) {
+                        for (Service s : svcs.getItems()) {
+                            if (s.getStatus() != null && s.getStatus().getLoadBalancer() != null
+                                    && s.getStatus().getLoadBalancer().getIngress() != null) {
+                                for (LoadBalancerIngress ing : s.getStatus().getLoadBalancer().getIngress()) {
+                                    String ip = extractPublicIpv4FromText(ing.getIp());
+                                    if (ip != null) return ip;
+                                }
+                            }
+                            if (s.getSpec() != null && s.getSpec().getExternalIPs() != null) {
+                                for (String ext : s.getSpec().getExternalIPs()) {
+                                    String ip = extractPublicIpv4FromText(ext);
+                                    if (ip != null) return ip;
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // 2. Check Node ExternalIP addresses and annotations
+            NodeList nodes = client.nodes().list();
+            if (nodes != null && nodes.getItems() != null) {
+                for (Node n : nodes.getItems()) {
+                    if (n.getStatus() != null && n.getStatus().getAddresses() != null) {
+                        for (NodeAddress addr : n.getStatus().getAddresses()) {
+                            if ("ExternalIP".equalsIgnoreCase(addr.getType())) {
+                                String ip = extractPublicIpv4FromText(addr.getAddress());
+                                if (ip != null) return ip;
+                            }
+                        }
+                    }
+                    if (n.getMetadata() != null && n.getMetadata().getAnnotations() != null) {
+                        for (String val : n.getMetadata().getAnnotations().values()) {
+                            String ip = extractPublicIpv4FromText(val);
+                            if (ip != null) return ip;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.debug("Could not detect public IP for cluster '{}': {}", cluster.getName(), ex.getMessage());
+        }
+        return null;
+    }
+
+    private static String extractPublicIpv4FromText(String text) {
+        if (text == null || text.isBlank()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b((?:\\d{1,3}\\.){3}\\d{1,3})\\b").matcher(text);
+        while (m.find()) {
+            String ip = m.group(1);
+            if (isPublicIpv4(ip)) return ip;
+        }
+        return null;
+    }
+
+    private static boolean isPublicIpv4(String ip) {
+        if (ip == null || ip.isBlank()) return false;
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) return false;
+        try {
+            int a = Integer.parseInt(parts[0]);
+            int b = Integer.parseInt(parts[1]);
+            int c = Integer.parseInt(parts[2]);
+            int d = Integer.parseInt(parts[3]);
+            if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
+            if (a == 10 || a == 127 || a == 0) return false;
+            if (a == 172 && b >= 16 && b <= 31) return false;
+            if (a == 192 && b == 168) return false;
+            if (a == 169 && b == 254) return false;
+            if (a == 100 && b >= 64 && b <= 127) return false;
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public void syncRegistryPullSecrets(ClusterAggregate cluster) {
+        if (cluster == null || cluster.getId() == null) return;
+        if (registryUsername == null || registryUsername.isBlank() || registryPassword == null || registryPassword.isBlank()) {
+            return;
+        }
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        boolean agentOnline = agentProxyPort.isAgentConnected(cluster.getId());
+        if (!hasKubeconfig && !agentOnline) return;
+
+        try (KubernetesClient client = getClient(cluster)) {
+            String label = cluster.getName() != null ? cluster.getName() : cluster.getId().toString();
+            syncRegistryPullSecretToSpoke(client, label);
+        } catch (Exception ex) {
+            log.debug("Failed to sync registry pull secret on cluster '{}': {}", cluster.getName(), ex.getMessage());
+        }
+    }
+
+    private void syncRegistryPullSecretToSpoke(KubernetesClient spokeClient, String clusterLabel) {
+        if (registryUsername == null || registryUsername.isBlank() || registryPassword == null || registryPassword.isBlank()) {
+            log.debug("Skipping Harbor registry pull secret sync for '{}': HARBOR_USERNAME/HARBOR_PASSWORD not configured.", clusterLabel);
+            return;
+        }
+        String server = (registryUrl != null && !registryUrl.isBlank())
+                ? registryUrl.trim().replaceFirst("^https?://", "").replaceAll("/+$", "")
+                : "harbor-production.seang.shop";
+        String secretName = (registrySecretName != null && !registrySecretName.isBlank())
+                ? registrySecretName.trim() : "registry-secret";
+
+        try {
+            String auth = Base64.getEncoder().encodeToString(
+                    (registryUsername.trim() + ":" + registryPassword).getBytes(StandardCharsets.UTF_8));
+            String dockerConfigJson = "{\"auths\":{\"" + server + "\":{\"username\":\""
+                    + registryUsername.trim().replace("\\", "\\\\").replace("\"", "\\\"")
+                    + "\",\"password\":\""
+                    + registryPassword.replace("\\", "\\\\").replace("\"", "\\\"")
+                    + "\",\"auth\":\"" + auth + "\"}}}";
+            String encodedConfig = Base64.getEncoder().encodeToString(
+                    dockerConfigJson.getBytes(StandardCharsets.UTF_8));
+
+            // 1. Ensure template secret exists in a8s-system
+            ensureNamespace(spokeClient, "a8s-system");
+            Secret templateSecret = new SecretBuilder()
+                    .withNewMetadata()
+                    .withName(secretName)
+                    .withNamespace("a8s-system")
+                    .addToLabels("app.kubernetes.io/managed-by", "a8s-cluster")
+                    .endMetadata()
+                    .withType("kubernetes.io/dockerconfigjson")
+                    .withData(Map.of(".dockerconfigjson", encodedConfig))
+                    .build();
+            spokeClient.secrets().inNamespace("a8s-system").resource(templateSecret).forceConflicts().serverSideApply();
+
+            // 2. Sync into every active ws-* workspace namespace on the cluster
+            int syncedNamespaces = 0;
+            NamespaceList namespaces = spokeClient.namespaces().list();
+            if (namespaces != null && namespaces.getItems() != null) {
+                for (Namespace ns : namespaces.getItems()) {
+                    String nsName = ns.getMetadata() != null ? ns.getMetadata().getName() : null;
+                    if (nsName == null || !nsName.startsWith("ws-")) continue;
+                    String phase = ns.getStatus() != null ? ns.getStatus().getPhase() : null;
+                    if ("Terminating".equalsIgnoreCase(phase)) continue;
+
+                    Secret wsSecret = new SecretBuilder()
+                            .withNewMetadata()
+                            .withName(secretName)
+                            .withNamespace(nsName)
+                            .addToLabels("app.kubernetes.io/managed-by", "a8s-cluster")
+                            .endMetadata()
+                            .withType("kubernetes.io/dockerconfigjson")
+                            .withData(Map.of(".dockerconfigjson", encodedConfig))
+                            .build();
+                    spokeClient.secrets().inNamespace(nsName).resource(wsSecret).forceConflicts().serverSideApply();
+                    syncedNamespaces++;
+                }
+            }
+
+            // 3. If Kyverno is installed, ensure ClusterPolicy auto-clones registry-secret into all future ws-* namespaces
+            try {
+                boolean hasKyvernoCrd = spokeClient.apiextensions().v1().customResourceDefinitions()
+                        .withName("clusterpolicies.kyverno.io").get() != null;
+                if (hasKyvernoCrd) {
+                    String policyYaml = "apiVersion: kyverno.io/v1\n"
+                            + "kind: ClusterPolicy\n"
+                            + "metadata:\n"
+                            + "  name: a8s-sync-registry-secret\n"
+                            + "  labels:\n"
+                            + "    app.kubernetes.io/managed-by: a8s-cluster\n"
+                            + "spec:\n"
+                            + "  generateExisting: true\n"
+                            + "  rules:\n"
+                            + "    - name: sync-harbor-registry-secret\n"
+                            + "      match:\n"
+                            + "        any:\n"
+                            + "          - resources:\n"
+                            + "              kinds:\n"
+                            + "                - Namespace\n"
+                            + "              names:\n"
+                            + "                - 'ws-*'\n"
+                            + "      generate:\n"
+                            + "        apiVersion: v1\n"
+                            + "        kind: Secret\n"
+                            + "        name: " + secretName + "\n"
+                            + "        namespace: '{{request.object.metadata.name}}'\n"
+                            + "        synchronize: true\n"
+                            + "        clone:\n"
+                            + "          namespace: a8s-system\n"
+                            + "          name: " + secretName + "\n";
+                    try (InputStream is = new java.io.ByteArrayInputStream(policyYaml.getBytes(StandardCharsets.UTF_8))) {
+                        spokeClient.load(is).forceConflicts().serverSideApply();
+                    }
+                }
+            } catch (Exception kyvEx) {
+                log.debug("Skipping Kyverno registry-secret ClusterPolicy on '{}': {}", clusterLabel, kyvEx.getMessage());
+            }
+
+            // 4. If cert-manager is installed, heal cert-manager CRDs (Cluster scope + status subresource) and ensure ClusterIssuer
+            try {
+                var existingCiCrd = spokeClient.apiextensions().v1().customResourceDefinitions()
+                        .withName("clusterissuers.cert-manager.io").get();
+                if (existingCiCrd != null) {
+                    // Heal wrong Namespaced scope on clusterissuers.cert-manager.io from older bootstrap
+                    if (existingCiCrd.getSpec() != null && !"Cluster".equalsIgnoreCase(existingCiCrd.getSpec().getScope())) {
+                        log.info("Healing clusterissuers.cert-manager.io scope from Namespaced -> Cluster on '{}'...", clusterLabel);
+                        spokeClient.apiextensions().v1().customResourceDefinitions()
+                                .withName("clusterissuers.cert-manager.io").delete();
+                        ensureCrd(spokeClient, "clusterissuers.cert-manager.io", "cert-manager.io", "ClusterIssuer", "clusterissuers", "clusterissuer", "v1");
+                    }
+                    // Ensure status subresource exists on all cert-manager CRDs so cert-manager controller can update /status
+                    for (String cmCrdName : List.of(
+                            "certificates.cert-manager.io",
+                            "certificaterequests.cert-manager.io",
+                            "issuers.cert-manager.io",
+                            "clusterissuers.cert-manager.io",
+                            "orders.acme.cert-manager.io",
+                            "challenges.acme.cert-manager.io")) {
+                        try {
+                            var cmCrd = spokeClient.apiextensions().v1().customResourceDefinitions().withName(cmCrdName).get();
+                            if (cmCrd != null && cmCrd.getSpec() != null && cmCrd.getSpec().getVersions() != null) {
+                                boolean missingStatus = cmCrd.getSpec().getVersions().stream()
+                                        .anyMatch(v -> v.getSubresources() == null || v.getSubresources().getStatus() == null);
+                                if (missingStatus) {
+                                    spokeClient.apiextensions().v1().customResourceDefinitions()
+                                            .withName(cmCrdName)
+                                            .edit(c -> {
+                                                for (var v : c.getSpec().getVersions()) {
+                                                    if (v.getSubresources() == null) {
+                                                        v.setSubresources(new io.fabric8.kubernetes.api.model.apiextensions.v1.CustomResourceSubresourcesBuilder()
+                                                                .withNewStatus().endStatus().build());
+                                                    } else if (v.getSubresources().getStatus() == null) {
+                                                        v.getSubresources().setStatus(new io.fabric8.kubernetes.api.model.apiextensions.v1.CustomResourceSubresourceStatus());
+                                                    }
+                                                }
+                                                return c;
+                                            });
+                                    log.info("Enabled status subresource on CRD '{}' on '{}'.", cmCrdName, clusterLabel);
+                                }
+                            }
+                        } catch (Exception patchEx) {
+                            log.debug("Could not patch status subresource on '{}': {}", cmCrdName, patchEx.getMessage());
+                        }
+                    }
+
+                    String issuerName = (tlsClusterIssuerName != null && !tlsClusterIssuerName.isBlank())
+                            ? tlsClusterIssuerName.trim() : "letsencrypt-prod";
+                    String acmeEmail = (tlsAcmeEmail != null && !tlsAcmeEmail.isBlank())
+                            ? tlsAcmeEmail.trim() : "pengseangsim210@gmail.com";
+                    String acmeServer = (tlsAcmeServer != null && !tlsAcmeServer.isBlank())
+                            ? tlsAcmeServer.trim() : "https://acme-v02.api.letsencrypt.org/directory";
+                    String ingressClass = (tlsIngressClassName != null && !tlsIngressClassName.isBlank())
+                            ? tlsIngressClassName.trim() : "traefik";
+
+                    io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext issuerCtx =
+                            new io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext.Builder()
+                                    .withGroup("cert-manager.io")
+                                    .withVersion("v1")
+                                    .withKind("ClusterIssuer")
+                                    .withPlural("clusterissuers")
+                                    .withNamespaced(false)
+                                    .build();
+
+                    var existingIssuer = spokeClient.genericKubernetesResources(issuerCtx)
+                            .withName(issuerName)
+                            .get();
+                    if (existingIssuer == null) {
+                        String issuerJson = "{"
+                                + "\"apiVersion\":\"cert-manager.io/v1\","
+                                + "\"kind\":\"ClusterIssuer\","
+                                + "\"metadata\":{\"name\":\"" + issuerName + "\",\"labels\":{\"app.kubernetes.io/managed-by\":\"a8s-cluster\"}},"
+                                + "\"spec\":{\"acme\":{"
+                                + "\"email\":\"" + acmeEmail + "\","
+                                + "\"server\":\"" + acmeServer + "\","
+                                + "\"privateKeySecretRef\":{\"name\":\"" + issuerName + "-account-key\"},"
+                                + "\"solvers\":[{\"http01\":{\"ingress\":{\"ingressClassName\":\"" + ingressClass + "\"}}}]"
+                                + "}}}";
+                        spokeClient.genericKubernetesResources(issuerCtx)
+                                .load(new java.io.ByteArrayInputStream(issuerJson.getBytes(StandardCharsets.UTF_8)))
+                                .create();
+                        log.info("Created cert-manager ClusterIssuer '{}' (email={}, ingressClass={}) on '{}'.",
+                                issuerName, acmeEmail, ingressClass, clusterLabel);
+                    }
+                }
+            } catch (Exception cmEx) {
+                log.warn("Could not ensure cert-manager ClusterIssuer on '{}': {}", clusterLabel, cmEx.getMessage());
+            }
+
+            if (syncedNamespaces > 0) {
+                log.info("Synced Harbor pull secret '{}' ({}) to a8s-system + {} workspace namespace(s) on '{}'.",
+                        secretName, server, syncedNamespaces, clusterLabel);
+            }
+        } catch (Exception ex) {
+            log.warn("Could not sync Harbor pull secret '{}' to spoke '{}': {}", secretName, clusterLabel, ex.getMessage());
+        }
     }
 
     @Override

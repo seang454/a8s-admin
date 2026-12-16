@@ -93,6 +93,17 @@ public class WorkspaceProjection {
                 .build();
 
         if (projectRepositoryPort != null) {
+            projectRepositoryPort.findById(event.projectId()).ifPresent(existing -> {
+                if (existing.getServicesConfigJson() != null && !existing.getServicesConfigJson().isBlank()) {
+                    aggregate.setServicesConfigJson(existing.getServicesConfigJson());
+                }
+                if (existing.getDeployUrl() != null && !existing.getDeployUrl().isBlank()) {
+                    aggregate.setDeployUrl(existing.getDeployUrl());
+                }
+                if (existing.isAutoDeployEnabled()) {
+                    aggregate.setAutoDeployEnabled(true);
+                }
+            });
             projectRepositoryPort.save(aggregate);
         }
     }

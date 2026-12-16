@@ -11,7 +11,9 @@ import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.HttpStatusCodeException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.util.UriComponentsBuilder;
 
@@ -22,6 +24,7 @@ import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Hexagonal Outbound Adapter connecting A8S to DefectDojo REST API v2.
@@ -34,6 +37,12 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
 
     private static final ParameterizedTypeReference<Map<String, Object>> MAP_TYPE =
             new ParameterizedTypeReference<>() {};
+    private static final long CACHE_TTL_MS = 60_000L;
+
+    private record CachedList(List<Map<String, Object>> items, long expiresAtMs) {}
+
+    private final ConcurrentHashMap<String, CachedList> paginatedCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> inFlightLocks = new ConcurrentHashMap<>();
 
     private final RestClient restClient;
     private final String baseUrl;
@@ -42,7 +51,7 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
     public DefectDojoSecurityReportAdapter(
             @Value("${a8s.security-report.base-url:https://defectdojo-production.seang.shop}") String baseUrl,
             @Value("${a8s.security-report.token:}") String token,
-            @Value("${a8s.security-report.timeout-seconds:15}") int timeoutSeconds
+            @Value("${a8s.security-report.timeout-seconds:30}") int timeoutSeconds
     ) {
         this.baseUrl = trimTrailingSlash(baseUrl);
         this.token = token == null ? "" : token.trim();
@@ -263,6 +272,7 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
             String severity,
             String status,
             String service,
+            String version,
             Boolean slaBreached,
             Boolean hasFix,
             String query,
@@ -289,6 +299,8 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
         long productId = toLong(productOpt.get().get("id"));
         List<Map<String, Object>> engagements = fetchAllPaginated("/api/v2/engagements/", Map.of("product", String.valueOf(productId)), 200);
         Map<Long, String> engagementServiceMap = buildEngagementServiceMap(engagements);
+        List<Map<String, Object>> tests = fetchAllPaginated("/api/v2/tests/", Map.of("engagement__product", String.valueOf(productId)), 200);
+        Map<Long, String> testVersionMap = buildTestVersionMap(tests, engagements);
         List<Map<String, Object>> rawFindings = fetchAllPaginated("/api/v2/findings/", Map.of("test__engagement__product", String.valueOf(productId)), 500);
 
         Map<String, Integer> severityFacet = new LinkedHashMap<>();
@@ -306,6 +318,7 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
         statusFacet.put("RISK_ACCEPTED", 0);
 
         Map<String, Integer> serviceFacet = new TreeMap<>();
+        Map<String, Integer> versionFacet = new LinkedHashMap<>();
 
         List<Map<String, Object>> filtered = new ArrayList<>();
         String qLower = query == null ? "" : query.toLowerCase(Locale.ROOT).trim();
@@ -315,6 +328,13 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
                 continue;
             }
             Map<String, Object> normalized = normalizeFindingSummary(f, engagementServiceMap);
+            long testId = toLong(f.get("test"));
+            String fVersion = testVersionMap.getOrDefault(testId, "");
+            if (StringUtils.hasText(fVersion)) {
+                normalized.put("versionLabel", fVersion);
+                versionFacet.merge(fVersion, 1, Integer::sum);
+            }
+
             String fSev = asString(normalized.get("severity"));
             String fStatus = asString(normalized.get("status"));
             String fService = asString(normalized.get("serviceName"));
@@ -325,6 +345,9 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
             statusFacet.computeIfPresent(fStatus, (k, v) -> v + 1);
             serviceFacet.merge(fService, 1, Integer::sum);
 
+            if (StringUtils.hasText(version) && !version.equalsIgnoreCase(fVersion)) {
+                continue;
+            }
             if (StringUtils.hasText(severity) && !severity.equalsIgnoreCase(fSev)) {
                 continue;
             }
@@ -346,7 +369,8 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
                         asString(normalized.get("cve")) + " " +
                         asString(normalized.get("componentName")) + " " +
                         asString(normalized.get("filePath")) + " " +
-                        fService
+                        fService + " " +
+                        fVersion
                 ).toLowerCase(Locale.ROOT);
                 if (!haystack.contains(qLower)) {
                     continue;
@@ -370,6 +394,7 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
         facets.put("severities", severityFacet);
         facets.put("statuses", statusFacet);
         facets.put("services", serviceFacet);
+        facets.put("versions", versionFacet);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("configured", true);
@@ -753,6 +778,50 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
         return getFindingDetail(productName, fallbackProjectName, findingId);
     }
 
+    @Override
+    public Map<String, Object> deleteProjectProduct(String productName, String fallbackProjectName) {
+        if (!StringUtils.hasText(token) || !StringUtils.hasText(fallbackProjectName)) {
+            return Map.of("deleted", false, "reason", "Not configured or project name missing.");
+        }
+        String workspaceNs = "";
+        if (StringUtils.hasText(productName)) {
+            workspaceNs = productName.trim();
+            if (workspaceNs.startsWith("Workspace - ")) {
+                workspaceNs = workspaceNs.substring("Workspace - ".length()).trim();
+            }
+        }
+        List<String> projectScopedCandidates = new ArrayList<>();
+        String proj = fallbackProjectName.trim();
+        if (StringUtils.hasText(workspaceNs) && !proj.equalsIgnoreCase(workspaceNs)) {
+            projectScopedCandidates.add(workspaceNs + "-" + proj);
+        }
+        projectScopedCandidates.add(proj);
+
+        for (String candidate : projectScopedCandidates) {
+            if (candidate.startsWith("Workspace - ")) continue;
+            List<Map<String, Object>> exact = fetchAllPaginated("/api/v2/products/", Map.of("name_exact", candidate), 5);
+            if (!exact.isEmpty()) {
+                long productId = toLong(exact.get(0).get("id"));
+                String matchedName = asString(exact.get(0).get("name"));
+                if (productId > 0 && !matchedName.startsWith("Workspace - ")) {
+                    try {
+                        restClient.delete()
+                                .uri("/api/v2/products/" + productId + "/")
+                                .retrieve()
+                                .toBodilessEntity();
+                        paginatedCache.clear();
+                        log.info("Deleted project-scoped Security Report product '{}' (id={})", matchedName, productId);
+                        return Map.of("deleted", true, "productName", matchedName, "productId", productId);
+                    } catch (Exception ex) {
+                        log.warn("Failed to delete Security Report product '{}' (id={}): {}", matchedName, productId, ex.getMessage());
+                        return Map.of("deleted", false, "productName", matchedName, "error", ex.getMessage());
+                    }
+                }
+            }
+        }
+        return Map.of("deleted", false, "reason", "No project-scoped security report product found.");
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Multi-tenant Product & Finding ownership helpers
     // ─────────────────────────────────────────────────────────────────────────
@@ -767,6 +836,23 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
 
     private Optional<Map<String, Object>> resolveProduct(String productName, String fallbackProjectName) {
         List<String> candidates = new ArrayList<>();
+        String workspaceNs = "";
+        if (StringUtils.hasText(productName)) {
+            workspaceNs = productName.trim();
+            if (workspaceNs.startsWith("Workspace - ")) {
+                workspaceNs = workspaceNs.substring("Workspace - ".length()).trim();
+            }
+        }
+        // 1. Prefer project-scoped product first (e.g. "ws-seang-da9e24-wedding-project" for Monolith)
+        //    so a Monolith project does not inherit another project's workspace-level findings.
+        if (StringUtils.hasText(fallbackProjectName)) {
+            String proj = fallbackProjectName.trim();
+            if (StringUtils.hasText(workspaceNs) && !proj.equalsIgnoreCase(workspaceNs)) {
+                candidates.add(workspaceNs + "-" + proj);
+            }
+            candidates.add(proj);
+        }
+        // 2. Fallback to workspace-scoped product (e.g. "Workspace - ws-seang-da9e24" for Microservices)
         if (StringUtils.hasText(productName)) {
             candidates.add(productName.trim());
             if (!productName.startsWith("Workspace - ")) {
@@ -774,7 +860,6 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
             }
         }
         if (StringUtils.hasText(fallbackProjectName)) {
-            candidates.add(fallbackProjectName.trim());
             candidates.add("Workspace - " + fallbackProjectName.trim());
         }
 
@@ -903,6 +988,65 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
             map.put(id, extractServiceFromEngagementName(name));
         }
         return map;
+    }
+
+    private Map<Long, String> buildTestVersionMap(List<Map<String, Object>> tests, List<Map<String, Object>> engagements) {
+        Map<Long, Map<String, Object>> engById = new HashMap<>();
+        for (Map<String, Object> e : engagements) {
+            engById.put(toLong(e.get("id")), e);
+        }
+        // Sort newest tests first so LinkedHashMap iteration preserves newest versions first
+        List<Map<String, Object>> sortedTests = new ArrayList<>(tests);
+        sortedTests.sort((a, b) -> Long.compare(toLong(b.get("id")), toLong(a.get("id"))));
+
+        Map<Long, String> map = new LinkedHashMap<>();
+        for (Map<String, Object> t : sortedTests) {
+            long testId = toLong(t.get("id"));
+            Map<String, Object> eng = engById.get(toLong(t.get("engagement")));
+            String label = resolveTestVersionLabel(t, eng);
+            if (StringUtils.hasText(label)) {
+                map.put(testId, label);
+            }
+        }
+        return map;
+    }
+
+    private String resolveTestVersionLabel(Map<String, Object> test, Map<String, Object> eng) {
+        String ver = asString(test.get("version"));
+        if (!StringUtils.hasText(ver) && eng != null) {
+            ver = asString(eng.get("version"));
+        }
+        if (StringUtils.hasText(ver)) {
+            return ver.trim();
+        }
+        String buildId = asString(test.get("build_id"));
+        if (!StringUtils.hasText(buildId) && eng != null) {
+            buildId = asString(eng.get("build_id"));
+        }
+        if (StringUtils.hasText(buildId)) {
+            String cleaned = buildId.trim();
+            return cleaned.startsWith("#") || cleaned.toLowerCase(Locale.ROOT).startsWith("build")
+                    ? cleaned
+                    : "Build #" + cleaned;
+        }
+        if (eng != null) {
+            String engName = asString(eng.get("name")).trim();
+            if (engName.matches("^Jenkins-(\\d+)-.*")) {
+                return "Build #" + engName.replaceFirst("^Jenkins-(\\d+)-.*", "$1");
+            }
+        }
+        String branch = asString(test.get("branch_tag"));
+        if (!StringUtils.hasText(branch) && eng != null) {
+            branch = asString(eng.get("branch_tag"));
+        }
+        if (StringUtils.hasText(branch)) {
+            return branch.trim();
+        }
+        String date = asString(test.get("target_start"));
+        if (date.length() >= 10) {
+            return "Scan " + date.substring(0, 10);
+        }
+        return "Latest";
     }
 
     private String resolveServiceNameForFinding(Map<String, Object> f, Map<Long, String> engagementServiceMap) {
@@ -1041,23 +1185,71 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
     // ─────────────────────────────────────────────────────────────────────────
 
     private List<Map<String, Object>> fetchAllPaginated(String path, Map<String, String> queryParams, int limit) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath(path)
-                .queryParam("limit", limit);
-        queryParams.forEach(uri::queryParam);
-        Map<String, Object> response = getJson(uri.build().toUriString());
-        Object results = response.get("results");
-        if (results instanceof List<?> list) {
-            List<Map<String, Object>> out = new ArrayList<>();
-            for (Object item : list) {
-                if (item instanceof Map<?, ?> m) {
-                    @SuppressWarnings("unchecked")
-                    Map<String, Object> cast = (Map<String, Object>) m;
-                    out.add(cast);
-                }
+        boolean isFindings = "/api/v2/findings/".equals(path);
+        int pageSize = isFindings ? 100 : limit;
+        int maxPages = isFindings ? 20 : (limit >= 100 ? 10 : 1);
+
+        Map<String, String> effectiveParams = new TreeMap<>(queryParams);
+        if (isFindings && !effectiveParams.containsKey("duplicate")) {
+            effectiveParams.put("duplicate", "false");
+        }
+
+        UriComponentsBuilder baseUri = UriComponentsBuilder.fromPath(path)
+                .queryParam("limit", pageSize);
+        effectiveParams.forEach(baseUri::queryParam);
+        String cacheKey = baseUri.build().toUriString();
+
+        long now = System.currentTimeMillis();
+        CachedList cached = paginatedCache.get(cacheKey);
+        if (cached != null && now < cached.expiresAtMs()) {
+            return cached.items();
+        }
+
+        // Single-flight per URI: prevents concurrent UI requests from saturating upstream workers
+        Object lock = inFlightLocks.computeIfAbsent(cacheKey, k -> new Object());
+        synchronized (lock) {
+            long recheckNow = System.currentTimeMillis();
+            CachedList recheck = paginatedCache.get(cacheKey);
+            if (recheck != null && recheckNow < recheck.expiresAtMs()) {
+                return recheck.items();
             }
+
+            List<Map<String, Object>> all = new ArrayList<>();
+            int offset = 0;
+            for (int page = 0; page < maxPages; page++) {
+                UriComponentsBuilder pageUri = UriComponentsBuilder.fromPath(path)
+                        .queryParam("limit", pageSize);
+                if (offset > 0) {
+                    pageUri.queryParam("offset", offset);
+                }
+                effectiveParams.forEach(pageUri::queryParam);
+
+                Map<String, Object> response = getJson(pageUri.build().toUriString());
+                Object results = response.get("results");
+                int batchCount = 0;
+                if (results instanceof List<?> list) {
+                    for (Object item : list) {
+                        if (item instanceof Map<?, ?> m) {
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> cast = (Map<String, Object>) m;
+                            all.add(cast);
+                            batchCount++;
+                        }
+                    }
+                }
+
+                Object next = response.get("next");
+                boolean hasNext = next != null && !String.valueOf(next).isBlank() && !"null".equalsIgnoreCase(String.valueOf(next));
+                if (!hasNext || batchCount < pageSize) {
+                    break;
+                }
+                offset += pageSize;
+            }
+
+            List<Map<String, Object>> out = List.copyOf(all);
+            paginatedCache.put(cacheKey, new CachedList(out, System.currentTimeMillis() + CACHE_TTL_MS));
             return out;
         }
-        return List.of();
     }
 
     private Map<String, Object> getJson(String uri) {
@@ -1073,6 +1265,18 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
                     ex.getStatusCode().value() == 404 ? HttpStatus.NOT_FOUND : HttpStatus.BAD_GATEWAY,
                     "Security Engine returned HTTP " + ex.getStatusCode().value() + "."
             );
+        } catch (ResourceAccessException ex) {
+            log.warn("Security Engine GET {} unreachable/timed out: {}", uri, ex.getMessage());
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_GATEWAY,
+                    "Security Engine is temporarily unreachable or timed out. Please retry in a moment."
+            );
+        } catch (RestClientException ex) {
+            log.warn("Security Engine GET {} failed to parse response: {}", uri, ex.getMessage());
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_GATEWAY,
+                    "Security Engine returned an invalid response. Please retry in a moment."
+            );
         }
     }
 
@@ -1084,6 +1288,7 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
                     .body(payload)
                     .retrieve()
                     .toBodilessEntity();
+            paginatedCache.clear();
         } catch (HttpStatusCodeException ex) {
             log.warn("Security Engine PATCH {} failed with HTTP {}: {}", uri, ex.getStatusCode().value(), ex.getResponseBodyAsString());
             throw new ResponseStatusException(
@@ -1101,6 +1306,7 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
                     .body(payload)
                     .retrieve()
                     .toBodilessEntity();
+            paginatedCache.clear();
         } catch (HttpStatusCodeException ex) {
             log.warn("Security Engine POST {} failed with HTTP {}: {}", uri, ex.getStatusCode().value(), ex.getResponseBodyAsString());
             throw new ResponseStatusException(
@@ -1149,7 +1355,8 @@ public class DefectDojoSecurityReportAdapter implements SecurityReportEnginePort
         return Map.of(
                 "severities", Map.of("Critical", 0, "High", 0, "Medium", 0, "Low", 0, "Info", 0),
                 "statuses", Map.of("ACTIVE", 0, "VERIFIED", 0, "MITIGATED", 0, "FALSE_POSITIVE", 0, "RISK_ACCEPTED", 0),
-                "services", Map.of()
+                "services", Map.of(),
+                "versions", Map.of()
         );
     }
 

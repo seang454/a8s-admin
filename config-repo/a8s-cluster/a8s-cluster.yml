@@ -102,6 +102,19 @@ a8s:
     grpc-target: ${A8S_AGENT_GRPC_TARGET:}
     grpc-tls: ${A8S_AGENT_GRPC_TLS:false}
     image: ${A8S_AGENT_IMAGE:seang454/a8s-agent:1.0.0}
+  registry:
+    url: ${HARBOR_REGISTRY_URL:harbor-production.seang.shop}
+    username: ${HARBOR_USERNAME:}
+    password: ${HARBOR_PASSWORD:}
+    secret-name: ${HARBOR_PULL_SECRET_NAME:registry-secret}
+  dns:
+    service-url: ${A8S_DNS_SERVICE_URL:http://localhost:20268}
+    platform-domain: ${A8S_PLATFORM_DOMAIN:seang.shop}
+  tls:
+    cluster-issuer-name: ${A8S_TLS_CLUSTER_ISSUER:letsencrypt-prod}
+    acme-email: ${A8S_TLS_ACME_EMAIL:pengseangsim210@gmail.com}
+    acme-server: ${A8S_TLS_ACME_SERVER:https://acme-v02.api.letsencrypt.org/directory}
+    ingress-class-name: ${A8S_INGRESS_CLASS_NAME:traefik}
 
 argocd:
   enabled: ${ARGOCD_ENABLED:true}
@@ -118,4 +131,8 @@ argocd:
   agent-auth-method: ${ARGOCD_AGENT_AUTH_METHOD:mtls}
   agent-auth-credentials: ${ARGOCD_AGENT_AUTH_CREDENTIALS:}
   agent-insecure-tls: ${ARGOCD_AGENT_INSECURE_TLS:true}
+  gitops-repo-url: ${ARGOCD_GITOPS_REPO_URL:https://github.com/seang454}
+  gitops-repo-username: ${ARGOCD_GITOPS_REPO_USERNAME:seang454}
+  gitops-repo-token: ${GITOPS_GITHUB_TOKEN:}
+  gitops-repo-secret-name: ${ARGOCD_GITOPS_REPO_SECRET_NAME:github-seang454-repo-creds}
 

@@ -31,6 +31,7 @@ public class AgentSessionRegistry implements ClusterAgentPort, AgentProxyPort {
     private final ObjectMapper objectMapper;
     private final Map<UUID, WebSocketSession> activeSessions = new ConcurrentHashMap<>();
     private final Map<UUID, StreamObserver<ServerMessage>> activeGrpcStreams = new ConcurrentHashMap<>();
+    private final Map<UUID, String> agentRemoteIps = new ConcurrentHashMap<>();
     private final Map<UUID, List<String>> clusterLogs = new ConcurrentHashMap<>();
 
     /** Pending K8S_API_REQUEST futures keyed by requestId */
@@ -58,6 +59,17 @@ public class AgentSessionRegistry implements ClusterAgentPort, AgentProxyPort {
     public void registerGrpcStream(UUID clusterId, StreamObserver<ServerMessage> observer) {
         activeGrpcStreams.put(clusterId, observer);
         appendLog(clusterId, "Agent connected from remote cluster via gRPC stream");
+    }
+
+    public void setAgentRemoteIp(UUID clusterId, String remoteIp) {
+        if (clusterId != null && remoteIp != null && !remoteIp.isBlank()) {
+            agentRemoteIps.put(clusterId, remoteIp.trim());
+        }
+    }
+
+    @Override
+    public String getAgentRemoteIp(UUID clusterId) {
+        return clusterId != null ? agentRemoteIps.get(clusterId) : null;
     }
 
     public void removeGrpcStream(UUID clusterId, StreamObserver<ServerMessage> observer) {

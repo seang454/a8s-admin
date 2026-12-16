@@ -17,13 +17,21 @@ spring:
   # Security Vulnerability & CVE Report Store
   mongodb:
     uri: mongodb://${MONGO_USER:itpusr}:${MONGO_PASSWORD:itp%40168}@${MONGO_HOST:localhost}:${MONGO_PORT:27017}/a8s_security_db?authSource=admin
+    representation:
+      uuid: standard
   data:
     mongodb:
       uri: mongodb://${MONGO_USER:itpusr}:${MONGO_PASSWORD:itp%40168}@${MONGO_HOST:localhost}:${MONGO_PORT:27017}/a8s_security_db?authSource=admin
       auto-index-creation: true
+      uuid-representation: standard
 
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092,localhost:29094,localhost:29096}
+    consumer:
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+      properties:
+        spring.json.trusted.packages: "co.istad.*"
     properties:
       security.protocol: PLAINTEXT
 
@@ -87,7 +95,7 @@ a8s:
   security-report:
     base-url: ${DEFECTDOJO_URL:https://defectdojo-production.seang.shop}
     token: ${DEFECTDOJO_TOKEN:}
-    timeout-seconds: ${DEFECTDOJO_TIMEOUT_SECONDS:15}
+    timeout-seconds: ${DEFECTDOJO_TIMEOUT_SECONDS:45}
   harbor:
     base-url: ${HARBOR_URL:https://harbor-production.seang.shop}
     username: ${HARBOR_USERNAME:}

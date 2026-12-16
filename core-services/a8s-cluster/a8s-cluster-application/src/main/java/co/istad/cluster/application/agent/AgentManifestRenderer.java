@@ -76,6 +76,28 @@ public final class AgentManifestRenderer {
                     spec:
                       serviceAccountName: a8s-agent
                       restartPolicy: Always
+                      tolerations:
+                        - key: node-role.kubernetes.io/control-plane
+                          operator: Exists
+                          effect: NoSchedule
+                        - key: node-role.kubernetes.io/master
+                          operator: Exists
+                          effect: NoSchedule
+                      affinity:
+                        nodeAffinity:
+                          preferredDuringSchedulingIgnoredDuringExecution:
+                            - weight: 100
+                              preference:
+                                matchExpressions:
+                                  - key: kubernetes.io/hostname
+                                    operator: In
+                                    values:
+                                      - master01
+                            - weight: 80
+                              preference:
+                                matchExpressions:
+                                  - key: node-role.kubernetes.io/control-plane
+                                    operator: Exists
                       containers:
                         - name: a8s-agent
                           image: %s

@@ -80,6 +80,7 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
         form.add("ENABLE_SONARQUBE_SCAN", String.valueOf(request.enableSonarQubeScan()));
         form.add("UPLOAD_DEFECTDOJO", String.valueOf(request.uploadDefectDojo()));
         form.add("ENABLE_GITOPS_UPDATE", "true");
+        form.add("DESTROY_MODE", String.valueOf(request.destroyMode()));
 
         try {
             log.info("Triggering Jenkins job '{}' at {} (project='{}', targetCluster='{}')",
@@ -97,6 +98,75 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
 
             log.info("Jenkins job '{}' triggered: HTTP {}, queueUrl={}, queueItemId={}",
                     jobName, response.getStatusCode().value(), queueUrl, queueItemId);
+            return new JenkinsTriggerResult(true, jobName, queueUrl, queueItemId, "Jenkins build queued.");
+        } catch (Exception ex) {
+            log.error("Failed to trigger Jenkins job '{}': {}", jobName, ex.getMessage());
+            throw new IllegalStateException("Failed to trigger Jenkins job '" + jobName + "': " + ex.getMessage(), ex);
+        }
+    }
+
+    @Override
+    public JenkinsTriggerResult triggerMonolithBuild(MonolithBuildRequest request) {
+        String jobName = "monolith-deploy-pipeline";
+
+        if (!properties.isEnabled()) {
+            log.info("Jenkins integration is disabled; skipping trigger for job '{}'", jobName);
+            return new JenkinsTriggerResult(false, jobName, null, null, "Jenkins integration is disabled.");
+        }
+        if (!StringUtils.hasText(properties.getBaseUrl()) || !StringUtils.hasText(properties.getApiToken())) {
+            log.warn("Jenkins base-url or api-token is not configured; cannot trigger '{}'", jobName);
+            return new JenkinsTriggerResult(
+                    false,
+                    jobName,
+                    null,
+                    null,
+                    "Jenkins URL or API token is not configured."
+            );
+        }
+
+        String baseUrl = properties.getBaseUrl().replaceAll("/+$", "");
+        String triggerUrl = baseUrl + "/job/" + jobName + "/buildWithParameters";
+
+        HttpHeaders headers = buildAuthHeaders();
+        headers.setContentType(MediaType.APPLICATION_FORM_URLENCODED);
+        applyCsrfCrumbIfAvailable(baseUrl, headers);
+
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("OPERATION", "deploy");
+        form.add("USER_ID", safe(request.userId()));
+        form.add("WORKSPACE_ID", safe(request.workspaceId()));
+        form.add("PROJECT_NAME", StringUtils.hasText(request.projectName()) ? request.projectName().trim() : "monolith-app");
+        form.add("REPO_URL", safe(request.repoUrl()));
+        form.add("BRANCH", StringUtils.hasText(request.branch()) ? request.branch().trim() : "main");
+        form.add("ROOT_DIR", StringUtils.hasText(request.rootDirectory()) ? request.rootDirectory().trim() : ".");
+        form.add("APP_PORT", String.valueOf(request.appPort() > 0 ? request.appPort() : 3000));
+        form.add("PLATFORM_DOMAIN", StringUtils.hasText(request.platformDomain())
+                ? request.platformDomain().trim()
+                : properties.getDefaultPlatformDomain());
+        form.add("GITOPS_BRANCH", StringUtils.hasText(request.gitopsBranch())
+                ? request.gitopsBranch().trim()
+                : "main");
+        form.add("TARGET_CLUSTER", safe(request.targetCluster()));
+        form.add("ENV_JSON", StringUtils.hasText(request.envJson()) ? request.envJson() : "[]");
+        form.add("ENABLE_SONARQUBE_SCAN", String.valueOf(request.enableSonarQubeScan()));
+        form.add("ENABLE_TRIVY_SCAN", String.valueOf(request.enableTrivyScan()));
+        form.add("UPLOAD_DEFECTDOJO", String.valueOf(request.uploadDefectDojo()));
+        form.add("ENABLE_GITOPS_UPDATE", "true");
+
+        try {
+            log.info("Triggering Jenkins job '{}' at {} (project='{}', targetCluster='{}', domain='{}')",
+                    jobName, triggerUrl, request.projectName(), request.targetCluster(), request.platformDomain());
+            ResponseEntity<String> response = restTemplate.exchange(
+                    triggerUrl,
+                    HttpMethod.POST,
+                    new HttpEntity<>(form, headers),
+                    String.class
+            );
+            URI location = response.getHeaders().getLocation();
+            String queueUrl = location != null ? location.toString() : null;
+            Integer queueItemId = extractQueueItemId(queueUrl);
+            log.info("Jenkins job '{}' triggered: HTTP {}, queueItemId={}",
+                    jobName, response.getStatusCode().value(), queueItemId);
             return new JenkinsTriggerResult(true, jobName, queueUrl, queueItemId, "Jenkins build queued.");
         } catch (Exception ex) {
             log.error("Failed to trigger Jenkins job '{}': {}", jobName, ex.getMessage());

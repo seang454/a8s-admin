@@ -6,4 +6,5 @@ spring:
   config:
     import:
       - configserver:${CONFIG_SERVER_URL:http://localhost:8888}
+      - optional:file:${user.home}/.a8s/secrets.properties
       - optional:file:${user.home}/.a8s/mail.properties

@@ -8,6 +8,8 @@ services:
     command:
       - "postgres"
       - "-c"
+      - "max_connections=300"
+      - "-c"
       - "wal_level=logical"
       - "-c"
       - "max_replication_slots=10"
@@ -21,7 +23,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 384M
+          memory: 512M
     networks:
       - itp-net
 

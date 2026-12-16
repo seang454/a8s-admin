@@ -88,6 +88,7 @@ orchestrator:
 
 platform:
   default-domain: ${PLATFORM_DOMAIN:seang.shop}
+  webhook-base-url: ${WEBHOOK_BASE_URL:https://app.seang.shop}
 
 management:
   endpoints:

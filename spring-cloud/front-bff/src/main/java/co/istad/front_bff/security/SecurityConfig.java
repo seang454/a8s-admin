@@ -50,8 +50,14 @@ public class SecurityConfig {
                         "/**/*.ico"
                 ).permitAll()
 
-                // 2. Monitoring, Public Landing Page, Auth status probe & token-gated agent manifest
-                .pathMatchers("/", "/actuator/**", "/auth/is-authenticated", "/api/v1/clusters/install-agent.yaml").permitAll()
+                // 2. Monitoring, Public Landing Page, Auth status probe, token-gated agent manifest & HMAC-signed Git webhooks
+                .pathMatchers(
+                        "/",
+                        "/actuator/**",
+                        "/auth/is-authenticated",
+                        "/api/v1/clusters/install-agent.yaml",
+                        "/api/v1/webhooks/git/**"
+                ).permitAll()
 
                 // 3. User session endpoints require BFF authentication
                 .pathMatchers("/auth/**").authenticated()

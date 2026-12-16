@@ -26,4 +26,10 @@ public class ArgoCdProperties {
     private String agentAuthMethod = "mtls";
     private String agentAuthCredentials = "";
     private boolean agentInsecureTls = true;
+
+    // Centralized GitOps private repo credentials (auto-synced to Hub argocd namespace on startup, then mirrored to spokes)
+    private String gitopsRepoUrl = "https://github.com/seang454";
+    private String gitopsRepoUsername = "seang454";
+    private String gitopsRepoToken = "";
+    private String gitopsRepoSecretName = "github-seang454-repo-creds";
 }

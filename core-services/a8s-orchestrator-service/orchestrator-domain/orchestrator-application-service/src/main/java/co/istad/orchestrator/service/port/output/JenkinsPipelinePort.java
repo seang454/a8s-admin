@@ -12,8 +12,25 @@ public interface JenkinsPipelinePort {
             String servicesJson,
             String changedServices,
             boolean enableSonarQubeScan,
-            boolean uploadDefectDojo
-    ) {}
+            boolean uploadDefectDojo,
+            boolean destroyMode
+    ) {
+        public MicroservicesBuildRequest(
+                String userId,
+                String workspaceId,
+                String projectName,
+                String platformDomain,
+                String gitopsBranch,
+                String targetCluster,
+                String servicesJson,
+                String changedServices,
+                boolean enableSonarQubeScan,
+                boolean uploadDefectDojo
+        ) {
+            this(userId, workspaceId, projectName, platformDomain, gitopsBranch, targetCluster,
+                    servicesJson, changedServices, enableSonarQubeScan, uploadDefectDojo, false);
+        }
+    }
 
     record JenkinsTriggerResult(
             boolean triggered,
@@ -32,7 +49,26 @@ public interface JenkinsPipelinePort {
             String result
     ) {}
 
+    record MonolithBuildRequest(
+            String userId,
+            String workspaceId,
+            String projectName,
+            String repoUrl,
+            String branch,
+            String rootDirectory,
+            int appPort,
+            String platformDomain,
+            String gitopsBranch,
+            String targetCluster,
+            String envJson,
+            boolean enableSonarQubeScan,
+            boolean enableTrivyScan,
+            boolean uploadDefectDojo
+    ) {}
+
     JenkinsTriggerResult triggerMicroservicesBuild(MicroservicesBuildRequest request);
+
+    JenkinsTriggerResult triggerMonolithBuild(MonolithBuildRequest request);
 
     JenkinsLogChunk fetchProgressiveLogs(String jobName, Integer queueItemId, Integer buildNumber, long startOffset);
 }

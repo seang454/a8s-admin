@@ -155,6 +155,7 @@ public class MicroserviceCanvasController {
     @GetMapping("/{id}")
     public ResponseEntity<Map<String, Object>> getMicroserviceProject(
             @PathVariable UUID id,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         Optional<ProjectAggregate> existingOpt = getProjectUseCase.getProjectById(id);
@@ -166,29 +167,362 @@ public class MicroserviceCanvasController {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Forbidden."));
         }
         WorkspaceAggregate workspace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId()).orElse(null);
+        String workspaceNamespace = workspace != null ? workspace.getNamespace() : null;
+
+        List<Map<String, Object>> parsedServices = readPersistedServices(project);
+        Map<String, Object> readiness = buildLiveReadiness(project, workspaceNamespace, parsedServices, authHeader);
+        List<Map<String, Object>> publicUrls = buildPublicUrls(project, parsedServices, readiness);
+        boolean isLiveReady = Boolean.TRUE.equals(readiness.get("ready"));
+        String effectiveStatus = project.getStatus() != null ? project.getStatus() : "INITIALIZING";
+        if (isLiveReady && ("INITIALIZING".equalsIgnoreCase(effectiveStatus)
+                || "DEPLOYING".equalsIgnoreCase(effectiveStatus)
+                || "BUILDING".equalsIgnoreCase(effectiveStatus)
+                || "PENDING".equalsIgnoreCase(effectiveStatus))) {
+            effectiveStatus = "RUNNING";
+        }
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("id", project.getId().toString());
         body.put("name", project.getName());
         body.put("architectureType", project.getArchitectureType() != null ? project.getArchitectureType() : "MICROSERVICES");
-        body.put("status", project.getStatus() != null ? project.getStatus() : "INITIALIZING");
+        body.put("status", effectiveStatus);
         body.put("deployUrl", project.getDeployUrl());
         body.put("autoDeployEnabled", project.isAutoDeployEnabled());
         body.put("repoProvider", project.getRepoProvider() != null ? project.getRepoProvider() : "GITHUB");
         body.put("branch", project.getBranch() != null ? project.getBranch() : "master");
         body.put("workspaceId", project.getWorkspaceId() != null ? project.getWorkspaceId().toString() : null);
-        body.put("workspaceNamespace", workspace != null ? workspace.getNamespace() : null);
+        body.put("workspaceNamespace", workspaceNamespace);
         body.put("createdAt", project.getCreatedAt() != null ? project.getCreatedAt().toString() : java.time.Instant.now().toString());
         body.put("updatedAt", project.getUpdatedAt() != null ? project.getUpdatedAt().toString() : (project.getCreatedAt() != null ? project.getCreatedAt().toString() : java.time.Instant.now().toString()));
-        List<Map<String, Object>> parsedServices = readPersistedServices(project);
-        List<Map<String, Object>> publicUrls = buildPublicUrls(project, parsedServices);
         body.put("publicUrls", publicUrls);
         body.put("services", parsedServices);
+        body.put("readiness", readiness);
         body.put("platformDomain", defaultPlatformDomain);
         body.put("rollbackAvailable", false);
         body.put("rollbackOptions", List.of());
         body.put("jenkinsJobName", "deploy-microservices");
         return ResponseEntity.ok(body);
+    }
+
+    @GetMapping("/{id}/runtime-pods")
+    @SuppressWarnings("unchecked")
+    public ResponseEntity<Map<String, Object>> getMicroserviceRuntimePods(
+            @PathVariable UUID id,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
+    ) {
+        Optional<ProjectAggregate> existingOpt = getProjectUseCase.getProjectById(id);
+        if (existingOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", "Microservice project not found."));
+        }
+        ProjectAggregate project = existingOpt.get();
+        if (!TenantSecurityUtils.canAccessOwner(project.getUserUuid(), authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Forbidden."));
+        }
+        WorkspaceAggregate workspace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId()).orElse(null);
+        String workspaceNamespace = workspace != null ? workspace.getNamespace() : null;
+        List<Map<String, Object>> parsedServices = readPersistedServices(project);
+
+        List<Map<String, Object>> allPods = new ArrayList<>();
+        if (StringUtils.hasText(workspaceNamespace)) {
+            try {
+                HttpHeaders headers = new HttpHeaders();
+                if (StringUtils.hasText(authHeader)) {
+                    headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+                }
+                String url = clusterServiceUrl.replaceAll("/+$", "")
+                        + "/api/v1/clusters/namespace-pods?namespace="
+                        + java.net.URLEncoder.encode(workspaceNamespace.trim(), java.nio.charset.StandardCharsets.UTF_8);
+                ResponseEntity<Map> resp = restTemplate.exchange(
+                        url,
+                        HttpMethod.GET,
+                        new HttpEntity<>(headers),
+                        Map.class
+                );
+                Map<String, Object> payload = resp.getBody();
+                if (payload != null && payload.get("pods") instanceof List<?> podList) {
+                    for (Object item : podList) {
+                        if (item instanceof Map<?, ?> m) {
+                            allPods.add((Map<String, Object>) m);
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                log.warn("Could not query runtime pods for namespace {}: {}", workspaceNamespace, ex.getMessage());
+            }
+        }
+
+        String projectSlug = slugify(project.getName());
+        List<Map<String, Object>> servicePodGroups = new ArrayList<>();
+        for (Map<String, Object> svc : parsedServices) {
+            String serviceId = String.valueOf(svc.getOrDefault("id", "")).trim();
+            String serviceName = String.valueOf(svc.getOrDefault("name", "")).trim();
+            String svcSlug = slugify(serviceName);
+            String runtimeName = projectSlug + "-" + svcSlug;
+            if (runtimeName.length() > 63) {
+                runtimeName = runtimeName.substring(0, 63).replaceAll("-+$", "");
+            }
+
+            List<String> prefixes = new ArrayList<>();
+            if (StringUtils.hasText(runtimeName)) prefixes.add(runtimeName.toLowerCase(Locale.ROOT));
+            if (StringUtils.hasText(svcSlug)) {
+                prefixes.add(("workspace-stack-" + svcSlug).toLowerCase(Locale.ROOT));
+                prefixes.add(svcSlug.toLowerCase(Locale.ROOT));
+            }
+
+            List<Map<String, Object>> matchedPods = new ArrayList<>();
+            for (Map<String, Object> pod : allPods) {
+                String podName = String.valueOf(pod.getOrDefault("name", "")).trim();
+                String lowerPod = podName.toLowerCase(Locale.ROOT);
+                boolean matched = prefixes.stream().anyMatch(p -> lowerPod.equals(p) || lowerPod.startsWith(p + "-"));
+                if (matched) {
+                    Map<String, Object> podOut = new LinkedHashMap<>();
+                    podOut.put("name", podName);
+                    podOut.put("phase", String.valueOf(pod.getOrDefault("status", "Unknown")));
+                    podOut.put("podIP", pod.get("podIP") != null ? String.valueOf(pod.get("podIP")) : null);
+                    podOut.put("nodeName", pod.get("nodeName") != null ? String.valueOf(pod.get("nodeName")) : null);
+                    podOut.put("restarts", pod.getOrDefault("restarts", 0));
+                    podOut.put("containers", pod.getOrDefault("containers", List.of()));
+                    matchedPods.add(podOut);
+                }
+            }
+
+            Map<String, Object> svcOut = new LinkedHashMap<>();
+            svcOut.put("serviceId", serviceId);
+            svcOut.put("serviceName", serviceName);
+            svcOut.put("runtimeServiceName", runtimeName);
+            svcOut.put("pods", matchedPods);
+            servicePodGroups.add(svcOut);
+        }
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("projectId", project.getId().toString());
+        response.put("namespace", workspaceNamespace);
+        response.put("services", servicePodGroups);
+        return ResponseEntity.ok(response);
+    }
+
+    @GetMapping("/{id}/runtime-logs")
+    @SuppressWarnings("unchecked")
+    public ResponseEntity<Map<String, Object>> getMicroserviceRuntimeLogs(
+            @PathVariable UUID id,
+            @RequestParam("podName") String podName,
+            @RequestParam(value = "container", required = false) String container,
+            @RequestParam(value = "tailLines", defaultValue = "200") int tailLines,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
+    ) {
+        Optional<ProjectAggregate> existingOpt = getProjectUseCase.getProjectById(id);
+        if (existingOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", "Microservice project not found."));
+        }
+        ProjectAggregate project = existingOpt.get();
+        if (!TenantSecurityUtils.canAccessOwner(project.getUserUuid(), authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Forbidden."));
+        }
+        WorkspaceAggregate workspace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId()).orElse(null);
+        String workspaceNamespace = workspace != null ? workspace.getNamespace() : null;
+        if (!StringUtils.hasText(workspaceNamespace)) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Workspace namespace is not available yet."));
+        }
+
+        int safeTailLines = Math.max(10, Math.min(tailLines, 2000));
+        try {
+            HttpHeaders headers = new HttpHeaders();
+            if (StringUtils.hasText(authHeader)) {
+                headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+            }
+            StringBuilder url = new StringBuilder(clusterServiceUrl.replaceAll("/+$", ""))
+                    .append("/api/v1/clusters/pod-logs?namespace=")
+                    .append(java.net.URLEncoder.encode(workspaceNamespace.trim(), java.nio.charset.StandardCharsets.UTF_8))
+                    .append("&podName=")
+                    .append(java.net.URLEncoder.encode(podName.trim(), java.nio.charset.StandardCharsets.UTF_8))
+                    .append("&tailLines=").append(safeTailLines);
+            if (StringUtils.hasText(container)) {
+                url.append("&container=")
+                        .append(java.net.URLEncoder.encode(container.trim(), java.nio.charset.StandardCharsets.UTF_8));
+            }
+            ResponseEntity<Map> resp = restTemplate.exchange(
+                    url.toString(),
+                    HttpMethod.GET,
+                    new HttpEntity<>(headers),
+                    Map.class
+            );
+            Map<String, Object> body = resp.getBody() != null ? new LinkedHashMap<>(resp.getBody()) : new LinkedHashMap<>();
+            body.put("fetchedAt", java.time.Instant.now().toString());
+            return ResponseEntity.ok(body);
+        } catch (Exception ex) {
+            log.warn("Could not fetch pod logs for {}/{}: {}", workspaceNamespace, podName, ex.getMessage());
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("connected", false);
+            err.put("namespace", workspaceNamespace);
+            err.put("podName", podName);
+            err.put("logs", "");
+            err.put("containers", List.of());
+            err.put("error", "Could not fetch pod logs: " + ex.getMessage());
+            err.put("fetchedAt", java.time.Instant.now().toString());
+            return ResponseEntity.ok(err);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> buildLiveReadiness(
+            ProjectAggregate project,
+            String workspaceNamespace,
+            List<Map<String, Object>> parsedServices,
+            String authHeader
+    ) {
+        Map<String, Object> readiness = new LinkedHashMap<>();
+        readiness.put("projectId", project.getId().toString());
+        readiness.put("namespace", workspaceNamespace);
+        readiness.put("projectStatus", project.getStatus() != null ? project.getStatus() : "INITIALIZING");
+
+        int expected = parsedServices != null ? parsedServices.size() : 0;
+        boolean reachable = false;
+        Map<String, Map<String, Object>> deploymentsByName = new HashMap<>();
+        Set<String> serviceNames = new HashSet<>();
+        Map<String, String> ingressHostByName = new HashMap<>();
+        String resolvedClusterDomain = null;
+
+        if (StringUtils.hasText(workspaceNamespace)) {
+            try {
+                HttpHeaders headers = new HttpHeaders();
+                if (StringUtils.hasText(authHeader)) {
+                    headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+                }
+                String url = clusterServiceUrl.replaceAll("/+$", "")
+                        + "/api/v1/clusters/namespace-readiness?namespace="
+                        + java.net.URLEncoder.encode(workspaceNamespace.trim(), java.nio.charset.StandardCharsets.UTF_8);
+                ResponseEntity<Map> resp = restTemplate.exchange(
+                        url,
+                        HttpMethod.GET,
+                        new HttpEntity<>(headers),
+                        Map.class
+                );
+                Map<String, Object> payload = resp.getBody();
+                if (payload != null) {
+                    reachable = Boolean.TRUE.equals(payload.get("reachable"));
+                    if (payload.get("clusterDomain") instanceof String cd && StringUtils.hasText(cd)) {
+                        resolvedClusterDomain = cd.trim();
+                    }
+                    if (payload.get("deployments") instanceof List<?> depList) {
+                        for (Object item : depList) {
+                            if (item instanceof Map<?, ?> m && m.get("name") instanceof String depName) {
+                                deploymentsByName.put(depName.toLowerCase(Locale.ROOT), (Map<String, Object>) m);
+                            }
+                        }
+                    }
+                    if (payload.get("services") instanceof List<?> svcList) {
+                        for (Object item : svcList) {
+                            if (item instanceof Map<?, ?> m && m.get("name") instanceof String svcName) {
+                                serviceNames.add(svcName.toLowerCase(Locale.ROOT));
+                            }
+                        }
+                    }
+                    if (payload.get("ingresses") instanceof List<?> ingList) {
+                        for (Object item : ingList) {
+                            if (item instanceof Map<?, ?> m && m.get("name") instanceof String ingName
+                                    && m.get("hosts") instanceof String hosts && StringUtils.hasText(hosts) && !"*".equals(hosts.trim())) {
+                                String firstHost = hosts.split(",")[0].trim();
+                                if (StringUtils.hasText(firstHost)) {
+                                    ingressHostByName.put(ingName.toLowerCase(Locale.ROOT), firstHost);
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                log.debug("Could not query live namespace readiness for {}: {}", workspaceNamespace, ex.getMessage());
+            }
+        }
+        if (resolvedClusterDomain != null) {
+            readiness.put("clusterDomain", resolvedClusterDomain);
+        }
+        if (!ingressHostByName.isEmpty()) {
+            readiness.put("ingressHosts", ingressHostByName);
+        }
+
+        String projectSlug = slugify(project.getName());
+        List<Map<String, Object>> serviceStatuses = new ArrayList<>();
+        int presentCount = 0;
+        int readyCount = 0;
+
+        if (parsedServices != null) {
+            for (Map<String, Object> svc : parsedServices) {
+                String svcName = String.valueOf(svc.getOrDefault("name", "")).trim();
+                String svcSlug = slugify(svcName);
+                String runtimeName = (projectSlug + "-" + svcSlug);
+                if (runtimeName.length() > 63) {
+                    runtimeName = runtimeName.substring(0, 63).replaceAll("-+$", "");
+                }
+
+                Map<String, Object> dep = deploymentsByName.get(runtimeName.toLowerCase(Locale.ROOT));
+                if (dep == null) {
+                    dep = deploymentsByName.get(svcSlug.toLowerCase(Locale.ROOT));
+                }
+                boolean deploymentPresent = dep != null;
+                boolean servicePresent = serviceNames.contains(runtimeName.toLowerCase(Locale.ROOT))
+                        || serviceNames.contains(svcSlug.toLowerCase(Locale.ROOT));
+
+                int desiredReplicas = 0;
+                int availableReplicas = 0;
+                boolean deploymentReady = false;
+                if (dep != null) {
+                    String readyStr = String.valueOf(dep.getOrDefault("ready", "0/0"));
+                    String[] parts = readyStr.split("/");
+                    if (parts.length == 2) {
+                        try {
+                            availableReplicas = Integer.parseInt(parts[0].trim());
+                            desiredReplicas = Integer.parseInt(parts[1].trim());
+                        } catch (NumberFormatException ignored) {}
+                    }
+                    String depStatus = String.valueOf(dep.getOrDefault("status", ""));
+                    deploymentReady = (desiredReplicas > 0 && availableReplicas >= desiredReplicas)
+                            || "Ready".equalsIgnoreCase(depStatus);
+                }
+
+                if (deploymentPresent || servicePresent) presentCount++;
+                boolean svcReady = deploymentPresent && deploymentReady;
+                if (svcReady) readyCount++;
+
+                Map<String, Object> svcRec = new LinkedHashMap<>();
+                svcRec.put("name", svcName);
+                svcRec.put("runtimeServiceName", runtimeName);
+                svcRec.put("serviceType", svc.get("serviceType"));
+                svcRec.put("appPort", svc.get("appPort"));
+                svcRec.put("deploymentPresent", deploymentPresent);
+                svcRec.put("deploymentReady", deploymentReady);
+                svcRec.put("desiredReplicas", desiredReplicas);
+                svcRec.put("availableReplicas", availableReplicas);
+                svcRec.put("servicePresent", servicePresent);
+                svcRec.put("ready", svcReady);
+                serviceStatuses.add(svcRec);
+            }
+        }
+
+        boolean allReady = expected > 0 && readyCount >= expected;
+        readiness.put("ready", allReady);
+        readiness.put("kubernetesReachable", reachable);
+        readiness.put("expectedServices", expected);
+        readiness.put("presentServices", presentCount);
+        readiness.put("readyServices", readyCount);
+        readiness.put("services", serviceStatuses);
+        if (allReady) {
+            readiness.put("message", "All " + expected + " workspace services are ready.");
+        } else if (!reachable) {
+            readiness.put("message", "Waiting for cluster agent connection to verify workspace services...");
+        } else {
+            readiness.put("message", readyCount + "/" + expected + " workspace services ready. Waiting for remaining services...");
+        }
+        return readiness;
+    }
+
+    private static String slugify(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        return raw.trim()
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9]+", "-")
+                .replaceAll("^-+|-+$", "");
     }
 
     @PutMapping("/{id}/canvas")
@@ -271,9 +605,69 @@ public class MicroserviceCanvasController {
         return triggerOrchestratorDeploy(project, workspace, project.getUserUuid(), redeployRequest, authHeader, HttpStatus.OK);
     }
 
+    ResponseEntity<Map<String, Object>> triggerWebhookRedeploy(UUID projectId, String branchOverride, String internalWebhookKey) {
+        Optional<ProjectAggregate> existingOpt = getProjectUseCase.getProjectById(projectId);
+        if (existingOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", "Microservice project not found."));
+        }
+        ProjectAggregate project = existingOpt.get();
+        List<CanvasServiceItem> services = readPersistedServiceItems(project);
+        if (services.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("message", "No saved services configuration found for webhook redeploy."));
+        }
+        WorkspaceAggregate workspace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId())
+                .orElseGet(() -> resolveWorkspace(null, project.getUserUuid()));
+        if (workspace == null) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "Workspace not found."));
+        }
+        String branch = StringUtils.hasText(branchOverride)
+                ? branchOverride.trim()
+                : (StringUtils.hasText(project.getBranch()) ? project.getBranch().trim() : "master");
+
+        String servicesJson;
+        try {
+            servicesJson = buildJenkinsServicesJson(services, branch, true);
+        } catch (Exception ex) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Failed to serialize services payload: " + ex.getMessage()));
+        }
+
+        Map<String, Object> orchestratorBody = new LinkedHashMap<>();
+        orchestratorBody.put("projectId", project.getId());
+        orchestratorBody.put("clusterId", null);
+        orchestratorBody.put("userId", project.getUserUuid() != null ? project.getUserUuid().toString() : "");
+        orchestratorBody.put("workspaceId", StringUtils.hasText(workspace.getNamespace())
+                ? workspace.getNamespace()
+                : workspace.getId().toString());
+        orchestratorBody.put("projectName", project.getName());
+        orchestratorBody.put("platformDomain", defaultPlatformDomain);
+        orchestratorBody.put("gitopsBranch", "master");
+        orchestratorBody.put("targetCluster", "");
+        orchestratorBody.put("servicesJson", servicesJson);
+        orchestratorBody.put("enableSonarQubeScan", false);
+        orchestratorBody.put("uploadDefectDojo", true);
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set("X-A8S-Internal-Key", internalWebhookKey);
+
+        String url = orchestratorServiceUrl.replaceAll("/+$", "") + "/api/v1/pipelines/microservices/webhook-deploy";
+        try {
+            @SuppressWarnings("unchecked")
+            ResponseEntity<Map> resp = restTemplate.postForEntity(url, new HttpEntity<>(orchestratorBody, headers), Map.class);
+            Map<String, Object> body = resp.getBody() != null ? new LinkedHashMap<>(resp.getBody()) : new LinkedHashMap<>();
+            body.putIfAbsent("status", "TRIGGERED");
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(body);
+        } catch (Exception ex) {
+            log.error("Webhook redeploy failed to reach orchestrator for project {}: {}", projectId, ex.getMessage());
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                    .body(Map.of("message", "Failed to trigger pipeline orchestrator: " + ex.getMessage()));
+        }
+    }
+
     @DeleteMapping("/{id}")
     public ResponseEntity<Map<String, Object>> deleteMicroserviceProject(
             @PathVariable UUID id,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         Optional<ProjectAggregate> existingOpt = getProjectUseCase.getProjectById(id);
@@ -286,7 +680,44 @@ public class MicroserviceCanvasController {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Forbidden."));
         }
 
+        // Capture GitOps coordinates before deleting from DB so Jenkins/ArgoCD can prune ONLY this project
+        String projectName = project.getName();
+        UUID ownerUuid = project.getUserUuid();
+        String workspaceNamespace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId())
+                .map(ws -> StringUtils.hasText(ws.getNamespace()) ? ws.getNamespace() : ws.getId().toString())
+                .orElse(project.getWorkspaceId() != null ? project.getWorkspaceId().toString() : "");
+
         deleteProjectUseCase.deleteProject(id);
+
+        // Fire-and-forget GitOps destroy for ONLY this project (orchestrator resolves targetCluster from pipeline history)
+        java.util.concurrent.CompletableFuture.runAsync(() -> {
+            try {
+                Map<String, Object> destroyBody = new LinkedHashMap<>();
+                destroyBody.put("projectId", id);
+                destroyBody.put("userId", ownerUuid != null ? ownerUuid.toString() : "");
+                destroyBody.put("workspaceId", workspaceNamespace);
+                destroyBody.put("projectName", projectName);
+                destroyBody.put("gitopsBranch", "master");
+                destroyBody.put("servicesJson", "[{\"name\":\"teardown\"}]");
+
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(MediaType.APPLICATION_JSON);
+                if (StringUtils.hasText(authHeader)) {
+                    headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+                }
+                restTemplate.postForEntity(
+                        orchestratorServiceUrl.replaceAll("/+$", "") + "/api/v1/pipelines/microservices/destroy",
+                        new HttpEntity<>(destroyBody, headers),
+                        Map.class
+                );
+                log.info("Triggered GitOps destroy for deleted microservice project '{}' (id={}, workspace={})",
+                        projectName, id, workspaceNamespace);
+            } catch (Exception ex) {
+                log.warn("Failed to trigger GitOps destroy for deleted microservice project '{}' (id={}): {}",
+                        projectName, id, ex.getMessage());
+            }
+        });
+
         return ResponseEntity.noContent().build();
     }
 
@@ -385,15 +816,22 @@ public class MicroserviceCanvasController {
     }
 
     private String buildJenkinsServicesJson(List<CanvasServiceItem> services, String defaultBranch) throws Exception {
+        return buildJenkinsServicesJson(services, defaultBranch, false);
+    }
+
+    private String buildJenkinsServicesJson(List<CanvasServiceItem> services, String defaultBranch, boolean forceBranch) throws Exception {
         List<Map<String, Object>> jenkinsServices = new ArrayList<>();
         for (CanvasServiceItem svc : services) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("name", svc.name() != null ? svc.name().trim() : "service");
             item.put("serviceType", StringUtils.hasText(svc.serviceType()) ? svc.serviceType().trim() : "internal");
             item.put("repoUrl", svc.repoUrl() != null ? svc.repoUrl().trim() : "");
-            item.put("branch", StringUtils.hasText(svc.branch())
-                    ? svc.branch().trim()
-                    : (StringUtils.hasText(defaultBranch) ? defaultBranch.trim() : "main"));
+            String resolvedBranch = (forceBranch && StringUtils.hasText(defaultBranch))
+                    ? defaultBranch.trim()
+                    : (StringUtils.hasText(svc.branch())
+                        ? svc.branch().trim()
+                        : (StringUtils.hasText(defaultBranch) ? defaultBranch.trim() : "main"));
+            item.put("branch", resolvedBranch);
             item.put("repoCredentialsId", svc.repoCredentialsId() != null ? svc.repoCredentialsId().trim() : "");
             item.put("framework", svc.framework() != null ? svc.framework().trim() : "");
             int resolvedPort = svc.appPort() != null && svc.appPort() > 0 ? svc.appPort() : 8080;
@@ -515,10 +953,15 @@ public class MicroserviceCanvasController {
             }
             String json = objectMapper.writeValueAsString(normalized);
             project.setServicesConfigJson(json);
-            projectRepositoryPort.findById(project.getId()).ifPresent(existing -> {
+            Optional<ProjectAggregate> existingOpt = projectRepositoryPort.findById(project.getId());
+            if (existingOpt.isPresent()) {
+                ProjectAggregate existing = existingOpt.get();
                 existing.setServicesConfigJson(json);
                 projectRepositoryPort.save(existing);
-            });
+            } else {
+                // Axon projection may not have committed the row yet — persist directly so services & publicUrl are never lost
+                projectRepositoryPort.save(project);
+            }
         } catch (Exception ex) {
             log.warn("Could not persist microservice services config for project {}: {}", project.getId(), ex.getMessage());
         }
@@ -615,12 +1058,39 @@ public class MicroserviceCanvasController {
     }
 
     private List<Map<String, Object>> buildPublicUrls(ProjectAggregate project, List<Map<String, Object>> services) {
+        return buildPublicUrls(project, services, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> buildPublicUrls(
+            ProjectAggregate project,
+            List<Map<String, Object>> services,
+            Map<String, Object> readiness
+    ) {
         List<Map<String, Object>> urls = new ArrayList<>();
-        String projSlug = project.getName() != null ? project.getName().trim().toLowerCase() : "stack";
+        String projSlug = slugify(project.getName() != null ? project.getName() : "stack");
+        String domain = defaultPlatformDomain;
+        Map<String, String> liveIngressHosts = Map.of();
+        if (readiness != null) {
+            if (readiness.get("clusterDomain") instanceof String cd && StringUtils.hasText(cd)) {
+                domain = cd.trim();
+            }
+            if (readiness.get("ingressHosts") instanceof Map<?, ?> m) {
+                liveIngressHosts = (Map<String, String>) m;
+            }
+        }
         for (Map<String, Object> svc : services) {
             if (Boolean.TRUE.equals(svc.get("exposePublic"))) {
                 String svcName = String.valueOf(svc.getOrDefault("name", "gateway"));
-                String host = svcName + "-" + projSlug + "." + defaultPlatformDomain;
+                String svcSlug = slugify(svcName);
+                String runtimeName = (projSlug + "-" + svcSlug).toLowerCase(Locale.ROOT);
+                String host = liveIngressHosts.get(runtimeName);
+                if (!StringUtils.hasText(host)) {
+                    host = liveIngressHosts.get(svcSlug);
+                }
+                if (!StringUtils.hasText(host)) {
+                    host = svcSlug + "-" + projSlug + "." + domain;
+                }
                 Map<String, Object> entry = new LinkedHashMap<>();
                 entry.put("serviceId", svc.get("id"));
                 entry.put("serviceName", svcName);

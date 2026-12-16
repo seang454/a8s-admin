@@ -133,7 +133,45 @@ public class SecurityPostureRepositoryAdapter implements SecurityPostureReposito
     @Override
     public Optional<Map<String, Object>> findClusterSecurityAddonByWorkspace(String workspaceNamespace) {
         if (workspaceNamespace == null || workspaceNamespace.isBlank()) return Optional.empty();
-        return addonRepository.findFirstByWorkspaceNamespaceIgnoreCase(workspaceNamespace.trim()).map(this::toAddonMap);
+        List<ClusterSecurityAddonDocument> matches =
+                addonRepository.findAllByWorkspaceNamespaceIgnoreCase(workspaceNamespace.trim());
+        if (matches == null || matches.isEmpty()) return Optional.empty();
+
+        // Prefer real UUID cluster records over legacy workspace-keyed records
+        List<ClusterSecurityAddonDocument> uuidMatches = matches.stream()
+                .filter(d -> isUuid(d.getClusterId()))
+                .toList();
+        List<ClusterSecurityAddonDocument> pool = uuidMatches.isEmpty() ? matches : uuidMatches;
+
+        return pool.stream()
+                .max(Comparator
+                        .comparingInt((ClusterSecurityAddonDocument d) -> statusRank(d.getStatus()))
+                        .thenComparing(d -> str(d.getUpdatedAt())))
+                .map(this::toAddonMap);
+    }
+
+    private boolean isUuid(String value) {
+        if (value == null || value.isBlank()) return false;
+        try {
+            UUID.fromString(value.trim());
+            return true;
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
+    }
+
+    private int statusRank(String status) {
+        if (status == null) return 0;
+        return switch (status.trim().toUpperCase(Locale.ROOT)) {
+            case "ACTIVE" -> 8;
+            case "INSTALLED_HIDDEN" -> 7;
+            case "INSTALLING" -> 6;
+            case "REQUESTED" -> 5;
+            case "UNINSTALLING" -> 4;
+            case "FAILED" -> 3;
+            case "DECLINED" -> 2;
+            default -> 1;
+        };
     }
 
     @Override

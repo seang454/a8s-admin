@@ -47,6 +47,14 @@ public class SecurityPolicySyncScheduler {
     @Value("${a8s.security-sync.enabled:true}")
     private boolean syncEnabled;
 
+    @Value("${a8s.dns.service-url:http://localhost:20268}")
+    private String dnsServiceUrl;
+
+    @Value("${a8s.dns.platform-domain:seang.shop}")
+    private String defaultPlatformDomain;
+
+    private final java.util.Set<java.util.UUID> dnsSyncedClusters = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     public SecurityPolicySyncScheduler(
             GetClusterUseCase getClusterUseCase,
             @Autowired(required = false) ClusterBootstrapPort clusterBootstrapPort
@@ -80,6 +88,18 @@ public class SecurityPolicySyncScheduler {
 
         for (ClusterAggregate cluster : clusters) {
             try {
+                ensureClusterWildcardDnsSynced(cluster);
+            } catch (Exception ex) {
+                log.debug("Skipping scheduled wildcard DNS sync for cluster '{}': {}",
+                        cluster != null ? cluster.getName() : "unknown", ex.getMessage());
+            }
+            try {
+                clusterBootstrapPort.syncRegistryPullSecrets(cluster);
+            } catch (Exception ex) {
+                log.debug("Skipping scheduled registry pull secret sync for cluster '{}': {}",
+                        cluster != null ? cluster.getName() : "unknown", ex.getMessage());
+            }
+            try {
                 List<Map<String, Object>> reports = clusterBootstrapPort.fetchKyvernoPolicyReports(cluster);
                 if (reports == null || reports.isEmpty()) continue;
 
@@ -105,6 +125,66 @@ public class SecurityPolicySyncScheduler {
             } catch (Exception ex) {
                 log.debug("Scheduled PolicyReport sync skipped for cluster '{}': {}", cluster.getName(), ex.getMessage());
             }
+        }
+    }
+
+    private void ensureClusterWildcardDnsSynced(ClusterAggregate cluster) {
+        if (cluster == null || cluster.getId() == null || dnsSyncedClusters.contains(cluster.getId())) {
+            return;
+        }
+        String publicIp = clusterBootstrapPort.detectClusterPublicIp(cluster);
+        if (publicIp == null || publicIp.isBlank()) {
+            return;
+        }
+        // Never overwrite DNS with an outbound-only Cloud NAT IP that drops inbound HTTP/HTTPS
+        if (!isPortReachable(publicIp, 80, 2000) && !isPortReachable(publicIp, 443, 2000)) {
+            log.debug("Skipping automatic wildcard DNS sync for '{}': detected IP {} is not reachable on port 80/443 (likely outbound-only NAT).",
+                    cluster.getName(), publicIp);
+            return;
+        }
+        String baseDomain = (defaultPlatformDomain != null && !defaultPlatformDomain.isBlank())
+                ? defaultPlatformDomain.trim()
+                : "seang.shop";
+        String clusterDomain = cluster.getDefaultIngressDomain();
+        if (clusterDomain == null || clusterDomain.isBlank() || clusterDomain.equalsIgnoreCase(baseDomain)) {
+            String shortId = cluster.getId().toString().replace("-", "").substring(0, 8);
+            clusterDomain = "c-" + shortId + "." + baseDomain;
+        }
+        try {
+            String url = (dnsServiceUrl != null && !dnsServiceUrl.isBlank()
+                    ? dnsServiceUrl.replaceAll("/+$", "")
+                    : "http://localhost:20268") + "/api/v1/dns-records/cluster-wildcard";
+            Map<String, Object> body = Map.of(
+                    "workspaceId", cluster.getWorkspaceId() != null ? cluster.getWorkspaceId().toString() : cluster.getId().toString(),
+                    "clusterId", cluster.getId().toString(),
+                    "clusterDomain", clusterDomain,
+                    "targetIp", publicIp
+            );
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
+                    .build();
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                dnsSyncedClusters.add(cluster.getId());
+                log.info("Auto-synced Cloudflare wildcard DNS *.{} -> {} for cluster '{}'.",
+                        clusterDomain, publicIp, cluster.getName());
+            } else {
+                log.debug("DNS wildcard sync for '{}' returned HTTP {}: {}", cluster.getName(), resp.statusCode(), resp.body());
+            }
+        } catch (Exception ex) {
+            log.debug("Could not sync wildcard DNS for cluster '{}': {}", cluster.getName(), ex.getMessage());
+        }
+    }
+
+    private static boolean isPortReachable(String ip, int port, int timeoutMs) {
+        try (java.net.Socket socket = new java.net.Socket()) {
+            socket.connect(new java.net.InetSocketAddress(ip, port), timeoutMs);
+            return true;
+        } catch (Exception ex) {
+            return false;
         }
     }
 }

@@ -28,5 +28,11 @@ public record DeployDatabaseRequest(
         ResourceProfile profile,
 
         @NotBlank(message = "Storage size is required")
-        String storageSize
+        String storageSize,
+
+        String targetClusterId,
+
+        String targetClusterName,
+
+        String workspaceNamespace
 ) {}

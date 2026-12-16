@@ -70,10 +70,35 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         Map<String, Object> backupMap = asMap(databaseMap.get("backup"));
         boolean backupEnabled = asBoolean(backupMap.get("enabled"), false);
 
+        boolean externalAccess = asBoolean(
+                payload.get("externalAccess") != null ? payload.get("externalAccess") : databaseMap.get("externalAccess"),
+                false
+        );
+        String baseDomain = firstNonBlank(
+                asString(platformConfig.get("platformDomain")),
+                asString(payload.get("platformDomain")),
+                "seang.shop"
+        );
+        String clusterDomain = resolveClusterDomain(targetClusterName, baseDomain);
+        String externalHost = externalAccess && StringUtils.hasText(clusterDomain)
+                ? releaseName + "." + clusterDomain
+                : "";
+        int defaultPort = defaultPortForEngine(engine);
+        int requestedNodePort = asInt(
+                payload.get("nodePort") != null ? payload.get("nodePort") : databaseMap.get("nodePort"),
+                0
+        );
+        int externalPort = externalAccess
+                ? (requestedNodePort >= 30000 && requestedNodePort <= 32767
+                    ? requestedNodePort
+                    : deterministicNodePort(normalizedNamespace + "/" + releaseName))
+                : defaultPort;
+
         String valuesYaml = renderValuesYaml(
                 engine, releaseName, instances, storageSize, storageClass,
                 databaseName, username, cpuRequest, cpuLimit, memRequest, memLimit,
-                backupEnabled, databaseMap, secretsMap
+                backupEnabled, externalAccess, externalHost, externalPort,
+                databaseMap, secretsMap
         );
 
         String gitopsPath = String.format(
@@ -89,7 +114,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         );
 
         String clusterId = releaseName;
-        int defaultPort = defaultPortForEngine(engine);
+        String internalHost = releaseName + "." + normalizedNamespace + ".svc.cluster.local";
 
         Map<String, Object> record = new LinkedHashMap<>();
         record.put("clusterId", clusterId);
@@ -106,6 +131,10 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         record.put("readyPods", 0);
         record.put("totalPods", instances);
         record.put("servicePort", defaultPort);
+        record.put("internalHost", internalHost);
+        record.put("externalAccess", externalAccess);
+        record.put("externalHost", externalHost);
+        record.put("externalPort", externalAccess ? externalPort : null);
         record.put("gitopsRepo", gitOpsRepositoryPort.getRepoUrl());
         record.put("gitopsBranch", gitOpsRepositoryPort.getDefaultRevision());
         record.put("gitopsPath", gitopsPath);
@@ -113,15 +142,19 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         record.put("blueprintsRepo", gitOpsRepositoryPort.getBlueprintsRepoUrl());
         record.put("blueprintsChartPath", gitOpsRepositoryPort.getHaDbChartPath());
         record.put("createdAt", Instant.now().toString());
-        record.put("database", Map.of(
-                "engine", engine,
-                "instances", instances,
-                "storageSize", storageSize,
-                "storageClass", storageClass,
-                "databaseName", databaseName,
-                "username", username,
-                "port", defaultPort
-        ));
+        Map<String, Object> dbSummary = new LinkedHashMap<>();
+        dbSummary.put("engine", engine);
+        dbSummary.put("instances", instances);
+        dbSummary.put("storageSize", storageSize);
+        dbSummary.put("storageClass", storageClass);
+        dbSummary.put("databaseName", databaseName);
+        dbSummary.put("username", username);
+        dbSummary.put("port", defaultPort);
+        dbSummary.put("internalHost", internalHost);
+        dbSummary.put("externalAccess", externalAccess);
+        dbSummary.put("externalHost", externalHost);
+        dbSummary.put("externalPort", externalAccess ? externalPort : null);
+        record.put("database", dbSummary);
 
         registry.computeIfAbsent(normalizedNamespace, k -> new ConcurrentHashMap<>())
                 .put(clusterId, record);
@@ -191,14 +224,27 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             String engine, String releaseName, int instances, String storageSize, String storageClass,
             String databaseName, String username, String cpuRequest, String cpuLimit,
             String memRequest, String memLimit, boolean backupEnabled,
+            boolean externalAccess, String externalHost, int externalPort,
             Map<String, Object> databaseMap, Map<String, Object> secretsMap
     ) {
         StringBuilder yaml = new StringBuilder();
         yaml.append("# Auto-generated by A8S DBaaS GitOps Publisher\n");
         yaml.append("ingress:\n");
         yaml.append("  className: traefik\n\n");
-        yaml.append("externalTcpProxy:\n");
-        yaml.append("  enabled: false\n\n");
+        yaml.append("externalAccess:\n");
+        yaml.append("  enabled: ").append(externalAccess).append("\n");
+        if (externalAccess) {
+            yaml.append("  serviceType: NodePort\n");
+            yaml.append("  nodePort: ").append(externalPort).append("\n");
+            yaml.append("  host: \"").append(externalHost).append("\"\n");
+        }
+        yaml.append("\nexternalTcpProxy:\n");
+        yaml.append("  enabled: ").append(externalAccess).append("\n");
+        if (externalAccess) {
+            yaml.append("  host: \"").append(externalHost).append("\"\n");
+            yaml.append("  nodePort: ").append(externalPort).append("\n");
+        }
+        yaml.append("\n");
 
         switch (engine) {
             case "POSTGRESQL" -> {
@@ -349,5 +395,23 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             if (StringUtils.hasText(v)) return v.trim();
         }
         return null;
+    }
+
+    private String resolveClusterDomain(String targetClusterName, String baseDomain) {
+        String domain = StringUtils.hasText(baseDomain) ? baseDomain.trim() : "seang.shop";
+        if (StringUtils.hasText(targetClusterName)
+                && targetClusterName.startsWith("cluster-")
+                && !domain.toLowerCase(Locale.ROOT).startsWith("c-")) {
+            String rawId = targetClusterName.substring("cluster-".length()).replace("-", "");
+            if (rawId.length() >= 8) {
+                return "c-" + rawId.substring(0, 8) + "." + domain;
+            }
+        }
+        return domain;
+    }
+
+    private int deterministicNodePort(String key) {
+        int hash = Math.abs(key.hashCode());
+        return 30100 + (hash % 2500);
     }
 }

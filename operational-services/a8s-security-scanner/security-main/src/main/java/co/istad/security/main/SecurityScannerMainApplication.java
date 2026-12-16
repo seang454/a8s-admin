@@ -1,6 +1,7 @@
 package co.istad.security.main;
 
 import com.mongodb.client.MongoClient;
+import org.bson.UuidRepresentation;
 import org.axonframework.eventhandling.tokenstore.TokenStore;
 import org.axonframework.eventsourcing.eventstore.EventStorageEngine;
 import org.axonframework.extensions.mongo.DefaultMongoTemplate;
@@ -11,6 +12,7 @@ import org.axonframework.serialization.Serializer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.mongodb.autoconfigure.MongoClientSettingsBuilderCustomizer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.data.mongodb.repository.config.EnableMongoRepositories;
 
@@ -24,6 +26,11 @@ public class SecurityScannerMainApplication {
 
     public static void main(String[] args) {
         SpringApplication.run(SecurityScannerMainApplication.class, args);
+    }
+
+    @Bean
+    public MongoClientSettingsBuilderCustomizer standardUuidRepresentationCustomizer() {
+        return builder -> builder.uuidRepresentation(UuidRepresentation.STANDARD);
     }
 
     @Bean

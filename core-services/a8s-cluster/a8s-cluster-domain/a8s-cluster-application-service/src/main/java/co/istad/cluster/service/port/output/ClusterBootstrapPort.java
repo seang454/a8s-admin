@@ -59,4 +59,10 @@ public interface ClusterBootstrapPort {
     default java.util.List<java.util.Map<String, Object>> fetchKyvernoPolicyReports(ClusterAggregate cluster) {
         return java.util.List.of();
     }
+    default void syncRegistryPullSecrets(ClusterAggregate cluster) {
+        // optional
+    }
+    default String detectClusterPublicIp(ClusterAggregate cluster) {
+        return null;
+    }
 }
