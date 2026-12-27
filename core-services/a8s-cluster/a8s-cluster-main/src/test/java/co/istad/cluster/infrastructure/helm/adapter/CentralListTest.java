@@ -320,6 +320,31 @@ class CentralListTest {
     }
 
     @Test
+    void theLoginInTheHomeFolderIsFoundAndMayBeMissing(@org.junit.jupiter.api.io.TempDir java.nio.file.Path home) throws Exception {
+        String before = System.getProperty("user.home");
+        System.setProperty("user.home", home.toString());
+        try {
+            // Resolved the way Spring resolves the real line in the .yml
+            String line = java.nio.file.Files.readAllLines(java.nio.file.Path.of("../../../config-repo/a8s-cluster/a8s-cluster.yml")).stream()
+                    .filter(one -> one.contains("central-monitoring-kubeconfig-path:")).findFirst().orElseThrow();
+            var environment = new org.springframework.mock.env.MockEnvironment().withProperty("user.home", home.toString());
+            properties.setCentralMonitoringKubeconfigPath(environment.resolveRequiredPlaceholders(line.substring(line.indexOf(':') + 1).trim()));
+            CentralMonitoring real = new CentralMonitoring(properties);
+            assertThat(real.isConfigured()).isFalse();
+
+            java.nio.file.Files.createDirectories(home.resolve(".kube"));
+            java.nio.file.Files.writeString(home.resolve(".kube/a8s-central.kubeconfig"), "x");
+            assertThat(real.isConfigured()).isTrue(); // without a restart
+
+            environment.setProperty("CENTRAL_MONITORING_KUBECONFIG_PATH", home.resolve("typo").toString());
+            properties.setCentralMonitoringKubeconfigPath(environment.resolveRequiredPlaceholders("${CENTRAL_MONITORING_KUBECONFIG_PATH:}"));
+            assertThat(real.isConfigured()).isTrue(); // so that the mistake is shown
+        } finally {
+            System.setProperty("user.home", before);
+        }
+    }
+
+    @Test
     void aMissingLoginFileIsExplained() {
         properties.setCentralMonitoringKubeconfigPath("does-not-exist.kubeconfig");
         CentralTargetsScheduler real = new CentralTargetsScheduler(repository, new CentralMonitoring(properties), owners);

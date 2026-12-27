@@ -55,7 +55,14 @@ public class CentralMonitoring implements CentralMonitoringPort {
     @Override
     public boolean isConfigured() {
         String path = properties.getCentralMonitoringKubeconfigPath();
-        return path != null && !path.isBlank();
+        if (path == null || path.isBlank()) return false;
+        // Nobody chose the usual place, so nothing there means "no login". A chosen path must exist, or it is an error.
+        Path file = Path.of(path.trim());
+        return !file.equals(usualPlace()) || Files.exists(file);
+    }
+
+    static Path usualPlace() {
+        return Path.of(System.getProperty("user.home"), ".kube", "a8s-central.kubeconfig");
     }
 
     @Override

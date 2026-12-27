@@ -87,8 +87,9 @@ platform:
     spoke-metrics-mode: ${SPOKE_METRICS_MODE:thanos_sidecar}
     central-prometheus-url: ${CENTRAL_PROMETHEUS_URL:https://prometheus.seang.shop}
     central-thanos-endpoint: ${CENTRAL_THANOS_ENDPOINT:https://thanos-querier.seang.shop}
-    # Login file from Ansible. With it, A8S keeps the central list of gRPC clusters up to date
-    central-monitoring-kubeconfig-path: ${CENTRAL_MONITORING_KUBECONFIG_PATH:}
+    # Login file from Ansible. With it, A8S keeps the central list of gRPC clusters up to date.
+    # Found by itself in the home folder of whoever runs a8s-cluster
+    central-monitoring-kubeconfig-path: ${CENTRAL_MONITORING_KUBECONFIG_PATH:${user.home}/.kube/a8s-central.kubeconfig}
     # Public IP that central monitoring connects from; shown to users who choose gRPC
     central-egress-ip: ${CENTRAL_EGRESS_IP:}
     # Warns owners whose gRPC port lets A8S in. Set to false if A8S and central monitoring share one public IP
