@@ -7,8 +7,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Builds the values.yaml files read by the charts in a8s-blueprints/databases.
- * The keys must match those charts: Helm silently ignores a key it does not know.
+ * Builds the values.yaml files read by the charts in a8s-blueprints/databases, and the Argo CD
+ * Applications that release them. The value keys must match those charts: Helm silently ignores
+ * a key it does not know.
  */
 final class DatabaseValuesRenderer {
 
@@ -51,6 +52,12 @@ final class DatabaseValuesRenderer {
             String engine, String releaseName, String version, int instances, String databaseName, String username,
             String password, String storageSize, String storageClass, Resources resources, boolean walVolume,
             int haproxySize, boolean backupEnabled, String backupSchedule, String externalHost, String gatewayDomain
+    ) {}
+
+    record Application(
+            String name, String targetClusterName, String namespace, String releaseName,
+            String valuesRepo, String defaultValuesPath, String valuesPath,
+            String chartRepo, String chartPath, String revision
     ) {}
 
     static String chartFor(String engine) {
@@ -158,6 +165,40 @@ final class DatabaseValuesRenderer {
                 db.engine().toLowerCase(java.util.Locale.ROOT), engine));
     }
 
+    /**
+     * The Argo CD Application for one database. It must live in the target cluster's namespace on the
+     * hub, because argocd-agent only hands a cluster the Applications found there. An ApplicationSet
+     * cannot do that: it always creates Applications in its own namespace.
+     */
+    static String renderApplication(Application app) {
+        return toYaml("Managed by A8S", map(
+                "apiVersion", "argoproj.io/v1alpha1",
+                "kind", "Application",
+                "metadata", map(
+                        "name", app.name(),
+                        "namespace", app.targetClusterName(),
+                        "finalizers", List.of("resources-finalizer.argocd.argoproj.io"),
+                        "labels", map("app.kubernetes.io/managed-by", "argocd")),
+                "spec", map(
+                        "project", "default",
+                        "destination", map("name", app.targetClusterName(), "namespace", app.namespace()),
+                        "sources", List.of(
+                                map("repoURL", app.valuesRepo(), "targetRevision", app.revision(), "ref", "uservalues"),
+                                map(
+                                        "repoURL", app.chartRepo(),
+                                        "targetRevision", app.revision(),
+                                        "path", app.chartPath(),
+                                        "helm", map(
+                                                "releaseName", app.releaseName(),
+                                                "valueFiles", List.of(
+                                                        "$uservalues/" + app.defaultValuesPath(),
+                                                        "$uservalues/" + app.valuesPath())))),
+                        "syncPolicy", map(
+                                "automated", map("prune", true, "selfHeal", true),
+                                "syncOptions", List.of(
+                                        "CreateNamespace=true", "PrunePropagationPolicy=foreground", "PruneLast=true")))));
+    }
+
     static String randomPassword() {
         StringBuilder password = new StringBuilder(24);
         for (int i = 0; i < 24; i++) {
@@ -186,6 +227,14 @@ final class DatabaseValuesRenderer {
             if (value instanceof Map<?, ?> nested) {
                 yaml.append('\n');
                 append(yaml, nested, depth + 1);
+            } else if (value instanceof List<?> items && !items.isEmpty() && items.get(0) instanceof Map<?, ?>) {
+                yaml.append('\n');
+                for (Object item : items) {
+                    int start = yaml.length();
+                    append(yaml, (Map<?, ?>) item, depth + 2);
+                    // The first key of each entry follows its dash.
+                    yaml.replace(start + 2 * (depth + 1), start + 2 * (depth + 2), "- ");
+                }
             } else {
                 yaml.append(' ').append(scalar(value)).append('\n');
             }

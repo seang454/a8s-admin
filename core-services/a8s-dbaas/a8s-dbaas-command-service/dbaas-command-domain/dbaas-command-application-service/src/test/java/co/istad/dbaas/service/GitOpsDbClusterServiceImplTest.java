@@ -8,6 +8,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
 import org.springframework.core.io.ByteArrayResource;
+import org.yaml.snakeyaml.Yaml;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -74,6 +75,8 @@ class GitOpsDbClusterServiceImplTest {
         Path out = Path.of("build", "rendered-values", record.get("releaseName") + ".yaml");
         Files.createDirectories(out.getParent());
         Files.writeString(out, yaml);
+        Files.writeString(out.resolveSibling(record.get("releaseName") + ".app.yaml"),
+                files.get(record.get("gitopsRepo") + "|" + record.get("applicationPath")));
 
         YamlPropertiesFactoryBean parser = new YamlPropertiesFactoryBean();
         parser.setResources(new ByteArrayResource(yaml.getBytes(StandardCharsets.UTF_8)));
@@ -113,6 +116,48 @@ class GitOpsDbClusterServiceImplTest {
     }
 
     @Test
+    void theApplicationIsPlacedWhereTheClustersAgentLooks() {
+        Map<String, Object> single = service.deploySingleDatabase(NAMESPACE, singlePayload("MYSQL"));
+        Map<String, Object> cluster = service.deployClusterDatabase(NAMESPACE, clusterPayload("MYSQL"));
+
+        Map<String, Object> app = application(single);
+        Map<String, Object> metadata = child(app, "metadata");
+        assertEquals("Application", app.get("kind"));
+        assertEquals(CLUSTER, metadata.get("namespace"));
+        assertTrue(metadata.get("name").toString().matches("ws-seang-da9e24-shop-mysql-[0-9a-f]{8}"));
+        Map<String, Object> spec = child(app, "spec");
+        assertEquals(Map.of("name", CLUSTER, "namespace", NAMESPACE), spec.get("destination"));
+        List<?> sources = (List<?>) spec.get("sources");
+        assertEquals(Map.of("repoURL", "single-repo", "targetRevision", "master", "ref", "uservalues"), sources.get(0));
+        Map<?, ?> chart = (Map<?, ?>) sources.get(1);
+        assertEquals("databases/single-database/a8s-mysql", chart.get("path"));
+        assertEquals(Map.of("releaseName", "shop-mysql", "valueFiles",
+                List.of("$uservalues/db-single/default/values.yaml", "$uservalues/" + single.get("gitopsPath"))), chart.get("helm"));
+
+        assertTrue(single.get("applicationPath").toString().startsWith("apps/databases/" + CLUSTER + "/"));
+        assertNotEquals(metadata.get("name"), child(application(cluster), "metadata").get("name"));
+    }
+
+    @Test
+    void equalNamesInDifferentWorkspacesDoNotCollide() {
+        Object mine = child(application(service.deploySingleDatabase(NAMESPACE, singlePayload("REDIS"))), "metadata").get("name");
+        Object theirs = child(application(service.deploySingleDatabase("ws-someone-else", singlePayload("REDIS"))), "metadata").get("name");
+        Object longName = child(application(service.deploySingleDatabase("ws-" + "x".repeat(55), singlePayload("REDIS"))), "metadata").get("name");
+
+        assertNotEquals(mine, theirs);
+        assertTrue(longName.toString().length() <= 53);
+    }
+
+    private Map<String, Object> application(Map<String, Object> record) {
+        return new Yaml().load(files.get(record.get("gitopsRepo") + "|" + record.get("applicationPath")));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> child(Map<String, Object> parent, String key) {
+        return (Map<String, Object>) parent.get(key);
+    }
+
+    @Test
     void userInputCannotAddKeysToTheFile() throws Exception {
         Map<String, Object> payload = singlePayload("POSTGRESQL");
         @SuppressWarnings("unchecked")
@@ -132,7 +177,7 @@ class GitOpsDbClusterServiceImplTest {
     void databasesCanStillBeDeletedAfterARestart() {
         service.deploySingleDatabase(NAMESPACE, singlePayload("MYSQL"));
         service.deployClusterDatabase(NAMESPACE, clusterPayload("POSTGRESQL"));
-        assertEquals(2, files.size());
+        assertEquals(4, files.size());
 
         service = newService();
 
@@ -173,14 +218,14 @@ class GitOpsDbClusterServiceImplTest {
     @Test
     void anExistingDatabaseIsNotOverwritten() {
         service.deploySingleDatabase(NAMESPACE, singlePayload("POSTGRESQL"));
-        String before = files.values().iterator().next();
+        Map<String, String> before = Map.copyOf(files);
 
         assertThrows(DatabaseAlreadyExistsException.class,
                 () -> service.deploySingleDatabase(NAMESPACE, singlePayload("POSTGRESQL")));
 
-        assertEquals(before, files.values().iterator().next());
+        assertEquals(before, files);
         service.deploySingleDatabase("ws-someone-else", singlePayload("POSTGRESQL"));
-        assertEquals(2, files.size());
+        assertEquals(4, files.size());
     }
 
     @Test
@@ -193,19 +238,13 @@ class GitOpsDbClusterServiceImplTest {
     }
 
     private final class FakeRepository implements GitOpsRepositoryPort {
-        @Override public String commitFile(String path, String content, String message) {
-            return commitFileToRepo(getRepoUrl(), path, content, message);
-        }
-        @Override public String commitFileToRepo(String repo, String path, String content, String message) {
-            files.put(repo + "|" + path, content);
-            return "abcdef1234";
-        }
-        @Override public void deleteFile(String path, String message) {
-            deleteFileFromRepo(getRepoUrl(), path, message);
-        }
-        @Override public void deleteFileFromRepo(String repo, String path, String message) {
+        @Override public String commitChanges(String repo, Map<String, String> changes, String message) {
             if (gitHubIsDown) throw new IllegalStateException("GitHub is down");
-            files.remove(repo + "|" + path);
+            changes.forEach((path, content) -> {
+                if (content == null) files.remove(repo + "|" + path);
+                else files.put(repo + "|" + path, content);
+            });
+            return "abcdef1234";
         }
         @Override public List<String> listFiles(String repo) {
             return files.keySet().stream().filter(key -> key.startsWith(repo + "|")).map(key -> key.substring(repo.length() + 1)).toList();
@@ -214,7 +253,8 @@ class GitOpsDbClusterServiceImplTest {
         @Override public String getSingleDbRepoUrl() { return "single-repo"; }
         @Override public String getDefaultRevision() { return "master"; }
         @Override public String getBlueprintsRepoUrl() { return "blueprints"; }
-        @Override public String getHaDbChartPath() { return "chart"; }
+        @Override public String getHaDbChartPath() { return "databases/ha-cluster-database/db-cluster"; }
+        @Override public String getSingleDbChartRoot() { return "databases/single-database"; }
     }
 
     private static final class InMemoryRegistry implements GitOpsDeploymentRegistryPort {

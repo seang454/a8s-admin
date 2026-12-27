@@ -10,13 +10,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
 
 /**
  * Application Service implementing GitOpsDbClusterUseCase.
- * Commits one values.yaml per database to the GitOps repositories, where the Argo CD
- * ApplicationSets turn it into a release of the matching a8s-blueprints chart.
+ * Commits a values.yaml and an Argo CD Application per database to the GitOps repositories. The
+ * root application there syncs the Application, which releases the matching a8s-blueprints chart.
  */
 @Service
 @RequiredArgsConstructor
@@ -98,14 +99,19 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 externalHost, clusterDomain
         ));
 
-        // Layout required by gitops-db-cluster/apps/applicationset.yaml
         String gitopsPath = String.format(
                 "db-cluster/clusters/%s/%s/%s/values.yaml",
                 targetClusterName, normalizedNamespace, releaseName
         );
-        String commitSha = gitOpsRepositoryPort.commitFile(
-                gitopsPath,
-                valuesYaml,
+        String applicationPath = applicationPathFor(gitopsPath);
+        String commitSha = gitOpsRepositoryPort.commitChanges(
+                gitOpsRepositoryPort.getRepoUrl(),
+                databaseFiles(gitopsPath, valuesYaml, applicationPath, new DatabaseValuesRenderer.Application(
+                        applicationName(gitopsPath, normalizedNamespace, releaseName),
+                        targetClusterName, normalizedNamespace, releaseName,
+                        gitOpsRepositoryPort.getRepoUrl(), "db-cluster/default/values.yaml", gitopsPath,
+                        gitOpsRepositoryPort.getBlueprintsRepoUrl(), gitOpsRepositoryPort.getHaDbChartPath(),
+                        gitOpsRepositoryPort.getDefaultRevision())),
                 String.format("feat(dbaas): deploy %s cluster %s/%s on %s",
                         engine.toLowerCase(Locale.ROOT), normalizedNamespace, releaseName, targetClusterName)
         );
@@ -138,7 +144,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         record.put("successful", true);
         record.put("statusMessage",
                 "Committed GitOps values to " + gitopsPath + " (commit " + shortSha(commitSha)
-                        + "). Central Argo CD ApplicationSet will sync to " + targetClusterName + ".");
+                        + "). Argo CD will deploy it to " + targetClusterName + ".");
         record.put("readyPods", 0);
         record.put("totalPods", instances);
         record.put("servicePort", port);
@@ -149,6 +155,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         record.put("gitopsRepo", gitOpsRepositoryPort.getRepoUrl());
         record.put("gitopsBranch", gitOpsRepositoryPort.getDefaultRevision());
         record.put("gitopsPath", gitopsPath);
+        record.put("applicationPath", applicationPath);
         record.put("gitopsCommitSha", commitSha);
         record.put("blueprintsRepo", gitOpsRepositoryPort.getBlueprintsRepoUrl());
         record.put("blueprintsChartPath", gitOpsRepositoryPort.getHaDbChartPath());
@@ -193,15 +200,20 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 DatabaseValuesRenderer.Resources.forSingle(engine, asString(databaseMap.get("profile")))
         ));
 
-        // Layout required by gitops-db-single/apps/applicationset.yaml
         String gitopsPath = String.format(
                 "db-single/clusters/%s/%s/%s/%s/values.yaml",
                 targetClusterName, normalizedNamespace, chartName, releaseName
         );
-        String commitSha = gitOpsRepositoryPort.commitFileToRepo(
+        String applicationPath = applicationPathFor(gitopsPath);
+        String commitSha = gitOpsRepositoryPort.commitChanges(
                 gitOpsRepositoryPort.getSingleDbRepoUrl(),
-                gitopsPath,
-                valuesYaml,
+                databaseFiles(gitopsPath, valuesYaml, applicationPath, new DatabaseValuesRenderer.Application(
+                        applicationName(gitopsPath, normalizedNamespace, releaseName),
+                        targetClusterName, normalizedNamespace, releaseName,
+                        gitOpsRepositoryPort.getSingleDbRepoUrl(), "db-single/default/values.yaml", gitopsPath,
+                        gitOpsRepositoryPort.getBlueprintsRepoUrl(),
+                        gitOpsRepositoryPort.getSingleDbChartRoot() + "/" + chartName,
+                        gitOpsRepositoryPort.getDefaultRevision())),
                 String.format("feat(dbaas): deploy single %s %s/%s on %s",
                         engine.toLowerCase(Locale.ROOT), normalizedNamespace, releaseName, targetClusterName)
         );
@@ -213,6 +225,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         record.put("chartName", chartName);
         record.put("gitopsRepo", gitOpsRepositoryPort.getSingleDbRepoUrl());
         record.put("gitopsPath", gitopsPath);
+        record.put("applicationPath", applicationPath);
         record.put("gitopsCommitSha", commitSha);
         record.put("status", "PROVISIONING");
 
@@ -255,7 +268,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         result.put("namespace", normalizedNamespace);
         result.put("gitopsDeleted", !matches.isEmpty());
         if (!matches.isEmpty()) {
-            gitOpsRepositoryPort.deleteFileFromRepo(singleDbRepo, matches.get(0),
+            gitOpsRepositoryPort.commitChanges(singleDbRepo, removal(matches.get(0)),
                     deleteMessage(normalizedNamespace, normalizedRelease));
             result.put("gitopsPath", matches.get(0));
         }
@@ -292,12 +305,12 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 .findFirst();
     }
 
-    /** Forgets the database only once its file is gone, so a failed delete can be tried again. */
+    /** Forgets the database only once its files are gone, so a failed delete can be tried again. */
     private Map<String, Object> deleteEntry(Entry entry) {
         String gitopsPath = asString(entry.details().get("gitopsPath"));
-        gitOpsRepositoryPort.deleteFileFromRepo(
+        gitOpsRepositoryPort.commitChanges(
                 entry.kind() == Kind.SINGLE ? gitOpsRepositoryPort.getSingleDbRepoUrl() : gitOpsRepositoryPort.getRepoUrl(),
-                gitopsPath,
+                removal(gitopsPath),
                 deleteMessage(entry.namespace(), entry.releaseName())
         );
         registry.delete(entry);
@@ -308,6 +321,39 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         result.put("gitopsDeleted", true);
         result.put("gitopsPath", gitopsPath);
         return result;
+    }
+
+    private static Map<String, String> databaseFiles(
+            String valuesPath, String values, String applicationPath, DatabaseValuesRenderer.Application application
+    ) {
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put(valuesPath, values);
+        files.put(applicationPath, DatabaseValuesRenderer.renderApplication(application));
+        return files;
+    }
+
+    private static Map<String, String> removal(String valuesPath) {
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put(valuesPath, null);
+        files.put(applicationPathFor(valuesPath), null);
+        return files;
+    }
+
+    /** db-single/clusters/a/b/c/values.yaml becomes apps/databases/a/b/c.yaml, below the folder the root application syncs. */
+    private static String applicationPathFor(String valuesPath) {
+        return "apps/databases/" + valuesPath
+                .replaceFirst("^db-(single|cluster)/clusters/", "")
+                .replaceFirst("/values\\.yaml$", ".yaml");
+    }
+
+    /** All databases on a cluster share one namespace, so the path hash keeps equal names apart. */
+    private static String applicationName(String valuesPath, String namespace, String releaseName) {
+        String readable = namespace + "-" + releaseName;
+        if (readable.length() > 44) {
+            readable = readable.substring(0, 44).replaceAll("-+$", "");
+        }
+        String hash = UUID.nameUUIDFromBytes(valuesPath.getBytes(StandardCharsets.UTF_8)).toString().substring(0, 8);
+        return readable + "-" + hash;
     }
 
     private static String deleteMessage(String namespace, String releaseName) {
