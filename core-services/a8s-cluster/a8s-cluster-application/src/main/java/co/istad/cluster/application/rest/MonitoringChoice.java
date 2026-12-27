@@ -48,8 +48,13 @@ final class MonitoringChoice {
     }
 
     static String addressOf(ClusterAggregate cluster) {
-        if (cluster.getMetricsHost() == null || cluster.getMetricsHost().isBlank()) return null;
-        return cluster.getMetricsHost() + ":" + (cluster.getMetricsPort() != null ? cluster.getMetricsPort() : GRPC_PORT);
+        return cluster.metricsAddress();
+    }
+
+    /** @return APPROVED, REFUSED or WAITING; null for clusters that do not use gRPC */
+    static String approvalOf(ClusterAggregate cluster) {
+        if (cluster.metricsAddress() == null) return null;
+        return cluster.metricsApproved() ? "APPROVED" : cluster.metricsRefused() ? "REFUSED" : "WAITING";
     }
 
     private static String readHost(String raw) {

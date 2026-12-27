@@ -49,6 +49,9 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
     /** Where central monitoring reaches this cluster over gRPC; null for clusters that send their metrics. */
     private String metricsHost;
     private Integer metricsPort;
+    /** The exact address an admin decided about, so a changed one needs a new decision. */
+    private String metricsApprovedAddress;
+    private String metricsRefusedAddress;
     private String connectionMode;
     private String ownershipType;
     private String planTierTag;
@@ -181,6 +184,28 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
         cluster.setAgentToken(Objects.requireNonNull(agentToken, "Agent token required"));
         cluster.setCreatedAt(Instant.now());
         return cluster;
+    }
+
+    /** Where central monitoring connects over gRPC, or null. */
+    public String metricsAddress() {
+        if (metricsHost == null || metricsHost.isBlank()) return null;
+        return metricsHost + ":" + (metricsPort != null ? metricsPort : 30901);
+    }
+
+    /** Central monitoring trusts what a listed cluster sends, so customers' clusters need an admin's approval. */
+    public boolean metricsApproved() {
+        String address = metricsAddress();
+        return address != null && ("MANAGED".equalsIgnoreCase(ownershipType) || address.equals(metricsApprovedAddress));
+    }
+
+    public boolean metricsRefused() {
+        String address = metricsAddress();
+        return address != null && !metricsApproved() && address.equals(metricsRefusedAddress);
+    }
+
+    public void decideMetrics(boolean approve) {
+        metricsApprovedAddress = approve ? metricsAddress() : null;
+        metricsRefusedAddress = approve ? null : metricsAddress();
     }
 
     public void markConnected() {

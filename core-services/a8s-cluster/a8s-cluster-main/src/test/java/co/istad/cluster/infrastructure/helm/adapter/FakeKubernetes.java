@@ -27,6 +27,8 @@ class FakeKubernetes implements AgentProxyPort {
     boolean helmWorks = true;
     /** The service address Argo CD answers on, e.g. "http:argocd-server:80". Any other one is reset. */
     String argoCd;
+    /** What a proxied service answers, instead of a page. */
+    String proxied;
     /** Path suffix to the status it answers, and how many times. */
     final Map<String, int[]> failing = new TreeMap<>();
 
@@ -109,6 +111,7 @@ class FakeKubernetes implements AgentProxyPort {
                 }
             }
             if (path.contains("/services/") && path.contains("/proxy")) {
+                if (proxied != null) return new K8sApiResponse(200, proxied);
                 boolean answers = argoCd != null && path.contains("/services/" + argoCd + "/proxy");
                 return answers ? new K8sApiResponse(200, path.endsWith("/healthz") ? "ok" : "<html>Argo CD</html>")
                         : new K8sApiResponse(503, "{\"message\":\"read: connection reset by peer\"}");

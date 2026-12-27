@@ -46,6 +46,7 @@ public class AdminClusterController {
     private final co.istad.cluster.application.agent.ExecTicketService execTicketService;
     private final ClusterRepositoryPort clusterRepositoryPort;
     private final co.istad.cluster.service.port.output.ClusterMetricsStatusPort clusterMetricsStatusPort;
+    private final co.istad.cluster.application.scheduler.CentralTargetsScheduler centralTargetsScheduler;
 
     @Autowired(required = false)
     private ClusterBootstrapPort clusterBootstrapPort;
@@ -124,6 +125,7 @@ public class AdminClusterController {
                     item.put("argocdAgentStatus", base.argocdAgentStatus());
                     item.put("spokeMetricsMode", metricsModeOf(c));
                     item.put("metricsAddress", MonitoringChoice.addressOf(c));
+                    item.put("metricsApproval", MonitoringChoice.approvalOf(c));
                     item.put("agentConnected", agentSessionRegistry.isConnected(c.getId()));
                     item.put("createdAt", c.getCreatedAt());
                     return item;
@@ -209,6 +211,8 @@ public class AdminClusterController {
                     item.put("status", base.status());
                     item.put("spokeMetricsMode", metricsModeOf(saved));
                     item.put("metricsAddress", MonitoringChoice.addressOf(saved));
+                    item.put("metricsApproval", MonitoringChoice.approvalOf(saved));
+                    centralTargetsScheduler.syncSoon();
                     return ResponseEntity.ok(item);
                 })
                 .orElse(ResponseEntity.notFound().build());
@@ -227,6 +231,31 @@ public class AdminClusterController {
             case "SELL", "DEDICATED", "FOR_SALE" -> "SELL";
             default -> "ALL";
         };
+    }
+
+    /** Whether A8S updates the central list by itself, and whether that works. */
+    @GetMapping("/central-monitoring")
+    public co.istad.cluster.application.scheduler.CentralTargetsScheduler.State getCentralMonitoring() {
+        return centralTargetsScheduler.state();
+    }
+
+    /** @param address what the admin saw, so nobody approves an address that changed a moment ago */
+    public record MetricsDecision(boolean approve, String address) {}
+
+    @PostMapping("/{id}/metrics-approval")
+    public ResponseEntity<?> decideMetrics(@PathVariable UUID id, @RequestBody MetricsDecision decision) {
+        ClusterAggregate cluster = getClusterUseCase.getClusterById(id).orElse(null);
+        if (cluster == null) {
+            return ResponseEntity.notFound().build();
+        }
+        if (cluster.metricsAddress() == null || !cluster.metricsAddress().equals(decision.address())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message",
+                    "The owner changed the address in the meantime. Check the new one."));
+        }
+        cluster.decideMetrics(decision.approve());
+        ClusterAggregate saved = clusterRepositoryPort.save(cluster);
+        centralTargetsScheduler.syncSoon();
+        return ResponseEntity.ok(Map.of("metricsApproval", MonitoringChoice.approvalOf(saved)));
     }
 
     /** Whether central monitoring receives this cluster's metrics. */

@@ -37,6 +37,7 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
     private static final long CACHE_MILLIS = 15_000;
 
     private final PlatformTelemetryProperties properties;
+    private final CentralMonitoring central;
     private OpenPortCheck openPort = new OpenPortCheck();
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build();
@@ -49,9 +50,8 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
     public ClusterMetricsStatus check(ClusterAggregate cluster) {
         String chosen = cluster.getSpokeMetricsMode();
         String mode = (chosen != null && !chosen.isBlank() ? chosen : properties.getSpokeMetricsMode()).trim().toLowerCase();
-        String address = "remote_write".equals(mode) || cluster.getMetricsHost() == null || cluster.getMetricsHost().isBlank()
-                ? null : cluster.getMetricsHost() + ":" + (cluster.getMetricsPort() != null ? cluster.getMetricsPort() : 30901);
-        String setup = mode + " " + address;
+        String address = "remote_write".equals(mode) ? null : cluster.metricsAddress();
+        String setup = mode + " " + address + " " + cluster.metricsApproved() + " " + cluster.metricsRefused();
         long now = System.currentTimeMillis();
         Cached cached = cache.get(cluster.getId());
         if (cached != null && cached.until() > now && cached.setup().equals(setup)) {
@@ -61,7 +61,7 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
         var open = CompletableFuture.supplyAsync(() -> address != null && properties.isCheckOpenGrpcPort()
                 && cluster.getStatus() == ClusterStatus.ACTIVE
                 && openPort.isOpen(cluster.getMetricsHost(), Integer.parseInt(address.substring(address.lastIndexOf(':') + 1))));
-        ClusterMetricsStatus status = ask(cluster.getId(), mode, address);
+        ClusterMetricsStatus status = ask(cluster, mode, address);
         if (open.join()) {
             String allowed = properties.getCentralEgressIp();
             status = status.openToOthers(allowed != null && !allowed.isBlank() ? allowed.trim() : null);
@@ -71,42 +71,55 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
         return status;
     }
 
-    private ClusterMetricsStatus ask(UUID clusterId, String mode, String address) {
+    private ClusterMetricsStatus ask(ClusterAggregate cluster, String mode, String address) {
+        UUID clusterId = cluster.getId();
         // Sent metrics are stored in the central Prometheus; the others are only visible through Thanos.
         boolean sent = "remote_write".equals(mode);
+        // What is still missing before central monitoring can even try, whatever it answers.
+        State missing = sent ? null
+                : address == null ? State.NO_ADDRESS
+                : cluster.metricsRefused() ? State.REFUSED
+                : !cluster.metricsApproved() ? State.WAITING_APPROVAL : null;
         try {
-            Long secondsAgo = lastSeen(sent ? properties.getCentralPrometheusUrl() : properties.getCentralThanosEndpoint(), clusterId);
+            Long secondsAgo = lastSeen(sent, clusterId);
             if (secondsAgo != null && secondsAgo <= STALE_AFTER_SECONDS) {
                 return new ClusterMetricsStatus(State.RECEIVING, mode, secondsAgo, address);
             }
-            State state = sent ? State.NOT_RECEIVING
-                    : address == null ? State.NO_ADDRESS
-                    : isListed(address) ? State.NOT_RECEIVING : State.WAITING;
+            State state = missing != null ? missing : sent ? State.NOT_RECEIVING : lookUp(address, clusterId);
             return new ClusterMetricsStatus(state, mode, secondsAgo, address);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         } catch (Exception ex) {
             log.warn("Central monitoring did not answer about cluster {}: {}", clusterId, ex.getMessage());
         }
-        // Without an address there is something the owner can do, whatever the central side says.
-        return new ClusterMetricsStatus(!sent && address == null ? State.NO_ADDRESS : State.UNKNOWN, mode, null, address);
+        return new ClusterMetricsStatus(missing != null ? missing : State.UNKNOWN, mode, null, address);
     }
 
-    /** Whether the central Thanos has this address in its list, working or not. */
-    private boolean isListed(String address) throws IOException, InterruptedException {
-        for (JsonNode kind : read(properties.getCentralThanosEndpoint(), "/api/v1/stores").path("data")) {
+    /** What the central Thanos says about this address, which is in its list or not, and working or not. */
+    private State lookUp(String address, UUID clusterId) throws IOException, InterruptedException {
+        for (JsonNode kind : thanos("/api/v1/stores").path("data")) {
             for (JsonNode store : kind) {
-                if (address.equalsIgnoreCase(store.path("name").asText())) return true;
+                if (!address.equalsIgnoreCase(store.path("name").asText())) continue;
+                for (JsonNode labels : store.path("labelSets")) {
+                    String answers = labels.path("cluster_id").asText("");
+                    if (!answers.isEmpty() && !answers.equals(clusterId.toString())) return State.WRONG_CLUSTER;
+                }
+                return State.NOT_RECEIVING;
             }
         }
-        return false;
+        return State.WAITING;
+    }
+
+    private JsonNode thanos(String path) throws IOException, InterruptedException {
+        return central.isConfigured() ? check(central.readThanos(path), "Thanos") : read(properties.getCentralThanosEndpoint(), path);
     }
 
     /** @return seconds since the last value, or null when there was none in six hours */
-    private Long lastSeen(String baseUrl, UUID clusterId) throws IOException, InterruptedException {
+    private Long lastSeen(boolean sent, UUID clusterId) throws IOException, InterruptedException {
         String series = "timestamp(up{cluster_id=\"" + clusterId + "\"})";
         String query = "max(" + series + ") or max(max_over_time(" + series + "[6h:1m]))";
-        JsonNode body = read(baseUrl, "/api/v1/query?query=" + URLEncoder.encode(query, StandardCharsets.UTF_8));
+        String path = "/api/v1/query?query=" + URLEncoder.encode(query, StandardCharsets.UTF_8);
+        JsonNode body = sent ? read(properties.getCentralPrometheusUrl(), path) : thanos(path);
         JsonNode sample = body.path("data").path("result").path(0).path("value");
         if (!sample.has(1)) return null;
         // Both come from the central clock, so this machine's clock does not matter.
@@ -125,9 +138,13 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
         if (response.statusCode() != 200) {
             throw new IOException(baseUrl + " answered " + response.statusCode());
         }
-        JsonNode body = json.readTree(response.body());
+        return check(response.body(), baseUrl);
+    }
+
+    private JsonNode check(String answer, String from) throws IOException {
+        JsonNode body = json.readTree(answer);
         if (!"success".equals(body.path("status").asText())) {
-            throw new IOException(baseUrl + " could not run the query");
+            throw new IOException(from + " could not run the query");
         }
         return body;
     }

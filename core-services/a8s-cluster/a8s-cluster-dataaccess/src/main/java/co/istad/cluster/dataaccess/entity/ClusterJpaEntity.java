@@ -54,6 +54,12 @@ public class ClusterJpaEntity {
     @Column(name = "metrics_port")
     private Integer metricsPort;
 
+    @Column(name = "metrics_approved_address", length = 260)
+    private String metricsApprovedAddress;
+
+    @Column(name = "metrics_refused_address", length = 260)
+    private String metricsRefusedAddress;
+
     @Column(name = "connection_mode", length = 30)
     private String connectionMode;
 

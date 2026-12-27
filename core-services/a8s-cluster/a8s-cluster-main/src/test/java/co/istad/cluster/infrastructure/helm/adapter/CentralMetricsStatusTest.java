@@ -25,6 +25,7 @@ class CentralMetricsStatusTest {
     private HttpServer central;
     private int status = 200;
     private String result = "[]";
+    private String storeLabels = "[]";
 
     @BeforeEach
     void start() throws Exception {
@@ -33,7 +34,7 @@ class CentralMetricsStatusTest {
             asked.add(exchange.getRequestURI().getPath() + " " + exchange.getRequestHeaders().getFirst("Authorization")
                     + " " + exchange.getRequestURI().getQuery());
             byte[] body = exchange.getRequestURI().getPath().endsWith("/stores")
-                    ? "{\"status\":\"success\",\"data\":{\"sidecar\":[{\"name\":\"103.78.129.232:30901\",\"lastError\":\"timeout\"}]}}".getBytes(StandardCharsets.UTF_8)
+                    ? ("{\"status\":\"success\",\"data\":{\"sidecar\":[{\"name\":\"103.78.129.232:30901\",\"lastError\":\"timeout\",\"labelSets\":" + storeLabels + "}]}}").getBytes(StandardCharsets.UTF_8)
                     : ("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":" + result + "}}").getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(status, body.length);
             exchange.getResponseBody().write(body);
@@ -53,7 +54,7 @@ class CentralMetricsStatusTest {
 
     private ClusterMetricsStatus check(String mode) {
         cluster.setSpokeMetricsMode(mode);
-        return new CentralMetricsStatusAdapter(properties).check(cluster);
+        return new CentralMetricsStatusAdapter(properties, new CentralMonitoring(properties)).check(cluster);
     }
 
     private void lastSeen(int secondsAgo) {
@@ -86,8 +87,18 @@ class CentralMetricsStatusTest {
     void grpcSaysWhatIsStillMissing() {
         assertThat(check("thanos_sidecar").state()).isEqualTo(State.NO_ADDRESS);
         cluster.setMetricsHost("103.78.129.99");
+        assertThat(check("thanos_sidecar").state()).isEqualTo(State.WAITING_APPROVAL);
+        cluster.decideMetrics(false);
+        assertThat(check("thanos_sidecar").state()).isEqualTo(State.REFUSED);
+        cluster.decideMetrics(true);
         assertThat(check("thanos_sidecar")).isEqualTo(new ClusterMetricsStatus(State.WAITING, "thanos_sidecar", null, "103.78.129.99:30901"));
         cluster.setMetricsHost("103.78.129.232");
+        assertThat(check("thanos_sidecar").state()).isEqualTo(State.WAITING_APPROVAL); // a new address, a new decision
+        cluster.decideMetrics(true);
+        assertThat(check("thanos_sidecar").state()).isEqualTo(State.NOT_RECEIVING);
+        storeLabels = "[{\"cluster_id\":\"" + UUID.randomUUID() + "\"}]";
+        assertThat(check("thanos_sidecar").state()).isEqualTo(State.WRONG_CLUSTER);
+        storeLabels = "[{\"cluster_id\":\"" + cluster.getId() + "\"}]";
         assertThat(check("thanos_sidecar").state()).isEqualTo(State.NOT_RECEIVING);
         lastSeen(3);
         assertThat(check("thanos_sidecar").state()).isEqualTo(State.RECEIVING);
@@ -96,6 +107,7 @@ class CentralMetricsStatusTest {
     @Test
     void aSilentCentralSideNeverMakesTheClusterLookOffline() {
         cluster.setMetricsHost("103.78.129.232");
+        cluster.decideMetrics(true);
         status = 523;
         assertThat(check("thanos_sidecar").state()).isEqualTo(State.UNKNOWN);
         properties.setCentralPrometheusUrl("http://127.0.0.1:1");
@@ -108,7 +120,7 @@ class CentralMetricsStatusTest {
         properties.setCentralQueryPassword("example");
         lastSeen(5);
         cluster.setSpokeMetricsMode("remote_write");
-        var adapter = new CentralMetricsStatusAdapter(properties);
+        var adapter = new CentralMetricsStatusAdapter(properties, new CentralMonitoring(properties));
         adapter.check(cluster);
         adapter.check(cluster);
         assertThat(asked).hasSize(1);

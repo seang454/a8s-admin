@@ -4,9 +4,11 @@ import co.istad.cluster.application.agent.AgentSessionRegistry;
 import co.istad.cluster.application.config.AgentProperties;
 import co.istad.cluster.application.rest.AdminClusterController.CreateManagedClusterRequest;
 import co.istad.cluster.application.rest.AdminClusterController.UpdateManagedClusterRequest;
+import co.istad.cluster.application.scheduler.CentralTargetsScheduler;
 import co.istad.cluster.domain.aggregate.ClusterAggregate;
 import co.istad.cluster.service.port.input.CreateClusterUseCase;
 import co.istad.cluster.service.port.input.GetClusterUseCase;
+import co.istad.cluster.service.port.output.CentralMonitoringPort;
 import co.istad.cluster.service.port.output.ClusterRepositoryPort;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,7 +33,8 @@ class ManagedClusterMonitoringTest {
     private final AgentProperties agent = mock(AgentProperties.class);
     private final ClusterRepositoryPort repository = mock(ClusterRepositoryPort.class);
     private final AdminClusterController controller = new AdminClusterController(create, get, null, agent,
-            mock(AgentSessionRegistry.class), null, null, null, repository, null);
+            mock(AgentSessionRegistry.class), null, null, null, repository, null,
+            new CentralTargetsScheduler(repository, mock(CentralMonitoringPort.class)));
     private final ClusterAggregate cluster = new ClusterAggregate();
 
     @BeforeEach

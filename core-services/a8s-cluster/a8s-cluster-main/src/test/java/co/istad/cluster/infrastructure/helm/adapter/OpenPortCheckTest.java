@@ -63,7 +63,7 @@ class OpenPortCheckTest {
         cluster.setStatus(status);
         cluster.setSpokeMetricsMode(mode);
         cluster.setMetricsHost("vm.example.com");
-        var adapter = new CentralMetricsStatusAdapter(properties);
+        var adapter = new CentralMetricsStatusAdapter(properties, new CentralMonitoring(properties));
         ReflectionTestUtils.setField(adapter, "openPort", new OpenPortCheck() {
             @Override
             boolean isOpen(String host, int port) {

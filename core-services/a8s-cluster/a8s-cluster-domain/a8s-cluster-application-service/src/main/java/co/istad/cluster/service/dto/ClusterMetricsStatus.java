@@ -25,8 +25,13 @@ public record ClusterMetricsStatus(State state, String mode, Long lastSeenSecond
         NOT_RECEIVING,
         /** gRPC is chosen, but nobody entered where to connect. */
         NO_ADDRESS,
-        /** The address is known, but central monitoring does not have it in its list yet. */
+        /** An admin has not decided about this address yet. */
+        WAITING_APPROVAL,
+        REFUSED,
+        /** The address is approved, but central monitoring does not have it in its list yet. */
         WAITING,
+        /** Something answers there, but it is another cluster: a typing mistake, or worse. */
+        WRONG_CLUSTER,
         /** Central monitoring did not answer, which says nothing about the cluster. */
         UNKNOWN
     }

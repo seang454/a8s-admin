@@ -25,6 +25,8 @@ public class PlatformTelemetryProperties {
     /** Where to ask whether a cluster's metrics arrive; centralThanosEndpoint answers for Thanos Sidecar. */
     private String centralPrometheusUrl = "https://prometheus.seang.shop";
     private String centralQueryUser = "";
+    /** Login file for the central cluster; empty means its list of clusters is edited by hand. */
+    private String centralMonitoringKubeconfigPath = "";
     private String centralEgressIp = "";
     /** Turn off where A8S and central monitoring share one public IP: A8S is let in there, and that is fine. */
     private boolean checkOpenGrpcPort = true;
