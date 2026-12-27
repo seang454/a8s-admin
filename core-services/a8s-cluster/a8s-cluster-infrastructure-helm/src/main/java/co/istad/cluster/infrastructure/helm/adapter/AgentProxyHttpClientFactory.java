@@ -215,7 +215,27 @@ public class AgentProxyHttpClientFactory implements HttpClient.Factory {
             }
 
             log.debug("Agent proxy K8S call: {} {} ({})", method, path, contentType);
-            return agentProxyPort.sendApiRequest(clusterId, method, path, body, contentType);
+            AgentProxyPort.K8sApiResponse response = agentProxyPort.sendApiRequest(clusterId, method, path, body, contentType);
+            // Reading again is always safe, and one hiccup must not fail a job made of many reads. The regular
+            // Kubernetes client does this too. 504 is left out: that request already waited two minutes.
+            for (long pause : RETRY_PAUSES_MS) {
+                if (!"GET".equals(method) || !isTemporary(response.statusCode())) break;
+                log.debug("Agent proxy K8S call: {} answered {}, trying again", path, response.statusCode());
+                try {
+                    Thread.sleep(pause);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                response = agentProxyPort.sendApiRequest(clusterId, method, path, body, contentType);
+            }
+            return response;
+        }
+
+        private static final long[] RETRY_PAUSES_MS = {500, 1500};
+
+        private static boolean isTemporary(int status) {
+            return status == 429 || status == 500 || status == 502 || status == 503;
         }
 
         // ── Helpers ─────────────────────────────────────────────────────────────

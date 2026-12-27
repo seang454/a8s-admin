@@ -55,15 +55,21 @@ public class AdminClusterController {
             ClusterEnvironment environment,
             String defaultIngressDomain,
             StorageProvider storageProvider,
-            String planTierTag
+            String planTierTag,
+            String spokeMetricsMode
     ) {}
 
     public record UpdateManagedClusterRequest(
             String planTierTag,
             String ownershipType,
             String name,
-            ClusterEnvironment environment
+            ClusterEnvironment environment,
+            String spokeMetricsMode
     ) {}
+
+    /** What a cluster without its own choice gets. */
+    @org.springframework.beans.factory.annotation.Value("${platform.telemetry.spoke-metrics-mode:thanos_sidecar}")
+    private String defaultMetricsMode = "thanos_sidecar";
 
     @GetMapping
     public ResponseEntity<List<Map<String, Object>>> listAllClusters(
@@ -111,6 +117,7 @@ public class AdminClusterController {
                     item.put("ownershipType", base.ownershipType());
                     item.put("planTierTag", base.planTierTag());
                     item.put("argocdAgentStatus", base.argocdAgentStatus());
+                    item.put("spokeMetricsMode", metricsModeOf(c));
                     item.put("agentConnected", agentSessionRegistry.isConnected(c.getId()));
                     item.put("createdAt", c.getCreatedAt());
                     return item;
@@ -126,6 +133,7 @@ public class AdminClusterController {
         if (request == null || request.name() == null || request.name().isBlank()) {
             return ResponseEntity.badRequest().build();
         }
+        String metricsMode = readMetricsMode(request.spokeMetricsMode());
         CreateClusterUseCase.CreateAgentClusterCommand command = new CreateClusterUseCase.CreateAgentClusterCommand(
                 null,
                 request.name().trim(),
@@ -136,6 +144,7 @@ public class AdminClusterController {
         );
         ClusterAggregate aggregate = createClusterUseCase.createManagedAgentCluster(command);
         aggregate.setPlanTierTag(normalizePlanTierTag(request.planTierTag()));
+        aggregate.setSpokeMetricsMode(metricsMode);
         aggregate = clusterRepositoryPort.save(aggregate);
         String baseUrl = agentProperties.getPublicBaseUrl().replaceAll("/+$", "");
         String manifestUrl = baseUrl + "/api/v1/clusters/install-agent.yaml?token=" + aggregate.getAgentToken();
@@ -178,6 +187,11 @@ public class AdminClusterController {
                     if (request != null && request.environment() != null) {
                         cluster.setEnvironment(request.environment());
                     }
+                    // Takes effect on the next bootstrap
+                    String metricsMode = request != null ? readMetricsMode(request.spokeMetricsMode()) : null;
+                    if (metricsMode != null) {
+                        cluster.setSpokeMetricsMode(metricsMode);
+                    }
                     ClusterAggregate saved = clusterRepositoryPort.save(cluster);
                     ClusterResponse base = ClusterResponse.from(saved);
                     Map<String, Object> item = new LinkedHashMap<>();
@@ -187,9 +201,26 @@ public class AdminClusterController {
                     item.put("planTierTag", base.planTierTag());
                     item.put("environment", base.environment());
                     item.put("status", base.status());
+                    item.put("spokeMetricsMode", metricsModeOf(saved));
                     return ResponseEntity.ok(item);
                 })
                 .orElse(ResponseEntity.notFound().build());
+    }
+
+    private String metricsModeOf(ClusterAggregate cluster) {
+        String chosen = cluster.getSpokeMetricsMode();
+        return chosen != null && !chosen.isBlank() ? chosen : defaultMetricsMode;
+    }
+
+    /** @return the chosen mode, or null when none was sent */
+    private static String readMetricsMode(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String mode = raw.trim().toLowerCase();
+        if (!mode.equals("thanos_sidecar") && !mode.equals("remote_write")) {
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Unknown monitoring mode. Use thanos_sidecar or remote_write.");
+        }
+        return mode;
     }
 
     private String normalizePlanTierTag(String raw) {

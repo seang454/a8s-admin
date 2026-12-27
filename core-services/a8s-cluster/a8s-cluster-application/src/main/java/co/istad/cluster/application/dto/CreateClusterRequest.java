@@ -27,5 +27,6 @@ public record CreateClusterRequest(
         String kubeconfigEncrypted,
         String defaultIngressDomain,
         StorageProvider storageProvider,
+        String spokeMetricsMode,
         String planTierTag
 ) {}

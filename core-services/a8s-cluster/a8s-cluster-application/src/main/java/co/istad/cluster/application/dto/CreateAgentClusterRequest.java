@@ -19,6 +19,7 @@ public record CreateAgentClusterRequest(
         ClusterEnvironment environment,
         String defaultIngressDomain,
         StorageProvider storageProvider,
+        String spokeMetricsMode,
         String planTierTag,
         Boolean autoBootstrap
 ) {}

@@ -24,6 +24,9 @@ class FakeKubernetes implements AgentProxyPort {
     final List<String> helm = new ArrayList<>();
     final Set<String> undeletable = new TreeSet<>();
     boolean online = true;
+    boolean helmWorks = true;
+    /** Path suffix to the status it answers, and how many times. */
+    final Map<String, int[]> failing = new TreeMap<>();
 
     /** @param manager the program that applied it: "fabric8" is A8S */
     void add(String path, String kind, String manager, String extra) {
@@ -89,7 +92,7 @@ class FakeKubernetes implements AgentProxyPort {
     public HelmCommandResult executeHelmCommand(UUID clusterId, String action, String release, String namespace,
                                                 String repoName, String repoUrl, String chart, String version, String timeout) {
         helm.add(action + " " + release);
-        return new HelmCommandResult(true, "");
+        return new HelmCommandResult(helmWorks, helmWorks ? "" : "release: not found");
     }
 
     @Override
@@ -98,6 +101,11 @@ class FakeKubernetes implements AgentProxyPort {
             String path = fullPath.split("\\?")[0];
             String query = fullPath.contains("?") ? java.net.URLDecoder.decode(fullPath.substring(fullPath.indexOf('?') + 1), "UTF-8") : "";
             if (!method.equals("GET")) writes.add(method + " " + path);
+            for (Map.Entry<String, int[]> fault : failing.entrySet()) {
+                if (method.equals("GET") && path.endsWith(fault.getKey()) && fault.getValue()[1]-- > 0) {
+                    return new K8sApiResponse(fault.getValue()[0], "{\"kind\":\"Status\",\"message\":\"etcd is slow\"}");
+                }
+            }
             return switch (method) {
                 case "GET" -> read(path, query);
                 case "DELETE" -> delete(path);
@@ -118,6 +126,13 @@ class FakeKubernetes implements AgentProxyPort {
         merged.setAll((ObjectNode) node);
         merged.withObjectProperty("metadata").put("uid", UUID.nameUUIDFromBytes(path.getBytes()).toString());
         mark(merged, "fabric8", operation);
+        // Like the real one, Longhorn puts its finalizers back for as long as it runs.
+        if (path.startsWith("/apis/longhorn.io/") && has("/daemonsets/longhorn-manager")) {
+            merged.withObjectProperty("metadata").putArray("finalizers").add("longhorn.io");
+        }
+        if (path.contains("/customresourcedefinitions/")) {
+            merged.withObjectProperty("status").putArray("conditions").addObject().put("type", "Established").put("status", "True");
+        }
         objects.put(path, merged);
         return new K8sApiResponse(200, merged.toString());
     }
@@ -126,6 +141,10 @@ class FakeKubernetes implements AgentProxyPort {
         ObjectNode found = objects.get(path);
         if (found == null) return notFound();
         if (undeletable.stream().anyMatch(path::endsWith)) return new K8sApiResponse(200, found.toString());
+        if (path.startsWith("/api/v1/namespaces/") && path.split("/").length == 5 && objects.entrySet().stream().anyMatch(e ->
+                e.getKey().contains("/namespaces/" + path.split("/")[4] + "/") && !e.getValue().at("/metadata/finalizers").isEmpty())) {
+            return new K8sApiResponse(200, found.toString()); // stays "Terminating"
+        }
         objects.remove(path);
         if (path.startsWith("/api/v1/namespaces/") && path.split("/").length == 5) {
             objects.keySet().removeIf(other -> other.contains("/namespaces/" + path.split("/")[4] + "/"));

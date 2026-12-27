@@ -1,6 +1,7 @@
 package co.istad.cluster.application.scheduler;
 
 import co.istad.cluster.domain.aggregate.ClusterAggregate;
+import co.istad.cluster.domain.enums.ClusterStatus;
 import co.istad.cluster.service.port.input.GetClusterUseCase;
 import co.istad.cluster.service.port.output.ClusterBootstrapPort;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -87,6 +88,9 @@ public class SecurityPolicySyncScheduler {
                 : "http://localhost:20274") + "/api/v1/security/policy-reports/webhook";
 
         for (ClusterAggregate cluster : clusters) {
+            if (cluster.getStatus() == ClusterStatus.DELETING || cluster.getStatus() == ClusterStatus.CLEANUP_FAILED) {
+                continue; // syncing would put back what the removal is taking away
+            }
             try {
                 ensureClusterWildcardDnsSynced(cluster);
             } catch (Exception ex) {

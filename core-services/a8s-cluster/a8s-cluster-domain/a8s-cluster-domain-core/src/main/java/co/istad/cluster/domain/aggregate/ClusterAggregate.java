@@ -45,6 +45,7 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
     private String kubeconfigEncrypted;
     private String defaultIngressDomain;
     private StorageProvider storageProvider;
+    private String spokeMetricsMode;
     private String connectionMode;
     private String ownershipType;
     private String planTierTag;

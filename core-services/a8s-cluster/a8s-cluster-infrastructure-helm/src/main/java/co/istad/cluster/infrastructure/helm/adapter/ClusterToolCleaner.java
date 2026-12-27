@@ -23,6 +23,7 @@ import io.fabric8.kubernetes.api.model.networking.v1.Ingress;
 import io.fabric8.kubernetes.api.model.rbac.ClusterRole;
 import io.fabric8.kubernetes.api.model.storage.StorageClass;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import lombok.extern.slf4j.Slf4j;
@@ -235,7 +236,9 @@ class ClusterToolCleaner {
         List<ToolItem> confirm = new ArrayList<>();
         List<ToolItem> keep = new ArrayList<>();
         for (Tool tool : TOOLS) {
-            boolean installed = isInstalled(client, tool);
+            // After an unfinished removal only resource types may be left; a retry must still find them.
+            boolean installed = isInstalled(client, tool)
+                    || (BY_A8S.equals(record.get("tool." + tool.key())) && hasRemovableTypes(client, record, tool));
             Owner owner = installed ? ownerOf(client, record, tool) : null;
             List<String> usedBy = new ArrayList<>();
             for (GenericKubernetesResource item : customResources(client, tool)) {
@@ -312,13 +315,26 @@ class ClusterToolCleaner {
         List<GenericKubernetesResource> found = new ArrayList<>();
         for (ResourceDefinitionContext type : installedTypes(client, tool)) {
             if (BY_PRODUCTS.contains(type.getPlural())) continue;
-            client.genericKubernetesResources(type).inAnyNamespace().list().getItems().stream()
+            listAll(client, type).stream()
                     .filter(item -> !madeByA8s(item)).forEach(item -> {
                         item.setKind(type.getKind());
                         found.add(item);
                     });
         }
         return found;
+    }
+
+    private static List<GenericKubernetesResource> listAll(KubernetesClient client, ResourceDefinitionContext type) {
+        try {
+            return client.genericKubernetesResources(type).inAnyNamespace().list().getItems();
+        } catch (KubernetesClientException ex) {
+            if (ex.getCode() != 404) throw ex;
+            // Still announced but no longer served: a type that is being deleted has nothing left to protect.
+            CustomResourceDefinition crd = client.apiextensions().v1().customResourceDefinitions()
+                    .withName(type.getPlural() + "." + type.getGroup()).get();
+            if (crd == null || crd.getMetadata().getDeletionTimestamp() != null) return List.of();
+            throw ex;
+        }
     }
 
     private static boolean madeByA8s(HasMetadata item) {
@@ -386,6 +402,11 @@ class ClusterToolCleaner {
             if (client.rbac().clusterRoles().withName(role).get() != null) return true;
         }
         return false;
+    }
+
+    private boolean hasRemovableTypes(KubernetesClient client, Map<String, String> record, Tool tool) {
+        return installedTypes(client, tool).stream()
+                .anyMatch(type -> !ALREADY_THERE.equals(record.get("crds." + type.getGroup())));
     }
 
     private Owner ownerOf(KubernetesClient client, Map<String, String> record, Tool tool) {
@@ -660,7 +681,17 @@ class ClusterToolCleaner {
         boolean uninstalled = uninstallChart(run, helm, tool);
         removeWebhooks(run, "longhorn-webhook-");
         if (!uninstalled) {
-            // Its controllers are going away, so nothing would ever finish these deletions.
+            // Stop its controllers first: while they run, they put the finalizers back. Once they are gone,
+            // nothing else would ever finish these deletions.
+            var apps = client.apps();
+            apps.daemonSets().inNamespace(tool.namespace()).list().getItems().forEach(d -> run.delete(
+                    "daemon set " + d.getMetadata().getName(),
+                    apps.daemonSets().inNamespace(tool.namespace()).withName(d.getMetadata().getName())));
+            apps.deployments().inNamespace(tool.namespace()).list().getItems().forEach(d -> run.delete(
+                    "deployment " + d.getMetadata().getName(),
+                    apps.deployments().inNamespace(tool.namespace()).withName(d.getMetadata().getName())));
+            waitFor(() -> client.pods().inNamespace(tool.namespace()).list().getItems().isEmpty());
+            removeWebhooks(run, "longhorn-webhook-"); // they may have been put back meanwhile
             for (ResourceDefinitionContext type : types) {
                 client.genericKubernetesResources(type).inNamespace(tool.namespace()).list().getItems().stream()
                         .filter(item -> item.getMetadata().getFinalizers() != null && !item.getMetadata().getFinalizers().isEmpty())

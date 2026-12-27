@@ -223,6 +223,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             long totalReqCpuMillis = 0;
             long totalReqMemMiB = 0;
             int schedulableNodes = 0;
+            Set<String> reservedNodes = new HashSet<>();
 
             for (Node node : nodes) {
                 boolean isTainted = node.getSpec() != null && node.getSpec().getTaints() != null &&
@@ -231,6 +232,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                                 "node-role.kubernetes.io/master".equals(t.getKey()));
 
                 if (isTainted) {
+                    reservedNodes.add(node.getMetadata().getName());
                     continue;
                 }
 
@@ -247,6 +249,11 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             for (Pod pod : pods) {
                 String phase = pod.getStatus() != null ? pod.getStatus().getPhase() : null;
                 if ("Succeeded".equalsIgnoreCase(phase) || "Failed".equalsIgnoreCase(phase)) {
+                    continue;
+                }
+                // What runs on the control-plane nodes takes nothing from the nodes counted above
+                if (pod.getSpec() != null && pod.getSpec().getNodeName() != null
+                        && reservedNodes.contains(pod.getSpec().getNodeName())) {
                     continue;
                 }
 
@@ -267,8 +274,11 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             long availMem = Math.max(0, totalAllocMemMiB - totalReqMemMiB);
             boolean canFit = availCpu >= REQUIRED_CPU_MILLIS && availMem >= REQUIRED_MEM_MIB;
 
-            String summary = String.format("Schedulable Nodes: %d | Available CPU: %dm | Available RAM: %d MiB | Fit: %s",
-                    schedulableNodes, availCpu, availMem, canFit ? "YES" : "NO");
+            String summary = String.format(Locale.ROOT,
+                    "Schedulable Nodes: %d | Available CPU: %.1f cores | Available RAM: %.1f GiB | Fit: %s",
+                    schedulableNodes, availCpu / 1000.0, availMem / 1024.0,
+                    canFit ? "YES" : String.format(Locale.ROOT, "NO (A8S needs %.1f cores and %.1f GiB free)",
+                            REQUIRED_CPU_MILLIS / 1000.0, REQUIRED_MEM_MIB / 1024.0));
 
             return new ClusterPreflightReport(
                     schedulableNodes, totalAllocCpuMillis, totalAllocMemMiB,
@@ -384,7 +394,9 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             return toolCleaner.plan(client, cluster);
         } catch (Exception ex) {
             log.warn("Could not check cluster '{}' before removal: {}", cluster.getName(), ex.getMessage());
-            return ClusterRemovalPlan.unreachable("A8S could not read this cluster, so it cannot remove its tools safely.");
+            String reason = String.valueOf(ex.getMessage()).replace("https://kubernetes.default.svc", "").trim();
+            return ClusterRemovalPlan.unreachable("A8S could not read this cluster, so nothing was deleted. Reason: "
+                    + (reason.length() > 300 ? reason.substring(0, 300) + "..." : reason));
         }
     }
 
@@ -521,6 +533,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
     private void ensureAllDatabaseCrds(KubernetesClient client) {
         log.info("Pre-registering all database CRDs before launching operator pods...");
         // 1. PostgreSQL (CloudNativePG)
+        repairPostgresScope(client);
         ensureCrd(client, "clusters.postgresql.cnpg.io", "postgresql.cnpg.io", "Cluster", "clusters", "cluster", "v1");
         ensureCrd(client, "backups.postgresql.cnpg.io", "postgresql.cnpg.io", "Backup", "backups", "backup", "v1");
         ensureCrd(client, "poolers.postgresql.cnpg.io", "postgresql.cnpg.io", "Pooler", "poolers", "pooler", "v1");
@@ -927,6 +940,44 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         }
     }
 
+    /** Every other type A8S registers lives in a namespace, "clusters.postgresql.cnpg.io" included. */
+    private static final Set<String> CLUSTER_SCOPED_CRDS = Set.of("clusterissuers.cert-manager.io");
+
+    /**
+     * Earlier versions registered PostgreSQL clusters for the whole Kubernetes cluster instead of per namespace,
+     * so none could be created in a workspace. The scope of a CRD cannot be changed, only recreated, and that
+     * deletes every resource of the type, so this happens only while there are none.
+     */
+    private void repairPostgresScope(KubernetesClient client) {
+        final String name = "clusters.postgresql.cnpg.io";
+        try {
+            var resource = client.apiextensions().v1().customResourceDefinitions().withName(name);
+            CustomResourceDefinition crd = resource.get();
+            if (crd == null || !"Cluster".equals(crd.getSpec().getScope())
+                    || ClusterToolCleaner.ownerOf(crd) != ClusterToolCleaner.Owner.A8S) {
+                return;
+            }
+            var type = new io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext.Builder()
+                    .withGroup("postgresql.cnpg.io").withVersion("v1").withKind("Cluster").withPlural("clusters")
+                    .withNamespaced(false).build();
+            if (!client.genericKubernetesResources(type).list().getItems().isEmpty()) {
+                log.warn("'{}' has the wrong scope but is in use, so it was not repaired.", name);
+                return;
+            }
+            log.info("Recreating '{}' with the right scope.", name);
+            resource.delete();
+            for (int i = 0; i < 30 && resource.get() != null; i++) {
+                Thread.sleep(300);
+            }
+            // The operator remembers the old scope until it restarts; the bootstrap deploys it again next.
+            client.apps().deployments().inNamespace("cnpg-system").withName("cnpg-controller-manager").delete();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ex) {
+            log.warn("Could not repair '{}': {}", name, ex.getMessage());
+        }
+    }
+
     private void ensureCloudNativePgCrd(KubernetesClient client) {
         ensureCrd(client, "clusters.postgresql.cnpg.io", "postgresql.cnpg.io", "Cluster", "clusters", "cluster", "v1");
         ensureCrd(client, "backups.postgresql.cnpg.io", "postgresql.cnpg.io", "Backup", "backups", "backup", "v1");
@@ -961,7 +1012,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .withPlural(plural)
                     .withSingular(singular)
                     .endNames()
-                    .withScope(crdName != null && crdName.startsWith("cluster") ? "Cluster" : "Namespaced");
+                    .withScope(CLUSTER_SCOPED_CRDS.contains(crdName) ? "Cluster" : "Namespaced");
             for (int i = 0; i < versions.length; i++) {
                 String v = versions[i];
                 boolean isStorage = (i == versions.length - 1);
@@ -2262,6 +2313,39 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .build();
             client.rbac().clusterRoleBindings().resource(crb).serverSideApply();
 
+            String shortClusterId = cluster.getId().toString().replace("-", "").substring(0, 8);
+            String uniqueClusterLabel = (cluster.getName() != null ? cluster.getName().toLowerCase().replaceAll("[^a-z0-9-]+", "-").replaceAll("^-+|-+$", "") : "cluster")
+                    + "-" + shortClusterId;
+            String resolvedMetricsMode = (cluster.getSpokeMetricsMode() != null && !cluster.getSpokeMetricsMode().isBlank())
+                    ? cluster.getSpokeMetricsMode().trim()
+                    : telemetryProperties.getSpokeMetricsMode();
+            boolean useRemoteWrite = "remote_write".equalsIgnoreCase(resolvedMetricsMode)
+                    || (cluster.getSpokeMetricsMode() == null && telemetryProperties.isEnablePromRemoteWrite());
+
+            String promRemoteWriteYaml = "";
+            if (useRemoteWrite
+                    && telemetryProperties.getCentralPromRemoteWriteUrl() != null
+                    && !telemetryProperties.getCentralPromRemoteWriteUrl().isBlank()) {
+                boolean hasBasic = telemetryProperties.getOtlpAuthUser() != null
+                        && !telemetryProperties.getOtlpAuthUser().isBlank()
+                        && telemetryProperties.getOtlpAuthPassword() != null
+                        && !telemetryProperties.getOtlpAuthPassword().isBlank();
+                String basicYaml = hasBasic
+                        ? String.format("""
+                            basic_auth:
+                              username: "%s"
+                              password: "%s"
+                        """, telemetryProperties.getOtlpAuthUser().trim(), telemetryProperties.getOtlpAuthPassword().trim())
+                        : "";
+                promRemoteWriteYaml = String.format("""
+
+                    remote_write:
+                      - url: "%s"
+                    %s    queue_config:
+                          max_samples_per_send: 2000
+                          batch_send_deadline: 15s
+                    """, telemetryProperties.getCentralPromRemoteWriteUrl().trim(), basicYaml);
+            }
             String promYml = String.format("""
                     global:
                       scrape_interval: 15s
@@ -2270,6 +2354,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                         cluster_id: "%s"
                         cluster_name: "%s"
                         cluster: "%s"
+                    %s
 
                     scrape_configs:
                       - job_name: 'prometheus'
@@ -2326,7 +2411,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                           - source_labels: [__meta_kubernetes_pod_name]
                             target_label: pod
                     """,
-                    cluster.getId(), cluster.getName(), cluster.getName()
+                    cluster.getId(), cluster.getName(), uniqueClusterLabel, promRemoteWriteYaml
             );
 
             ConfigMap promCfg = new ConfigMapBuilder()
@@ -2340,6 +2425,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     "app.kubernetes.io/part-of", "a8s-platform"
             );
 
+            String promChecksum = sha256Hex(promYml);
             StatefulSet promSts = new StatefulSetBuilder()
                     .withNewMetadata().withName("prometheus-server").withNamespace("a8s-system").withLabels(promLabels).endMetadata()
                     .withNewSpec()
@@ -2347,7 +2433,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .withReplicas(1)
                     .withNewSelector().withMatchLabels(promLabels).endSelector()
                     .withNewTemplate()
-                    .withNewMetadata().withLabels(promLabels).endMetadata()
+                    .withNewMetadata()
+                    .withLabels(promLabels)
+                    .addToAnnotations("platform.devops/config-checksum", promChecksum)
+                    .endMetadata()
                     .withNewSpec()
                     .withServiceAccountName("a8s-prometheus")
                     .withNewSecurityContext().withFsGroup(65534L).endSecurityContext()
@@ -2422,6 +2511,27 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .endSpec()
                     .build();
             client.services().inNamespace("a8s-system").resource(promSvc).serverSideApply();
+
+            if ("thanos_sidecar".equalsIgnoreCase(resolvedMetricsMode)) {
+                Service thanosGrpcSvc = new ServiceBuilder()
+                        .withNewMetadata().withName("prometheus-thanos-grpc").withNamespace("a8s-system").withLabels(promLabels).endMetadata()
+                        .withNewSpec()
+                        .withType("NodePort")
+                        .withSelector(promLabels)
+                        .addNewPort()
+                        .withName("grpc")
+                        .withPort(telemetryProperties.getThanosGrpcPort())
+                        .withTargetPort(new IntOrString(10901))
+                        .withNodePort(30901)
+                        .endPort()
+                        .endSpec()
+                        .build();
+                client.services().inNamespace("a8s-system").resource(thanosGrpcSvc).serverSideApply();
+                log.info("Exposed 'a8s-system/prometheus-thanos-grpc' on NodePort 30901 for Central Thanos Querier on cluster '{}'", cluster.getName());
+            } else {
+                // Close the port again when the cluster was switched to sending its metrics out
+                client.services().inNamespace("a8s-system").withName("prometheus-thanos-grpc").delete();
+            }
 
             log.info("Successfully deployed Prometheus + Thanos Sidecar in 'a8s-system' for cluster '{}'", cluster.getName());
         } catch (Exception ex) {
@@ -2598,40 +2708,13 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         throw new IllegalStateException("A8S has no connection to cluster '" + cluster.getName() + "': its agent is offline.");
     }
 
-    private long parseCpuToMillis(Quantity quantity) {
-        if (quantity == null || quantity.getAmount() == null) return 0;
-        String amount = quantity.getAmount().trim();
-        if (amount.endsWith("m")) {
-            return Long.parseLong(amount.substring(0, amount.length() - 1));
-        }
-        try {
-            return (long) (Double.parseDouble(amount) * 1000);
-        } catch (NumberFormatException e) {
-            return 0;
-        }
+    /** A Quantity keeps its unit apart from its amount ("1930" and "m"), so the amount alone means nothing. */
+    private static long parseCpuToMillis(Quantity quantity) {
+        return quantity == null ? 0 : quantity.getNumericalAmount().movePointRight(3).longValue();
     }
 
-    private long parseMemToMiB(Quantity quantity) {
-        if (quantity == null || quantity.getAmount() == null) return 0;
-        String val = quantity.getAmount().trim();
-        try {
-            if (val.endsWith("Ki")) {
-                return Long.parseLong(val.substring(0, val.length() - 2)) / 1024;
-            } else if (val.endsWith("Mi")) {
-                return Long.parseLong(val.substring(0, val.length() - 2));
-            } else if (val.endsWith("Gi")) {
-                return Long.parseLong(val.substring(0, val.length() - 2)) * 1024;
-            } else if (val.endsWith("Ti")) {
-                return Long.parseLong(val.substring(0, val.length() - 2)) * 1024 * 1024;
-            } else if (val.endsWith("m") || val.endsWith("k")) {
-                return 1;
-            } else {
-                long bytes = Long.parseLong(val);
-                return bytes / (1024 * 1024);
-            }
-        } catch (Exception e) {
-            return 0;
-        }
+    private static long parseMemToMiB(Quantity quantity) {
+        return quantity == null ? 0 : quantity.getNumericalAmount().longValue() / (1024 * 1024);
     }
 
     @Override
@@ -4721,6 +4804,20 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         int exitCode = process.waitFor();
         if (exitCode != 0) {
             throw new IllegalStateException("Helm exited with code " + exitCode + ": " + lastLines.toString().trim());
+        }
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((input != null ? input : "").getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception ex) {
+            return String.valueOf((input != null ? input : "").hashCode());
         }
     }
 }

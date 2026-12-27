@@ -134,8 +134,16 @@ public class ClusterController {
                 request.storageProvider()
         );
         ClusterAggregate aggregate = createClusterUseCase.createCluster(command);
+        boolean modified = false;
         if ("SELL".equalsIgnoreCase(request.planTierTag())) {
             aggregate.setPlanTierTag("SELL");
+            modified = true;
+        }
+        if (request.spokeMetricsMode() != null && !request.spokeMetricsMode().isBlank()) {
+            aggregate.setSpokeMetricsMode(request.spokeMetricsMode().trim().toLowerCase());
+            modified = true;
+        }
+        if (modified) {
             aggregate = clusterRepositoryPort.save(aggregate);
         }
         return ResponseEntity.status(HttpStatus.CREATED).body(ClusterResponse.from(aggregate));
@@ -157,11 +165,19 @@ public class ClusterController {
                 request.storageProvider()
         );
         ClusterAggregate aggregate = createClusterUseCase.createAgentCluster(command);
+        boolean agentModified = false;
         if (Boolean.TRUE.equals(request.autoBootstrap()) || "SELL".equalsIgnoreCase(request.planTierTag())) {
             aggregate.setPlanTierTag("SELL");
-            aggregate = clusterRepositoryPort.save(aggregate);
+            agentModified = true;
         } else if ("FRESH".equalsIgnoreCase(request.planTierTag())) {
             aggregate.setPlanTierTag("FRESH");
+            agentModified = true;
+        }
+        if (request.spokeMetricsMode() != null && !request.spokeMetricsMode().isBlank()) {
+            aggregate.setSpokeMetricsMode(request.spokeMetricsMode().trim().toLowerCase());
+            agentModified = true;
+        }
+        if (agentModified) {
             aggregate = clusterRepositoryPort.save(aggregate);
         }
         String baseUrl = agentProperties.getPublicBaseUrl().replaceAll("/+$", "");

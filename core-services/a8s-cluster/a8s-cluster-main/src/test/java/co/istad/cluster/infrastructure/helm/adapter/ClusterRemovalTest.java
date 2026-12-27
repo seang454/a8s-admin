@@ -209,6 +209,33 @@ class ClusterRemovalTest {
     }
 
     @Test
+    void aRetryAlsoRemovesResourceTypesWhoseToolIsAlreadyGone() {
+        cleaner.recordBeforeInstall(client);
+        installTools();
+        k8s.undeletable.add("/certificates.cert-manager.io");
+        assertThat(clean().leftovers()).containsExactly("resource type certificates.cert-manager.io");
+        assertThat(k8s.has("/namespaces/cert-manager")).isFalse();
+
+        k8s.undeletable.clear();
+        assertThat(clean().leftovers()).isEmpty();
+        assertThat(k8s.has("/certificates.cert-manager.io")).isFalse();
+    }
+
+    @Test
+    void longhornGoesEvenWhenHelmCannotUninstallIt() {
+        installTools();
+        k8s.helmWorks = false;
+        k8s.add("/apis/apps/v1/namespaces/longhorn-system/daemonsets/longhorn-manager", "DaemonSet", "helm", null);
+        k8s.add("/apis/longhorn.io/v1/namespaces/longhorn-system/volumes/old", "Volume", "longhorn",
+                "{\"metadata\":{\"finalizers\":[\"longhorn.io\"]}}");
+
+        assertThat(cleaner.clean(client, cluster, Set.of("longhorn"),
+                (release, ns, timeout) -> { throw new IllegalStateException("release: not found"); },
+                () -> null, line -> { }).leftovers()).isEmpty();
+        assertThat(k8s.has("/namespaces/longhorn-system")).isFalse();
+    }
+
+    @Test
     void aClusterThatBelongsToAnotherEntryIsLeftAlone() {
         installTools();
         cluster.setId(UUID.randomUUID());
@@ -216,6 +243,34 @@ class ClusterRemovalTest {
         assertThat(plan.canRemove()).isFalse();
         assertThat(plan.reachable()).isTrue();
         assertThat(k8s.writes).isEmpty();
+    }
+
+    @Test
+    void aHiccupWhileReadingDoesNotStopTheRemoval() {
+        installTools();
+        k8s.failing.put("/persistentvolumes", new int[]{500, 2});
+        assertThat(cleaner.plan(client, cluster).canRemove()).isTrue();
+    }
+
+    @Test
+    void aClusterThatCannotBeReadIsLeftAloneAndTheCauseIsNamed() {
+        installTools();
+        k8s.failing.put("/persistentvolumes", new int[]{500, 100});
+        var adapter = new Fabric8ClusterBootstrapAdapter(new PlatformTelemetryProperties(), k8s, new ArgoCdProperties());
+
+        ClusterRemovalPlan plan = adapter.planRemoval(cluster);
+
+        assertThat(plan.canRemove()).isFalse();
+        assertThat(plan.message()).contains("nothing was deleted").contains("/api/v1/persistentvolumes").contains("etcd is slow");
+        assertThat(k8s.writes).isEmpty();
+    }
+
+    @Test
+    void aTypeThatIsBeingDeletedDoesNotStopTheRemoval() {
+        installTools();
+        k8s.get("/certificates.cert-manager.io").withObjectProperty("metadata").put("deletionTimestamp", "2026-12-27T16:00:00Z");
+        k8s.failing.put("/cert-manager.io/v1/certificates", new int[]{404, 100});
+        assertThat(cleaner.plan(client, cluster).canRemove()).isTrue();
     }
 
     @Test

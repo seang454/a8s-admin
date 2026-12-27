@@ -78,6 +78,15 @@ management:
     health:
       show-details: always
 
+platform:
+  telemetry:
+    central-prom-remote-write-url: ${CENTRAL_PROM_REMOTE_WRITE_URL:https://otlp.seang.shop/api/v1/write}
+    enable-prom-remote-write: ${CENTRAL_ENABLE_PROM_REMOTE_WRITE:false}
+    otlp-auth-user: ${OTLP_AUTH_USER:}
+    otlp-auth-password: ${OTLP_AUTH_PASSWORD:}
+    spoke-metrics-mode: ${SPOKE_METRICS_MODE:thanos_sidecar}
+    thanos-grpc-port: ${THANOS_GRPC_PORT:10901}
+
 logging:
   level:
     root: info

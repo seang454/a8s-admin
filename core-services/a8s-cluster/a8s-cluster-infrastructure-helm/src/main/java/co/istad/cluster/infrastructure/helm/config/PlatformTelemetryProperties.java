@@ -17,4 +17,10 @@ public class PlatformTelemetryProperties {
     private String s3AccessKey = "a8s-minio-admin";
     private String s3SecretKey = "a8s-minio-secret-change-me";
     private String kafkaSaslMechanism = "SCRAM-SHA-512";
+    private String centralPromRemoteWriteUrl = "https://otlp.seang.shop/api/v1/write";
+    private boolean enablePromRemoteWrite = false;
+    private String otlpAuthUser = "";
+    private String otlpAuthPassword = "";
+    private String spokeMetricsMode = "thanos_sidecar";
+    private int thanosGrpcPort = 10901;
 }
