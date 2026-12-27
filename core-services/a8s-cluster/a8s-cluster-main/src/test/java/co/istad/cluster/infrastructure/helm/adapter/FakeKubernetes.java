@@ -25,6 +25,8 @@ class FakeKubernetes implements AgentProxyPort {
     final Set<String> undeletable = new TreeSet<>();
     boolean online = true;
     boolean helmWorks = true;
+    /** The service address Argo CD answers on, e.g. "http:argocd-server:80". Any other one is reset. */
+    String argoCd;
     /** Path suffix to the status it answers, and how many times. */
     final Map<String, int[]> failing = new TreeMap<>();
 
@@ -105,6 +107,11 @@ class FakeKubernetes implements AgentProxyPort {
                 if (method.equals("GET") && path.endsWith(fault.getKey()) && fault.getValue()[1]-- > 0) {
                     return new K8sApiResponse(fault.getValue()[0], "{\"kind\":\"Status\",\"message\":\"etcd is slow\"}");
                 }
+            }
+            if (path.contains("/services/") && path.contains("/proxy")) {
+                boolean answers = argoCd != null && path.contains("/services/" + argoCd + "/proxy");
+                return answers ? new K8sApiResponse(200, path.endsWith("/healthz") ? "ok" : "<html>Argo CD</html>")
+                        : new K8sApiResponse(503, "{\"message\":\"read: connection reset by peer\"}");
             }
             return switch (method) {
                 case "GET" -> read(path, query);

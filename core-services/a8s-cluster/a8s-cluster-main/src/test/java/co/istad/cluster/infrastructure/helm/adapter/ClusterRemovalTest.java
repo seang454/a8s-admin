@@ -236,6 +236,37 @@ class ClusterRemovalTest {
     }
 
     @Test
+    void theOwnersArgoCdStaysButTheCredentialsCopiedIntoItGo() {
+        k8s.namespace("argocd");
+        k8s.deployment("argocd", "argocd-server", "helm");
+        gitSecret("owners-repo", "someone", "repository");
+        cleaner.recordBeforeInstall(client);
+        gitSecret("github-repo-creds", "a8s-cluster", "repo-creds");
+        gitSecret("shared-repo", "a8s-cluster", "repository");
+
+        ClusterCleanupResult result = clean();
+
+        assertThat(result.leftovers()).isEmpty();
+        assertThat(k8s.has("/secrets/github-repo-creds")).isFalse();
+        assertThat(k8s.has("/secrets/shared-repo")).isFalse();
+        assertThat(k8s.has("/secrets/owners-repo")).isTrue();
+        assertThat(k8s.has("/deployments/argocd-server")).isTrue();
+    }
+
+    @Test
+    void credentialsThatCannotBeDeletedAreReported() {
+        k8s.namespace("argocd");
+        gitSecret("github-repo-creds", "a8s-cluster", "repo-creds");
+        k8s.undeletable.add("/secrets/github-repo-creds");
+        assertThat(clean().leftovers()).containsExactly("copied Git credentials github-repo-creds");
+    }
+
+    private void gitSecret(String name, String managedBy, String type) {
+        k8s.add("/api/v1/namespaces/argocd/secrets/" + name, "Secret", null, "{\"metadata\":{\"labels\":{"
+                + "\"a8s.istad.co/managed-by\":\"" + managedBy + "\",\"argocd.argoproj.io/secret-type\":\"" + type + "\"}}}");
+    }
+
+    @Test
     void aClusterThatBelongsToAnotherEntryIsLeftAlone() {
         installTools();
         cluster.setId(UUID.randomUUID());

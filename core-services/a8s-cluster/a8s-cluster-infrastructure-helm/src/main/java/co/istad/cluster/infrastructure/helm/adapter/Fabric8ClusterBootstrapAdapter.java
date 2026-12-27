@@ -2851,6 +2851,38 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         }
     }
 
+    private record ArgoCdAddress(String scheme, int port) {
+        String proxyPath() {
+            return "/api/v1/namespaces/argocd/services/" + scheme + ":argocd-server:" + port + "/proxy";
+        }
+
+        String kubectlCommand(int localPort) {
+            return "kubectl -n argocd port-forward svc/argocd-server " + localPort + ":" + port;
+        }
+    }
+
+    /** A8S installs Argo CD with HTTPS, but an owner's own install often serves plain HTTP ("server.insecure"). */
+    private static final List<ArgoCdAddress> ARGOCD_ADDRESSES = List.of(
+            new ArgoCdAddress("https", 443), new ArgoCdAddress("http", 80), new ArgoCdAddress("http", 443));
+
+    /** @param get reads a path through the Kubernetes API, or throws */
+    private static ArgoCdAddress findArgoCdAddress(java.util.function.UnaryOperator<String> get) {
+        List<String> failures = new ArrayList<>();
+        for (ArgoCdAddress address : ARGOCD_ADDRESSES) {
+            try {
+                String answer = get.apply(address.proxyPath() + "/healthz");
+                if (answer != null) return address;
+                failures.add(address.scheme() + ":" + address.port() + " not found");
+            } catch (Exception ex) {
+                String reason = String.valueOf(ex.getMessage());
+                failures.add(address.scheme() + ":" + address.port() + " " + (reason.length() > 160 ? reason.substring(0, 160) + "..." : reason));
+            }
+        }
+        log.warn("Argo CD did not answer: {}", failures);
+        throw new IllegalStateException("Argo CD on this cluster did not answer over HTTPS or HTTP. "
+                + "Check that its argocd-server pod is running in the argocd namespace.");
+    }
+
     @Override
     public ArgoCdPortForwardInfo startArgoCdPortForward(ClusterAggregate cluster) {
         UUID clusterId = cluster.getId();
@@ -2861,19 +2893,20 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
         String adminPassword = readArgoCdInitialAdminPassword(cluster);
         int localPort = findAvailablePort();
-        String kubectlCmd = "kubectl -n argocd port-forward svc/argocd-server " + localPort + ":443";
 
         String kubeconfig = cluster.getKubeconfigEncrypted();
         if (kubeconfig != null && !kubeconfig.isBlank()) {
-            String url = "https://localhost:" + localPort;
             KubernetesClient client = new KubernetesClientBuilder()
                     .withConfig(Config.fromKubeconfig(kubeconfig))
                     .build();
             try {
+                ArgoCdAddress address = findArgoCdAddress(client::raw);
+                String url = address.scheme() + "://localhost:" + localPort;
+                String kubectlCmd = address.kubectlCommand(localPort);
                 LocalPortForward portForward = client.services()
                         .inNamespace("argocd")
                         .withName("argocd-server")
-                        .portForward(443, localPort);
+                        .portForward(address.port(), localPort);
                 AutoCloseable handle = () -> {
                     try { portForward.close(); } catch (Exception ignored) {}
                     try { client.close(); } catch (Exception ignored) {}
@@ -2895,6 +2928,15 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         if (clusterId != null && agentProxyPort.isAgentConnected(clusterId)) {
             String url = "http://localhost:" + localPort;
             try {
+                ArgoCdAddress address = findArgoCdAddress(path -> {
+                    AgentProxyPort.K8sApiResponse answer = agentProxyPort.sendApiRequest(clusterId, "GET", path, null, null);
+                    if (answer.statusCode() != 200) {
+                        throw new IllegalStateException(answer.statusCode() + " " + answer.body());
+                    }
+                    return answer.body();
+                });
+                String kubectlCmd = address.kubectlCommand(localPort);
+                String proxyPrefix = address.proxyPath();
                 HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", localPort), 0);
                 server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
                 server.createContext("/", exchange -> {
@@ -2903,7 +2945,6 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                         String query = exchange.getRequestURI().getRawQuery();
                         String fullUri = (rawUri == null || rawUri.isEmpty() ? "/" : rawUri)
                                 + (query != null ? "?" + query : "");
-                        String proxyPrefix = "/api/v1/namespaces/argocd/services/https:argocd-server:443/proxy";
                         String k8sProxyPath = fullUri.startsWith(proxyPrefix) ? fullUri : (proxyPrefix + fullUri);
 
                         String reqBody = null;

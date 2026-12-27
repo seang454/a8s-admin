@@ -559,6 +559,13 @@ class ClusterToolCleaner {
         client.secrets().inNamespace("argocd").withName("argocd-agent-client-tls").delete();
         client.secrets().inNamespace("argocd").withName("argocd-agent-credentials").delete();
         client.serviceAccounts().inNamespace("argocd").withName("argocd-agent-agent").delete();
+        // Connecting copied A8S's own Git credentials here. They must not stay behind in the owner's Argo CD.
+        var secrets = client.secrets().inNamespace("argocd");
+        secrets.withLabel("a8s.istad.co/managed-by", "a8s-cluster").list().getItems().stream()
+                .filter(secret -> Set.of("repo-creds", "repository").contains(
+                        String.valueOf(secret.getMetadata().getLabels().get("argocd.argoproj.io/secret-type"))))
+                .map(secret -> secret.getMetadata().getName())
+                .forEach(name -> run.delete("copied Git credentials " + name, secrets.withName(name)));
     }
 
     private void removeTool(Run run, Tool tool, HelmUninstaller helm) {
