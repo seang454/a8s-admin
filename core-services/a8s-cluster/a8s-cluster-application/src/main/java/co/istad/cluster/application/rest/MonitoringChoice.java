@@ -51,10 +51,11 @@ final class MonitoringChoice {
         return cluster.metricsAddress();
     }
 
-    /** @return APPROVED, REFUSED or WAITING; null for clusters that do not use gRPC */
+    /** @return APPROVED, REFUSED, BLOCKED (the check failed) or WAITING; null for clusters that do not use gRPC */
     static String approvalOf(ClusterAggregate cluster) {
         if (cluster.metricsAddress() == null) return null;
-        return cluster.metricsApproved() ? "APPROVED" : cluster.metricsRefused() ? "REFUSED" : "WAITING";
+        return cluster.metricsApproved() ? "APPROVED" : cluster.metricsRefused() ? "REFUSED"
+                : cluster.metricsProblemNow() != null ? "BLOCKED" : "WAITING";
     }
 
     private static String readHost(String raw) {

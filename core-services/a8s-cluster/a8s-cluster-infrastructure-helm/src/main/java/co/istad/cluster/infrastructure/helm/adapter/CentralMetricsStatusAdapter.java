@@ -35,6 +35,8 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
     /** Prometheus itself treats a series as gone after five minutes without a new value. */
     private static final long STALE_AFTER_SECONDS = 300;
     private static final long CACHE_MILLIS = 15_000;
+    /** The list takes up to two minutes to reach the checker, so silence means little before that. */
+    private static final long UNREACHABLE_AFTER_SECONDS = 300;
 
     private final PlatformTelemetryProperties properties;
     private final CentralMonitoring central;
@@ -51,7 +53,8 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
         String chosen = cluster.getSpokeMetricsMode();
         String mode = (chosen != null && !chosen.isBlank() ? chosen : properties.getSpokeMetricsMode()).trim().toLowerCase();
         String address = "remote_write".equals(mode) ? null : cluster.metricsAddress();
-        String setup = mode + " " + address + " " + cluster.metricsApproved() + " " + cluster.metricsRefused();
+        String setup = mode + " " + address + " " + cluster.metricsApproved() + " " + cluster.metricsRefused()
+                + " " + cluster.metricsProblemNow();
         long now = System.currentTimeMillis();
         Cached cached = cache.get(cluster.getId());
         if (cached != null && cached.until() > now && cached.setup().equals(setup)) {
@@ -79,7 +82,7 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
         State missing = sent ? null
                 : address == null ? State.NO_ADDRESS
                 : cluster.metricsRefused() ? State.REFUSED
-                : !cluster.metricsApproved() ? State.WAITING_APPROVAL : null;
+                : !cluster.metricsApproved() ? notApproved(cluster, address) : null;
         try {
             Long secondsAgo = lastSeen(sent, clusterId);
             if (secondsAgo != null && secondsAgo <= STALE_AFTER_SECONDS) {
@@ -93,6 +96,13 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
             log.warn("Central monitoring did not answer about cluster {}: {}", clusterId, ex.getMessage());
         }
         return new ClusterMetricsStatus(missing != null ? missing : State.UNKNOWN, mode, null, address);
+    }
+
+    private State notApproved(ClusterAggregate cluster, String address) {
+        String problem = cluster.metricsProblemNow();
+        if (problem != null) return ClusterAggregate.WRONG_CLUSTER.equals(problem) ? State.WRONG_CLUSTER : State.NO_CLUSTER_ID;
+        if (!central.checksCandidates()) return State.WAITING_APPROVAL;
+        return central.checkingSeconds(address) < UNREACHABLE_AFTER_SECONDS ? State.CHECKING : State.UNREACHABLE;
     }
 
     /** What the central Thanos says about this address, which is in its list or not, and working or not. */

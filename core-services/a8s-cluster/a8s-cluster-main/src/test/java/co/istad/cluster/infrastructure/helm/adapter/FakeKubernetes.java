@@ -29,6 +29,8 @@ class FakeKubernetes implements AgentProxyPort {
     String argoCd;
     /** What a proxied service answers, instead of a page. */
     String proxied;
+    /** The same for one service: its name to the answer. Wins over "proxied". */
+    final Map<String, String> services = new TreeMap<>();
     /** Path suffix to the status it answers, and how many times. */
     final Map<String, int[]> failing = new TreeMap<>();
 
@@ -111,6 +113,9 @@ class FakeKubernetes implements AgentProxyPort {
                 }
             }
             if (path.contains("/services/") && path.contains("/proxy")) {
+                for (Map.Entry<String, String> service : services.entrySet()) {
+                    if (path.contains("/services/http:" + service.getKey() + ":")) return new K8sApiResponse(200, service.getValue());
+                }
                 if (proxied != null) return new K8sApiResponse(200, proxied);
                 boolean answers = argoCd != null && path.contains("/services/" + argoCd + "/proxy");
                 return answers ? new K8sApiResponse(200, path.endsWith("/healthz") ? "ok" : "<html>Argo CD</html>")

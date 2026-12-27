@@ -25,7 +25,13 @@ public record ClusterMetricsStatus(State state, String mode, Long lastSeenSecond
         NOT_RECEIVING,
         /** gRPC is chosen, but nobody entered where to connect. */
         NO_ADDRESS,
-        /** An admin has not decided about this address yet. */
+        /** A8S is finding out whether this very cluster answers at the address. */
+        CHECKING,
+        /** Nothing has answered the check for minutes. */
+        UNREACHABLE,
+        /** Something answers, but does not say which cluster it is. */
+        NO_CLUSTER_ID,
+        /** Nothing can check it right now, so an admin has to decide. */
         WAITING_APPROVAL,
         REFUSED,
         /** The address is approved, but central monitoring does not have it in its list yet. */

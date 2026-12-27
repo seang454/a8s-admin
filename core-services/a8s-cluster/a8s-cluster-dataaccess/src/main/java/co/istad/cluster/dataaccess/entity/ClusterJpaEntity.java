@@ -60,6 +60,9 @@ public class ClusterJpaEntity {
     @Column(name = "metrics_refused_address", length = 260)
     private String metricsRefusedAddress;
 
+    @Column(name = "metrics_problem", length = 300)
+    private String metricsProblem;
+
     @Column(name = "connection_mode", length = 30)
     private String connectionMode;
 

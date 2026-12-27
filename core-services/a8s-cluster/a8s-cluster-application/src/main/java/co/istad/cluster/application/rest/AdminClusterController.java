@@ -47,6 +47,7 @@ public class AdminClusterController {
     private final ClusterRepositoryPort clusterRepositoryPort;
     private final co.istad.cluster.service.port.output.ClusterMetricsStatusPort clusterMetricsStatusPort;
     private final co.istad.cluster.application.scheduler.CentralTargetsScheduler centralTargetsScheduler;
+    private final co.istad.cluster.service.port.output.TrustedOwnersPort trustedOwnersPort;
 
     @Autowired(required = false)
     private ClusterBootstrapPort clusterBootstrapPort;
@@ -106,6 +107,7 @@ public class AdminClusterController {
                 ? filtered.stream().skip((long) page * size).limit(size).toList()
                 : filtered;
 
+        java.util.Set<UUID> trusted = trustedOwnersPort.findAll();
         List<Map<String, Object>> result = sliced.stream()
                 .map(c -> {
                     ClusterResponse base = ClusterResponse.from(c);
@@ -126,6 +128,9 @@ public class AdminClusterController {
                     item.put("spokeMetricsMode", metricsModeOf(c));
                     item.put("metricsAddress", MonitoringChoice.addressOf(c));
                     item.put("metricsApproval", MonitoringChoice.approvalOf(c));
+                    item.put("metricsProblem", c.metricsProblemNow());
+                    item.put("metricsNeedsAdmin", centralTargetsScheduler.needsAdmin(c));
+                    item.put("ownerTrusted", c.getWorkspaceId() != null && trusted.contains(c.getWorkspaceId()));
                     item.put("agentConnected", agentSessionRegistry.isConnected(c.getId()));
                     item.put("createdAt", c.getCreatedAt());
                     return item;
@@ -248,14 +253,67 @@ public class AdminClusterController {
         if (cluster == null) {
             return ResponseEntity.notFound().build();
         }
-        if (cluster.metricsAddress() == null || !cluster.metricsAddress().equals(decision.address())) {
-            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message",
-                    "The owner changed the address in the meantime. Check the new one."));
+        String refusal = decide(cluster, decision.address(), decision.approve());
+        if (refusal != null) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", refusal));
         }
-        cluster.decideMetrics(decision.approve());
-        ClusterAggregate saved = clusterRepositoryPort.save(cluster);
         centralTargetsScheduler.syncSoon();
-        return ResponseEntity.ok(Map.of("metricsApproval", MonitoringChoice.approvalOf(saved)));
+        return ResponseEntity.ok(Map.of("metricsApproval", MonitoringChoice.approvalOf(cluster)));
+    }
+
+    public record MetricsItem(UUID id, String address) {}
+
+    public record MetricsDecisions(boolean approve, List<MetricsItem> items) {}
+
+    private static final int MOST_DECISIONS = 200;
+
+    /** The same for many clusters. Those that changed meanwhile are left alone and reported back. */
+    @PostMapping("/metrics-approvals")
+    public ResponseEntity<?> decideManyMetrics(@RequestBody MetricsDecisions decisions) {
+        if (decisions.items() == null || decisions.items().isEmpty() || decisions.items().size() > MOST_DECISIONS) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Choose 1 to " + MOST_DECISIONS + " clusters."));
+        }
+        Map<UUID, String> decided = new LinkedHashMap<>();
+        List<UUID> skipped = new java.util.ArrayList<>();
+        for (MetricsItem item : decisions.items()) {
+            ClusterAggregate cluster = item.id() == null ? null : getClusterUseCase.getClusterById(item.id()).orElse(null);
+            if (cluster != null && decide(cluster, item.address(), decisions.approve()) == null) {
+                decided.put(item.id(), MonitoringChoice.approvalOf(cluster));
+            } else if (item.id() != null) {
+                skipped.add(item.id());
+            }
+        }
+        centralTargetsScheduler.syncSoon();
+        return ResponseEntity.ok(Map.of("decided", decided, "skipped", skipped));
+    }
+
+    /** @return why it was not done, or null */
+    private String decide(ClusterAggregate cluster, String address, boolean approve) {
+        if (cluster.metricsAddress() == null || !cluster.metricsAddress().equals(address)) {
+            return "The owner changed the address in the meantime. Check the new one.";
+        }
+        if (approve && cluster.metricsProblemNow() != null) {
+            return "The check failed, so this cannot be approved. A8S approves it by itself once the right cluster answers.";
+        }
+        cluster.decideMetrics(approve);
+        clusterRepositoryPort.save(cluster);
+        return null;
+    }
+
+    /** From now on this owner's gRPC clusters are approved without waiting for a check or an admin. */
+    @PutMapping("/trusted-owners/{ownerId}")
+    public ResponseEntity<Void> trustOwner(@PathVariable UUID ownerId) {
+        trustedOwnersPort.trust(ownerId);
+        centralTargetsScheduler.approveTrusted();
+        centralTargetsScheduler.syncSoon();
+        return ResponseEntity.noContent().build();
+    }
+
+    /** Clusters that are already approved stay so. */
+    @DeleteMapping("/trusted-owners/{ownerId}")
+    public ResponseEntity<Void> distrustOwner(@PathVariable UUID ownerId) {
+        trustedOwnersPort.distrust(ownerId);
+        return ResponseEntity.noContent().build();
     }
 
     /** Whether central monitoring receives this cluster's metrics. */

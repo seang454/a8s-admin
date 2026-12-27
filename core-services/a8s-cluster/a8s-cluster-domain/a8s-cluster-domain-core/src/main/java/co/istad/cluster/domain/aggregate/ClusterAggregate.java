@@ -52,6 +52,8 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
     /** The exact address an admin decided about, so a changed one needs a new decision. */
     private String metricsApprovedAddress;
     private String metricsRefusedAddress;
+    /** Why the check failed and for which address, as "REASON host:port". */
+    private String metricsProblem;
     private String connectionMode;
     private String ownershipType;
     private String planTierTag;
@@ -195,7 +197,8 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
     /** Central monitoring trusts what a listed cluster sends, so customers' clusters need an admin's approval. */
     public boolean metricsApproved() {
         String address = metricsAddress();
-        return address != null && ("MANAGED".equalsIgnoreCase(ownershipType) || address.equals(metricsApprovedAddress));
+        return address != null && ("MANAGED".equalsIgnoreCase(ownershipType)
+                || address.equals(metricsApprovedAddress) && metricsProblemNow() == null);
     }
 
     public boolean metricsRefused() {
@@ -206,6 +209,23 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
     public void decideMetrics(boolean approve) {
         metricsApprovedAddress = approve ? metricsAddress() : null;
         metricsRefusedAddress = approve ? null : metricsAddress();
+        metricsProblem = null;
+    }
+
+    /** Another cluster's ID answers at the address: a typing mistake, or someone posing as another customer. */
+    public static final String WRONG_CLUSTER = "WRONG_CLUSTER";
+    /** Something answers without saying which cluster it is, which happens before the setup has finished. */
+    public static final String NO_CLUSTER_ID = "NO_CLUSTER_ID";
+
+    public void reportMetricsProblem(String reason) {
+        metricsProblem = reason + " " + metricsAddress();
+    }
+
+    /** @return WRONG_CLUSTER, NO_CLUSTER_ID, or null when nothing is known against the current address */
+    public String metricsProblemNow() {
+        String end = " " + metricsAddress();
+        return metricsProblem != null && metricsProblem.endsWith(end)
+                ? metricsProblem.substring(0, metricsProblem.length() - end.length()) : null;
     }
 
     public void markConnected() {

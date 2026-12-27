@@ -3,6 +3,7 @@ package co.istad.cluster.infrastructure.helm.adapter;
 import co.istad.cluster.infrastructure.helm.config.PlatformTelemetryProperties;
 import co.istad.cluster.service.port.output.CentralMonitoringPort;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.fabric8.kubernetes.api.model.ConfigMap;
 import io.fabric8.kubernetes.client.Config;
@@ -21,10 +22,13 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Uses the limited login that the "a8s-central-access" Ansible task creates. */
 @Component
@@ -36,12 +40,17 @@ public class CentralMonitoring implements CentralMonitoringPort {
     /** Only customers' clusters. The central cluster's own line lives in "thanos-querier-sd", out of reach. */
     static final String LIST = "thanos-querier-sd-clients";
     static final String FILE = "clients.json";
+    /** What the separate checker connects to. */
+    static final String CANDIDATES = "thanos-checker-sd";
+    private static final String CHECKER = "/api/v1/namespaces/" + NAMESPACE + "/services/http:thanos-checker:10902/proxy";
     private static final String THANOS = "/api/v1/namespaces/" + NAMESPACE + "/services/http:thanos-querier:10902/proxy";
 
     private final PlatformTelemetryProperties properties;
     private final ObjectMapper json = new ObjectMapper();
     private KubernetesClient client;
     private long clientFrom;
+    private final Map<String, Long> checkingFrom = new ConcurrentHashMap<>();
+    private volatile boolean checkerWorks = true;
 
     @Override
     public boolean isConfigured() {
@@ -51,21 +60,83 @@ public class CentralMonitoring implements CentralMonitoringPort {
 
     @Override
     public void replaceTargets(List<String> addresses) {
+        if (write(LIST, addresses)) log.info("Central Thanos now reads {} customer cluster(s).", addresses.size());
+    }
+
+    @Override
+    public void replaceCandidates(List<String> addresses) {
+        try {
+            write(CANDIDATES, addresses);
+        } catch (RuntimeException ex) {
+            checkerWorks = false;
+            throw ex;
+        }
+        checkingFrom.keySet().retainAll(addresses);
+        addresses.forEach(address -> checkingFrom.putIfAbsent(address, System.currentTimeMillis()));
+    }
+
+    @Override
+    public Map<String, List<String>> seenByChecker() {
+        try {
+            Map<String, List<String>> seen = seen(CHECKER);
+            checkerWorks = true;
+            return seen;
+        } catch (RuntimeException ex) {
+            checkerWorks = false;
+            throw ex;
+        }
+    }
+
+    @Override
+    public Map<String, List<String>> seenByThanos() {
+        return seen(THANOS);
+    }
+
+    /** @return false when nobody but an admin can approve a cluster at the moment */
+    boolean checksCandidates() {
+        return isConfigured() && checkerWorks;
+    }
+
+    /** @return how long the checker has been trying this address; 0 when it has not started */
+    long checkingSeconds(String address) {
+        Long from = checkingFrom.get(address);
+        return from == null ? 0 : (System.currentTimeMillis() - from) / 1000;
+    }
+
+    private Map<String, List<String>> seen(String service) {
+        try {
+            Map<String, List<String>> seen = new HashMap<>();
+            for (JsonNode kind : json.readTree(read(service, "/api/v1/stores")).path("data")) {
+                for (JsonNode store : kind) {
+                    if (!store.path("lastError").asText("").isEmpty() && !store.path("lastError").isNull()) continue;
+                    List<String> ids = new ArrayList<>();
+                    store.path("labelSets").forEach(labels -> ids.add(labels.path("cluster_id").asText("")));
+                    seen.put(store.path("name").asText(), ids);
+                }
+            }
+            return seen;
+        } catch (IOException ex) {
+            throw new IllegalStateException(ex.getMessage(), ex);
+        }
+    }
+
+    /** @return whether anything had to change */
+    private boolean write(String name, List<String> addresses) {
         String wanted = render(addresses);
         try {
-            var list = client().configMaps().inNamespace(NAMESPACE).withName(LIST);
+            var list = client().configMaps().inNamespace(NAMESPACE).withName(name);
             ConfigMap current = list.get();
             if (current == null) {
-                throw new IllegalStateException("The list '" + LIST + "' does not exist on the central cluster. Run the Ansible playbook there first.");
+                throw new IllegalStateException("The list '" + name + "' does not exist on the central cluster. Run the Ansible playbook there first.");
             }
-            if (current.getData() != null && wanted.equals(current.getData().get(FILE))) return;
+            if (current.getData() != null && wanted.equals(current.getData().get(FILE))) return false;
             list.edit(map -> {
                 Map<String, String> data = new LinkedHashMap<>(map.getData() != null ? map.getData() : Map.of());
                 data.put(FILE, wanted);
                 map.setData(data);
                 return map;
             });
-            log.info("Central Thanos now reads {} customer cluster(s).", addresses.size());
+            return true;
         } catch (KubernetesClientException ex) {
             throw new IllegalStateException(explain(ex), ex);
         }
@@ -73,9 +144,15 @@ public class CentralMonitoring implements CentralMonitoringPort {
 
     /** Reads a path of the Thanos API through the Kubernetes API, so Thanos needs no public address. */
     String readThanos(String path) throws IOException {
+        return read(THANOS, path);
+    }
+
+    private String read(String service, String path) throws IOException {
         try {
-            String answer = client().raw(THANOS + path);
-            if (answer == null) throw new IOException("Thanos was not found on the central cluster");
+            String answer = client().raw(service + path);
+            if (answer == null) {
+                throw new IOException((service.equals(THANOS) ? "Thanos" : "The checker") + " was not found on the central cluster. Run the Ansible playbook there again.");
+            }
             return answer;
         } catch (KubernetesClientException | IllegalStateException ex) {
             throw new IOException(ex instanceof KubernetesClientException k ? explain(k) : ex.getMessage(), ex);
