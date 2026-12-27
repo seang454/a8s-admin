@@ -53,6 +53,12 @@ public class PlatformNotificationKafkaListener {
                 return;
             }
 
+            if ("PROJECT_CLEANUP_FAILED".equalsIgnoreCase(event.getEventType())
+                    && event.getPayload() instanceof Map<?, ?> map) {
+                handleProjectCleanupFailed(event.getAggregateId(), map);
+                return;
+            }
+
             SendNotificationUseCase.SendNotificationCommand cmd = new SendNotificationUseCase.SendNotificationCommand(
                     UUID.randomUUID(),
                     null,
@@ -67,6 +73,26 @@ public class PlatformNotificationKafkaListener {
         } catch (Exception e) {
             log.error("Failed to send notification for event: {}", event.getEventId(), e);
         }
+    }
+
+    private void handleProjectCleanupFailed(UUID projectId, Map<?, ?> payload) {
+        UUID ownerId = uuidValue(payload.get("userId"));
+        if (ownerId == null) {
+            log.warn("Ignoring PROJECT_CLEANUP_FAILED event without an owner for project {}", projectId);
+            return;
+        }
+        String projectName = stringValue(payload.get("projectName"), "A deleted project");
+        String reason = stringValue(payload.get("reason"), "No reason was reported.");
+        sendNotificationUseCase.sendNotification(new SendNotificationUseCase.SendNotificationCommand(
+                ownerId,
+                null,
+                null,
+                projectName + " was deleted, but its cleanup failed",
+                "The app may still be running in your cluster. " + reason,
+                NotificationTone.ERROR,
+                NotificationType.SYSTEM_NOTICE,
+                null
+        ));
     }
 
     private void handleWorkspaceMemberInvited(Map<?, ?> payload) {

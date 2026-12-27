@@ -5,6 +5,7 @@ import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.workspace.application.dto.CreateProjectRequest;
 import co.istad.workspace.application.dto.ProjectResponse;
+import co.istad.workspace.application.service.ProjectCleanupService;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.service.port.input.CreateProjectUseCase;
 import co.istad.workspace.service.port.input.DeleteProjectUseCase;
@@ -39,6 +40,7 @@ public class ProjectCommandController {
 
     private final CreateProjectUseCase createProjectUseCase;
     private final DeleteProjectUseCase deleteProjectUseCase;
+    private final ProjectCleanupService projectCleanupService;
     private final UpdateProjectStatusUseCase updateProjectStatusUseCase;
     private final GetProjectUseCase getProjectUseCase;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
@@ -321,6 +323,13 @@ public class ProjectCommandController {
                         return ResponseEntity.status(HttpStatus.FORBIDDEN).<Map<String, Object>>build();
                     }
                     String projectName = project.getName();
+                    // Before the delete: once the record is gone, a cleanup that did not start cannot be retried.
+                    ProjectCleanupService.CleanupResult cleanup;
+                    try {
+                        cleanup = projectCleanupService.start(project, authHeader);
+                    } catch (ProjectCleanupService.CleanupNotStartedException ex) {
+                        return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.<String, Object>of("message", ex.getMessage()));
+                    }
                     deleteProjectUseCase.deleteProject(id);
                     if (StringUtils.hasText(projectName)) {
                         Thread.ofVirtual().start(() -> {
@@ -339,7 +348,8 @@ public class ProjectCommandController {
                     }
                     return ResponseEntity.ok(Map.<String, Object>of(
                             "projectId", id.toString(),
-                            "deleted", true
+                            "deleted", true,
+                            "cleanupStarted", cleanup.started()
                     ));
                 })
                 .orElse(ResponseEntity.notFound().build());

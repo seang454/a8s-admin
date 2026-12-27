@@ -1,5 +1,6 @@
 package co.istad.orchestrator.application.rest;
 
+import co.istad.orchestrator.application.service.ProjectCleanupMonitor;
 import co.istad.orchestrator.domain.aggregate.DeploymentPipelineAggregate;
 import co.istad.orchestrator.domain.enums.PipelineStatus;
 import co.istad.orchestrator.service.port.input.TriggerDeploymentPipelineUseCase;
@@ -26,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 @RestController
 @RequiredArgsConstructor
@@ -34,6 +36,7 @@ public class MicroservicePipelineController {
 
     private final TriggerDeploymentPipelineUseCase triggerDeploymentPipelineUseCase;
     private final DeploymentPipelineRepositoryPort pipelineRepositoryPort;
+    private final ProjectCleanupMonitor projectCleanupMonitor;
 
     @Autowired(required = false)
     private JenkinsPipelinePort jenkinsPipelinePort;
@@ -189,20 +192,75 @@ public class MicroservicePipelineController {
     public ResponseEntity<Map<String, Object>> destroyMicroservices(
             @RequestBody MicroservicesDeployRequest request
     ) {
-        UUID resolvedProjectId = request.projectId();
-        UUID resolvedClusterId = request.clusterId();
-        if (resolvedClusterId == null && resolvedProjectId != null) {
-            resolvedClusterId = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(resolvedProjectId)
+        String resolvedTargetCluster = resolveDeployedCluster(request.targetCluster(), request.clusterId(), request.projectId());
+
+        String servicesJson = (request.servicesJson() != null && !request.servicesJson().isBlank() && !"[]".equals(request.servicesJson().trim()))
+                ? request.servicesJson()
+                : "[{\"name\":\"teardown\"}]";
+
+        return startCleanup(request.projectId(), request.userId(), request.projectName(), resolvedTargetCluster,
+                () -> jenkinsPipelinePort.triggerMicroservicesBuild(
+                        new JenkinsPipelinePort.MicroservicesBuildRequest(
+                                request.userId(),
+                                request.workspaceId(),
+                                request.projectName(),
+                                request.platformDomain() != null && !request.platformDomain().isBlank() ? request.platformDomain() : "seang.shop",
+                                request.gitopsBranch() != null && !request.gitopsBranch().isBlank() ? request.gitopsBranch() : "master",
+                                resolvedTargetCluster,
+                                servicesJson,
+                                "",
+                                false,
+                                false,
+                                true
+                        )
+                ));
+    }
+
+    @PostMapping("/api/v1/pipelines/monolithic/destroy")
+    public ResponseEntity<Map<String, Object>> destroyMonolith(
+            @RequestBody MonolithDeployRequest request
+    ) {
+        String resolvedTargetCluster = resolveDeployedCluster(request.targetCluster(), request.clusterId(), request.projectId());
+        return startCleanup(request.projectId(), request.userId(), request.projectName(), resolvedTargetCluster,
+                () -> jenkinsPipelinePort.triggerMonolithDelete(
+                        new JenkinsPipelinePort.MonolithDeleteRequest(
+                                request.userId(),
+                                request.workspaceId(),
+                                request.projectName(),
+                                request.gitopsBranch(),
+                                resolvedTargetCluster
+                        )
+                ));
+    }
+
+    /** Falls back to the cluster of the project's most recent deployment. */
+    private String resolveDeployedCluster(String targetCluster, UUID clusterId, UUID projectId) {
+        if (targetCluster != null && !targetCluster.isBlank()) {
+            return targetCluster.trim();
+        }
+        UUID resolved = clusterId;
+        if (resolved == null && projectId != null) {
+            resolved = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(projectId)
                     .stream()
                     .map(DeploymentPipelineAggregate::getClusterId)
                     .filter(Objects::nonNull)
                     .findFirst()
                     .orElse(null);
         }
-        String resolvedTargetCluster = (request.targetCluster() != null && !request.targetCluster().isBlank())
-                ? request.targetCluster().trim()
-                : (resolvedClusterId != null ? "cluster-" + resolvedClusterId : "");
+        return resolved != null ? "cluster-" + resolved : "";
+    }
 
+    /**
+     * 202 with triggered=false means there is no Jenkins to clean up with; 502 means there is,
+     * but the cleanup could not be started, so the caller must not treat the project as removed.
+     */
+    private ResponseEntity<Map<String, Object>> startCleanup(
+            UUID projectId,
+            String ownerId,
+            String projectName,
+            String targetCluster,
+            Supplier<JenkinsPipelinePort.JenkinsTriggerResult> trigger
+    ) {
         if (jenkinsPipelinePort == null) {
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
                     "triggered", false,
@@ -210,31 +268,26 @@ public class MicroservicePipelineController {
             ));
         }
 
-        String servicesJson = (request.servicesJson() != null && !request.servicesJson().isBlank() && !"[]".equals(request.servicesJson().trim()))
-                ? request.servicesJson()
-                : "[{\"name\":\"teardown\"}]";
-
-        JenkinsPipelinePort.JenkinsTriggerResult result = jenkinsPipelinePort.triggerMicroservicesBuild(
-                new JenkinsPipelinePort.MicroservicesBuildRequest(
-                        request.userId(),
-                        request.workspaceId(),
-                        request.projectName(),
-                        request.platformDomain() != null && !request.platformDomain().isBlank() ? request.platformDomain() : "seang.shop",
-                        request.gitopsBranch() != null && !request.gitopsBranch().isBlank() ? request.gitopsBranch() : "master",
-                        resolvedTargetCluster,
-                        servicesJson,
-                        "",
-                        false,
-                        false,
-                        true
-                )
-        );
+        JenkinsPipelinePort.JenkinsTriggerResult result;
+        try {
+            result = trigger.get();
+        } catch (Exception ex) {
+            log.error("Could not start cleanup of project '{}' ({}): {}", projectName, projectId, ex.getMessage());
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
+                    "triggered", false,
+                    "message", "Could not start the cleanup in Jenkins."
+            ));
+        }
+        if (result.triggered()) {
+            projectCleanupMonitor.watch(jenkinsPipelinePort, result,
+                    new ProjectCleanupMonitor.CleanupTarget(projectId, ownerId, projectName));
+        }
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("triggered", result.triggered());
         body.put("jenkinsJobName", result.jobName());
         body.put("queueItemId", result.queueItemId());
-        body.put("targetCluster", resolvedTargetCluster);
+        body.put("targetCluster", targetCluster);
         body.put("message", result.message());
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(body);
     }

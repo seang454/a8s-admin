@@ -175,6 +175,48 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
     }
 
     @Override
+    public JenkinsTriggerResult triggerMonolithDelete(MonolithDeleteRequest request) {
+        String jobName = "monolith-deploy-pipeline";
+        if (!properties.isEnabled()) {
+            return new JenkinsTriggerResult(false, jobName, null, null, "Jenkins integration is disabled.");
+        }
+        if (!StringUtils.hasText(properties.getBaseUrl()) || !StringUtils.hasText(properties.getApiToken())) {
+            log.warn("Jenkins base-url or api-token is not configured; cannot trigger '{}'", jobName);
+            return new JenkinsTriggerResult(false, jobName, null, null, "Jenkins URL or API token is not configured.");
+        }
+
+        String baseUrl = properties.getBaseUrl().replaceAll("/+$", "");
+        HttpHeaders headers = buildAuthHeaders();
+        headers.setContentType(MediaType.APPLICATION_FORM_URLENCODED);
+        applyCsrfCrumbIfAvailable(baseUrl, headers);
+
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("OPERATION", "delete");
+        form.add("USER_ID", safe(request.userId()));
+        form.add("WORKSPACE_ID", safe(request.workspaceId()));
+        form.add("PROJECT_NAME", safe(request.projectName()));
+        form.add("GITOPS_BRANCH", StringUtils.hasText(request.gitopsBranch()) ? request.gitopsBranch().trim() : "main");
+        form.add("TARGET_CLUSTER", safe(request.targetCluster()));
+        form.add("ENABLE_GITOPS_UPDATE", "true");
+
+        try {
+            log.info("Triggering Jenkins job '{}' to delete project '{}'", jobName, request.projectName());
+            ResponseEntity<String> response = restTemplate.exchange(
+                    baseUrl + "/job/" + jobName + "/buildWithParameters",
+                    HttpMethod.POST,
+                    new HttpEntity<>(form, headers),
+                    String.class
+            );
+            URI location = response.getHeaders().getLocation();
+            String queueUrl = location != null ? location.toString() : null;
+            return new JenkinsTriggerResult(true, jobName, queueUrl, extractQueueItemId(queueUrl), "Jenkins cleanup queued.");
+        } catch (Exception ex) {
+            log.error("Failed to trigger Jenkins job '{}' to delete project '{}': {}", jobName, request.projectName(), ex.getMessage());
+            throw new IllegalStateException("Failed to trigger Jenkins job '" + jobName + "': " + ex.getMessage(), ex);
+        }
+    }
+
+    @Override
     @SuppressWarnings("unchecked")
     public JenkinsLogChunk fetchProgressiveLogs(String jobName, Integer queueItemId, Integer buildNumber, long startOffset) {
         String effectiveJob = StringUtils.hasText(jobName) ? jobName.trim() : properties.getMicroserviceJobName();

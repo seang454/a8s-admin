@@ -66,9 +66,20 @@ public interface JenkinsPipelinePort {
             boolean uploadDefectDojo
     ) {}
 
+    record MonolithDeleteRequest(
+            String userId,
+            String workspaceId,
+            String projectName,
+            String gitopsBranch,
+            String targetCluster
+    ) {}
+
     JenkinsTriggerResult triggerMicroservicesBuild(MicroservicesBuildRequest request);
 
     JenkinsTriggerResult triggerMonolithBuild(MonolithBuildRequest request);
+
+    /** Removes a single-app project from GitOps and deletes its images from the registry. */
+    JenkinsTriggerResult triggerMonolithDelete(MonolithDeleteRequest request);
 
     JenkinsLogChunk fetchProgressiveLogs(String jobName, Integer queueItemId, Integer buildNumber, long startOffset);
 }

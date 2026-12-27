@@ -2,6 +2,7 @@ package co.istad.workspace.application.rest;
 
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
+import co.istad.workspace.application.service.ProjectCleanupService;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
 import co.istad.workspace.service.port.input.CreateProjectUseCase;
@@ -29,6 +30,7 @@ public class MicroserviceCanvasController {
 
     private final CreateProjectUseCase createProjectUseCase;
     private final DeleteProjectUseCase deleteProjectUseCase;
+    private final ProjectCleanupService projectCleanupService;
     private final GetProjectUseCase getProjectUseCase;
     private final GetWorkspaceUseCase getWorkspaceUseCase;
     private final ProjectRepositoryPort projectRepositoryPort;
@@ -680,43 +682,13 @@ public class MicroserviceCanvasController {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Forbidden."));
         }
 
-        // Capture GitOps coordinates before deleting from DB so Jenkins/ArgoCD can prune ONLY this project
-        String projectName = project.getName();
-        UUID ownerUuid = project.getUserUuid();
-        String workspaceNamespace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId())
-                .map(ws -> StringUtils.hasText(ws.getNamespace()) ? ws.getNamespace() : ws.getId().toString())
-                .orElse(project.getWorkspaceId() != null ? project.getWorkspaceId().toString() : "");
-
+        // Before the delete: once the record is gone, a cleanup that did not start cannot be retried.
+        try {
+            projectCleanupService.start(project, authHeader);
+        } catch (ProjectCleanupService.CleanupNotStartedException ex) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("message", ex.getMessage()));
+        }
         deleteProjectUseCase.deleteProject(id);
-
-        // Fire-and-forget GitOps destroy for ONLY this project (orchestrator resolves targetCluster from pipeline history)
-        java.util.concurrent.CompletableFuture.runAsync(() -> {
-            try {
-                Map<String, Object> destroyBody = new LinkedHashMap<>();
-                destroyBody.put("projectId", id);
-                destroyBody.put("userId", ownerUuid != null ? ownerUuid.toString() : "");
-                destroyBody.put("workspaceId", workspaceNamespace);
-                destroyBody.put("projectName", projectName);
-                destroyBody.put("gitopsBranch", "master");
-                destroyBody.put("servicesJson", "[{\"name\":\"teardown\"}]");
-
-                HttpHeaders headers = new HttpHeaders();
-                headers.setContentType(MediaType.APPLICATION_JSON);
-                if (StringUtils.hasText(authHeader)) {
-                    headers.set(HttpHeaders.AUTHORIZATION, authHeader);
-                }
-                restTemplate.postForEntity(
-                        orchestratorServiceUrl.replaceAll("/+$", "") + "/api/v1/pipelines/microservices/destroy",
-                        new HttpEntity<>(destroyBody, headers),
-                        Map.class
-                );
-                log.info("Triggered GitOps destroy for deleted microservice project '{}' (id={}, workspace={})",
-                        projectName, id, workspaceNamespace);
-            } catch (Exception ex) {
-                log.warn("Failed to trigger GitOps destroy for deleted microservice project '{}' (id={}): {}",
-                        projectName, id, ex.getMessage());
-            }
-        });
 
         return ResponseEntity.noContent().build();
     }
@@ -952,15 +924,30 @@ public class MicroserviceCanvasController {
                 normalized.add(item);
             }
             String json = objectMapper.writeValueAsString(normalized);
+            java.time.Instant now = java.time.Instant.now();
             project.setServicesConfigJson(json);
+            if (project.getCreatedAt() == null) {
+                project.setCreatedAt(now);
+            }
+            project.setUpdatedAt(now);
             Optional<ProjectAggregate> existingOpt = projectRepositoryPort.findById(project.getId());
             if (existingOpt.isPresent()) {
                 ProjectAggregate existing = existingOpt.get();
                 existing.setServicesConfigJson(json);
+                existing.setUpdatedAt(now);
                 projectRepositoryPort.save(existing);
             } else {
                 // Axon projection may not have committed the row yet — persist directly so services & publicUrl are never lost
-                projectRepositoryPort.save(project);
+                try {
+                    projectRepositoryPort.save(project);
+                } catch (Exception raceEx) {
+                    // If Axon projection inserted the row concurrently, reload and update it
+                    projectRepositoryPort.findById(project.getId()).ifPresent(existing -> {
+                        existing.setServicesConfigJson(json);
+                        existing.setUpdatedAt(now);
+                        projectRepositoryPort.save(existing);
+                    });
+                }
             }
         } catch (Exception ex) {
             log.warn("Could not persist microservice services config for project {}: {}", project.getId(), ex.getMessage());
