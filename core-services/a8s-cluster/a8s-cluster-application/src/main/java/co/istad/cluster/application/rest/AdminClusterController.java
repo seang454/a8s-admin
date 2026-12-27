@@ -57,7 +57,9 @@ public class AdminClusterController {
             String defaultIngressDomain,
             StorageProvider storageProvider,
             String planTierTag,
-            String spokeMetricsMode
+            String spokeMetricsMode,
+            String metricsHost,
+            Integer metricsPort
     ) {}
 
     public record UpdateManagedClusterRequest(
@@ -65,7 +67,9 @@ public class AdminClusterController {
             String ownershipType,
             String name,
             ClusterEnvironment environment,
-            String spokeMetricsMode
+            String spokeMetricsMode,
+            String metricsHost,
+            Integer metricsPort
     ) {}
 
     /** What a cluster without its own choice gets. */
@@ -119,6 +123,7 @@ public class AdminClusterController {
                     item.put("planTierTag", base.planTierTag());
                     item.put("argocdAgentStatus", base.argocdAgentStatus());
                     item.put("spokeMetricsMode", metricsModeOf(c));
+                    item.put("metricsAddress", MonitoringChoice.addressOf(c));
                     item.put("agentConnected", agentSessionRegistry.isConnected(c.getId()));
                     item.put("createdAt", c.getCreatedAt());
                     return item;
@@ -134,7 +139,8 @@ public class AdminClusterController {
         if (request == null || request.name() == null || request.name().isBlank()) {
             return ResponseEntity.badRequest().build();
         }
-        String metricsMode = readMetricsMode(request.spokeMetricsMode());
+        // Refuses a wrong choice before the cluster is created, not after
+        MonitoringChoice.apply(new ClusterAggregate(), request.spokeMetricsMode(), request.metricsHost(), request.metricsPort());
         CreateClusterUseCase.CreateAgentClusterCommand command = new CreateClusterUseCase.CreateAgentClusterCommand(
                 null,
                 request.name().trim(),
@@ -145,7 +151,7 @@ public class AdminClusterController {
         );
         ClusterAggregate aggregate = createClusterUseCase.createManagedAgentCluster(command);
         aggregate.setPlanTierTag(normalizePlanTierTag(request.planTierTag()));
-        aggregate.setSpokeMetricsMode(metricsMode);
+        MonitoringChoice.apply(aggregate, request.spokeMetricsMode(), request.metricsHost(), request.metricsPort());
         aggregate = clusterRepositoryPort.save(aggregate);
         String baseUrl = agentProperties.getPublicBaseUrl().replaceAll("/+$", "");
         String manifestUrl = baseUrl + "/api/v1/clusters/install-agent.yaml?token=" + aggregate.getAgentToken();
@@ -188,10 +194,9 @@ public class AdminClusterController {
                     if (request != null && request.environment() != null) {
                         cluster.setEnvironment(request.environment());
                     }
-                    // Takes effect on the next bootstrap
-                    String metricsMode = request != null ? readMetricsMode(request.spokeMetricsMode()) : null;
-                    if (metricsMode != null) {
-                        cluster.setSpokeMetricsMode(metricsMode);
+                    // A new mode takes effect on the next bootstrap
+                    if (request != null) {
+                        MonitoringChoice.apply(cluster, request.spokeMetricsMode(), request.metricsHost(), request.metricsPort());
                     }
                     ClusterAggregate saved = clusterRepositoryPort.save(cluster);
                     ClusterResponse base = ClusterResponse.from(saved);
@@ -203,6 +208,7 @@ public class AdminClusterController {
                     item.put("environment", base.environment());
                     item.put("status", base.status());
                     item.put("spokeMetricsMode", metricsModeOf(saved));
+                    item.put("metricsAddress", MonitoringChoice.addressOf(saved));
                     return ResponseEntity.ok(item);
                 })
                 .orElse(ResponseEntity.notFound().build());
@@ -211,17 +217,6 @@ public class AdminClusterController {
     private String metricsModeOf(ClusterAggregate cluster) {
         String chosen = cluster.getSpokeMetricsMode();
         return chosen != null && !chosen.isBlank() ? chosen : defaultMetricsMode;
-    }
-
-    /** @return the chosen mode, or null when none was sent */
-    private static String readMetricsMode(String raw) {
-        if (raw == null || raw.isBlank()) return null;
-        String mode = raw.trim().toLowerCase();
-        if (!mode.equals("thanos_sidecar") && !mode.equals("remote_write")) {
-            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST,
-                    "Unknown monitoring mode. Use thanos_sidecar or remote_write.");
-        }
-        return mode;
     }
 
     private String normalizePlanTierTag(String raw) {

@@ -46,6 +46,9 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
     private String defaultIngressDomain;
     private StorageProvider storageProvider;
     private String spokeMetricsMode;
+    /** Where central monitoring reaches this cluster over gRPC; null for clusters that send their metrics. */
+    private String metricsHost;
+    private Integer metricsPort;
     private String connectionMode;
     private String ownershipType;
     private String planTierTag;

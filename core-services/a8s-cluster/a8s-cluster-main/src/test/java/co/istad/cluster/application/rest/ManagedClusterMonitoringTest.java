@@ -51,7 +51,7 @@ class ManagedClusterMonitoringTest {
 
     @Test
     void theChoiceMadeInTheFormIsSaved() {
-        controller.createManagedCluster(new CreateManagedClusterRequest("managed", null, null, null, null, null, "remote_write"));
+        controller.createManagedCluster(new CreateManagedClusterRequest("managed", null, null, null, null, null, "remote_write", null, null));
         assertThat(cluster.getSpokeMetricsMode()).isEqualTo("remote_write");
         assertThat(listedMode()).isEqualTo("remote_write");
     }
@@ -59,21 +59,21 @@ class ManagedClusterMonitoringTest {
     @Test
     void aClusterWithoutAChoiceShowsTheDefaultAndCanBeChanged() {
         assertThat(listedMode()).isEqualTo("thanos_sidecar");
-        var response = controller.updateCluster(cluster.getId(), new UpdateManagedClusterRequest(null, null, null, null, "remote_write"));
+        var response = controller.updateCluster(cluster.getId(), new UpdateManagedClusterRequest(null, null, null, null, "remote_write", null, null));
         assertThat(response.getBody()).containsEntry("spokeMetricsMode", "remote_write");
     }
 
     @Test
     void otherUpdatesKeepTheChoice() {
         cluster.setSpokeMetricsMode("remote_write");
-        controller.updateCluster(cluster.getId(), new UpdateManagedClusterRequest("PAID", null, null, null, null));
+        controller.updateCluster(cluster.getId(), new UpdateManagedClusterRequest("PAID", null, null, null, null, null, null));
         assertThat(cluster.getSpokeMetricsMode()).isEqualTo("remote_write");
     }
 
     @Test
     void anUnknownModeIsRefusedBeforeAnythingIsCreated() {
         assertThatThrownBy(() -> controller.createManagedCluster(
-                new CreateManagedClusterRequest("managed", null, null, null, null, null, "carrier-pigeon")))
+                new CreateManagedClusterRequest("managed", null, null, null, null, null, "carrier-pigeon", null, null)))
                 .isInstanceOf(ResponseStatusException.class);
         verify(create, never()).createManagedAgentCluster(any());
     }

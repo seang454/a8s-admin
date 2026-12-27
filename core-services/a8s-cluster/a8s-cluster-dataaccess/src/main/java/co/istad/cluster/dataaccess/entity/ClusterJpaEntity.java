@@ -48,6 +48,12 @@ public class ClusterJpaEntity {
     @Column(name = "spoke_metrics_mode", length = 32)
     private String spokeMetricsMode;
 
+    @Column(name = "metrics_host", length = 253)
+    private String metricsHost;
+
+    @Column(name = "metrics_port")
+    private Integer metricsPort;
+
     @Column(name = "connection_mode", length = 30)
     private String connectionMode;
 

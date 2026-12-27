@@ -32,7 +32,9 @@ class CentralMetricsStatusTest {
         central.createContext("/", exchange -> {
             asked.add(exchange.getRequestURI().getPath() + " " + exchange.getRequestHeaders().getFirst("Authorization")
                     + " " + exchange.getRequestURI().getQuery());
-            byte[] body = ("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":" + result + "}}").getBytes(StandardCharsets.UTF_8);
+            byte[] body = exchange.getRequestURI().getPath().endsWith("/stores")
+                    ? "{\"status\":\"success\",\"data\":{\"sidecar\":[{\"name\":\"103.78.129.232:30901\",\"lastError\":\"timeout\"}]}}".getBytes(StandardCharsets.UTF_8)
+                    : ("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":" + result + "}}").getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(status, body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
@@ -61,16 +63,16 @@ class CentralMetricsStatusTest {
     @Test
     void recentMetricsMeanReceiving() {
         lastSeen(48);
-        assertThat(check("remote_write")).isEqualTo(new ClusterMetricsStatus(State.RECEIVING, "remote_write", 48L));
+        assertThat(check("remote_write")).isEqualTo(new ClusterMetricsStatus(State.RECEIVING, "remote_write", 48L, null));
         assertThat(asked.get(0)).startsWith("/prometheus/api/v1/query").contains(cluster.getId().toString());
     }
 
     @Test
     void oldOrMissingMetricsMeanNotReceiving() {
         lastSeen(3633);
-        assertThat(check("remote_write")).isEqualTo(new ClusterMetricsStatus(State.NOT_RECEIVING, "remote_write", 3633L));
+        assertThat(check("remote_write")).isEqualTo(new ClusterMetricsStatus(State.NOT_RECEIVING, "remote_write", 3633L, null));
         result = "[]";
-        assertThat(check("remote_write")).isEqualTo(new ClusterMetricsStatus(State.NOT_RECEIVING, "remote_write", null));
+        assertThat(check("remote_write")).isEqualTo(new ClusterMetricsStatus(State.NOT_RECEIVING, "remote_write", null, null));
     }
 
     @Test
@@ -81,7 +83,19 @@ class CentralMetricsStatusTest {
     }
 
     @Test
+    void grpcSaysWhatIsStillMissing() {
+        assertThat(check("thanos_sidecar").state()).isEqualTo(State.NO_ADDRESS);
+        cluster.setMetricsHost("103.78.129.99");
+        assertThat(check("thanos_sidecar")).isEqualTo(new ClusterMetricsStatus(State.WAITING, "thanos_sidecar", null, "103.78.129.99:30901"));
+        cluster.setMetricsHost("103.78.129.232");
+        assertThat(check("thanos_sidecar").state()).isEqualTo(State.NOT_RECEIVING);
+        lastSeen(3);
+        assertThat(check("thanos_sidecar").state()).isEqualTo(State.RECEIVING);
+    }
+
+    @Test
     void aSilentCentralSideNeverMakesTheClusterLookOffline() {
+        cluster.setMetricsHost("103.78.129.232");
         status = 523;
         assertThat(check("thanos_sidecar").state()).isEqualTo(State.UNKNOWN);
         properties.setCentralPrometheusUrl("http://127.0.0.1:1");

@@ -13,6 +13,7 @@ import co.istad.cluster.application.dto.ClusterResponse;
 import co.istad.cluster.application.dto.CreateAgentClusterRequest;
 import co.istad.cluster.application.dto.CreateClusterRequest;
 import co.istad.cluster.domain.aggregate.ClusterAggregate;
+import co.istad.cluster.domain.enums.ClusterStatus;
 import co.istad.cluster.service.dto.ArgoCdAgentStatusInfo;
 import co.istad.cluster.service.dto.ArgoCdPortForwardInfo;
 import co.istad.cluster.service.dto.ClusterCompatibilityReport;
@@ -126,6 +127,7 @@ public class ClusterController {
     ) {
         UUID callerUserId = resolveCallerUserId(authentication);
         UUID ownerWorkspaceId = callerUserId != null ? callerUserId : request.workspaceId();
+        checkMonitoring(request.spokeMetricsMode(), request.metricsHost(), request.metricsPort());
         CreateClusterUseCase.CreateClusterCommand command = new CreateClusterUseCase.CreateClusterCommand(
                 ownerWorkspaceId,
                 request.name(),
@@ -143,7 +145,7 @@ public class ClusterController {
             modified = true;
         }
         if (request.spokeMetricsMode() != null && !request.spokeMetricsMode().isBlank()) {
-            aggregate.setSpokeMetricsMode(request.spokeMetricsMode().trim().toLowerCase());
+            MonitoringChoice.apply(aggregate, request.spokeMetricsMode(), request.metricsHost(), request.metricsPort());
             modified = true;
         }
         if (modified) {
@@ -159,6 +161,7 @@ public class ClusterController {
     ) {
         UUID callerUserId = resolveCallerUserId(authentication);
         UUID ownerWorkspaceId = callerUserId != null ? callerUserId : request.workspaceId();
+        checkMonitoring(request.spokeMetricsMode(), request.metricsHost(), request.metricsPort());
         CreateClusterUseCase.CreateAgentClusterCommand command = new CreateClusterUseCase.CreateAgentClusterCommand(
                 ownerWorkspaceId,
                 request.name(),
@@ -177,7 +180,7 @@ public class ClusterController {
             agentModified = true;
         }
         if (request.spokeMetricsMode() != null && !request.spokeMetricsMode().isBlank()) {
-            aggregate.setSpokeMetricsMode(request.spokeMetricsMode().trim().toLowerCase());
+            MonitoringChoice.apply(aggregate, request.spokeMetricsMode(), request.metricsHost(), request.metricsPort());
             agentModified = true;
         }
         if (agentModified) {
@@ -314,6 +317,70 @@ public class ClusterController {
             deleteClusterUseCase.deleteCluster(id, confirmedTools != null ? confirmedTools : java.util.Set.of());
         }
         return ResponseEntity.noContent().build();
+    }
+
+    /** Refuses a wrong address before a cluster is created, not after. */
+    private static void checkMonitoring(String mode, String host, Integer port) {
+        MonitoringChoice.apply(new ClusterAggregate(), mode, host, port);
+    }
+
+    @org.springframework.beans.factory.annotation.Value("${platform.telemetry.central-egress-ip:}")
+    private String centralEgressIp = "";
+
+    @org.springframework.beans.factory.annotation.Value("${platform.telemetry.spoke-metrics-mode:thanos_sidecar}")
+    private String defaultMetricsMode = MonitoringChoice.GRPC;
+
+    /** @param centralIp the address to allow in a firewall for gRPC; empty when it is not configured */
+    public record MonitoringSetup(String centralIp, int grpcPort) {}
+
+    @GetMapping("/monitoring-setup")
+    public MonitoringSetup getMonitoringSetup() {
+        return new MonitoringSetup(centralEgressIp.trim(), MonitoringChoice.GRPC_PORT);
+    }
+
+    public record MonitoringRequest(String mode, String host, Integer port) {}
+
+    /** @param applying the setup runs again on the cluster, because the tools there must change */
+    public record MonitoringChange(String mode, String address, boolean applying) {}
+
+    @PatchMapping("/{id}/monitoring")
+    public ResponseEntity<?> changeMonitoring(
+            @PathVariable UUID id,
+            @RequestBody MonitoringRequest request,
+            Authentication authentication
+    ) {
+        ClusterAggregate cluster = getClusterUseCase.getClusterById(id).orElse(null);
+        if (cluster == null) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!canAccessCluster(cluster, authentication, true)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        var status = cluster.getStatus();
+        if (status == ClusterStatus.BOOTSTRAPPING || status == ClusterStatus.DELETING) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(java.util.Map.of("message",
+                    "A8S is working on this cluster right now. Try again when it has finished."));
+        }
+        String before = cluster.getSpokeMetricsMode() != null ? cluster.getSpokeMetricsMode() : defaultMetricsMode;
+        String mode = MonitoringChoice.readMode(request.mode());
+        if (MonitoringChoice.GRPC.equals(mode) && (request.host() == null || request.host().isBlank())) {
+            return ResponseEntity.badRequest().body(java.util.Map.of("message", "Enter the VM's public IP or hostname."));
+        }
+        boolean switches = mode != null && !mode.equals(before) && status != ClusterStatus.PENDING;
+        boolean direct = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        // Saving a switch that cannot be applied would leave A8S and the cluster disagreeing.
+        if (switches && !direct && !agentSessionRegistry.isConnected(id)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(java.util.Map.of("message",
+                    "The A8S agent on this cluster is offline, so monitoring cannot be switched now."));
+        }
+        MonitoringChoice.apply(cluster, request.mode(), request.host(), request.port());
+        ClusterAggregate saved = clusterRepositoryPort.save(cluster);
+        if (switches && direct) {
+            Thread.startVirtualThread(() -> rebootstrapClusterUseCase.rebootstrapCluster(id));
+        } else if (switches) {
+            agentWebSocketHandler.triggerBootstrap(id);
+        }
+        return ResponseEntity.ok(new MonitoringChange(saved.getSpokeMetricsMode(), MonitoringChoice.addressOf(saved), switches));
     }
 
     /** Whether central monitoring receives this cluster's metrics. */

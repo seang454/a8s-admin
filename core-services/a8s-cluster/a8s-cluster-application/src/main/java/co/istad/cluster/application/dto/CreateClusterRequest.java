@@ -28,5 +28,7 @@ public record CreateClusterRequest(
         String defaultIngressDomain,
         StorageProvider storageProvider,
         String spokeMetricsMode,
+        String metricsHost,
+        Integer metricsPort,
         String planTierTag
 ) {}

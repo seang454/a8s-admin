@@ -87,6 +87,8 @@ platform:
     spoke-metrics-mode: ${SPOKE_METRICS_MODE:thanos_sidecar}
     central-prometheus-url: ${CENTRAL_PROMETHEUS_URL:https://prometheus.seang.shop}
     central-thanos-endpoint: ${CENTRAL_THANOS_ENDPOINT:https://thanos-querier.seang.shop}
+    # Public IP that central monitoring connects from; shown to users who choose gRPC
+    central-egress-ip: ${CENTRAL_EGRESS_IP:}
     central-query-user: ${CENTRAL_QUERY_USER:}
     central-query-password: ${CENTRAL_QUERY_PASSWORD:}
     thanos-grpc-port: ${THANOS_GRPC_PORT:10901}

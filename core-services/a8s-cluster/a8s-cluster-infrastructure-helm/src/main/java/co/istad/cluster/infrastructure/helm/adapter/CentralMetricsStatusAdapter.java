@@ -39,47 +39,71 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build();
     private final Map<UUID, Cached> cache = new ConcurrentHashMap<>();
 
-    private record Cached(ClusterMetricsStatus status, String mode, long until) {}
+    /** @param setup mode and address, so a change shows at once */
+    private record Cached(ClusterMetricsStatus status, String setup, long until) {}
 
     @Override
     public ClusterMetricsStatus check(ClusterAggregate cluster) {
         String chosen = cluster.getSpokeMetricsMode();
         String mode = (chosen != null && !chosen.isBlank() ? chosen : properties.getSpokeMetricsMode()).trim().toLowerCase();
+        String address = "remote_write".equals(mode) || cluster.getMetricsHost() == null || cluster.getMetricsHost().isBlank()
+                ? null : cluster.getMetricsHost() + ":" + (cluster.getMetricsPort() != null ? cluster.getMetricsPort() : 30901);
+        String setup = mode + " " + address;
         long now = System.currentTimeMillis();
         Cached cached = cache.get(cluster.getId());
-        if (cached != null && cached.until() > now && cached.mode().equals(mode)) {
+        if (cached != null && cached.until() > now && cached.setup().equals(setup)) {
             return cached.status();
         }
-        ClusterMetricsStatus status = ask(cluster.getId(), mode);
+        ClusterMetricsStatus status = ask(cluster.getId(), mode, address);
         cache.values().removeIf(entry -> entry.until() <= now);
-        cache.put(cluster.getId(), new Cached(status, mode, now + CACHE_MILLIS));
+        cache.put(cluster.getId(), new Cached(status, setup, now + CACHE_MILLIS));
         return status;
     }
 
-    private ClusterMetricsStatus ask(UUID clusterId, String mode) {
+    private ClusterMetricsStatus ask(UUID clusterId, String mode, String address) {
         // Sent metrics are stored in the central Prometheus; the others are only visible through Thanos.
         boolean sent = "remote_write".equals(mode);
         try {
-            return judge(mode, lastSeen(sent ? properties.getCentralPrometheusUrl() : properties.getCentralThanosEndpoint(), clusterId));
+            Long secondsAgo = lastSeen(sent ? properties.getCentralPrometheusUrl() : properties.getCentralThanosEndpoint(), clusterId);
+            if (secondsAgo != null && secondsAgo <= STALE_AFTER_SECONDS) {
+                return new ClusterMetricsStatus(State.RECEIVING, mode, secondsAgo, address);
+            }
+            State state = sent ? State.NOT_RECEIVING
+                    : address == null ? State.NO_ADDRESS
+                    : isListed(address) ? State.NOT_RECEIVING : State.WAITING;
+            return new ClusterMetricsStatus(state, mode, secondsAgo, address);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         } catch (Exception ex) {
             log.warn("Central monitoring did not answer about cluster {}: {}", clusterId, ex.getMessage());
         }
-        return new ClusterMetricsStatus(State.UNKNOWN, mode, null);
+        // Without an address there is something the owner can do, whatever the central side says.
+        return new ClusterMetricsStatus(!sent && address == null ? State.NO_ADDRESS : State.UNKNOWN, mode, null, address);
     }
 
-    private static ClusterMetricsStatus judge(String mode, Long secondsAgo) {
-        boolean fresh = secondsAgo != null && secondsAgo <= STALE_AFTER_SECONDS;
-        return new ClusterMetricsStatus(fresh ? State.RECEIVING : State.NOT_RECEIVING, mode, secondsAgo);
+    /** Whether the central Thanos has this address in its list, working or not. */
+    private boolean isListed(String address) throws IOException, InterruptedException {
+        for (JsonNode kind : read(properties.getCentralThanosEndpoint(), "/api/v1/stores").path("data")) {
+            for (JsonNode store : kind) {
+                if (address.equalsIgnoreCase(store.path("name").asText())) return true;
+            }
+        }
+        return false;
     }
 
     /** @return seconds since the last value, or null when there was none in six hours */
     private Long lastSeen(String baseUrl, UUID clusterId) throws IOException, InterruptedException {
         String series = "timestamp(up{cluster_id=\"" + clusterId + "\"})";
         String query = "max(" + series + ") or max(max_over_time(" + series + "[6h:1m]))";
-        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseUrl.trim().replaceAll("/+$", "")
-                        + "/api/v1/query?query=" + URLEncoder.encode(query, StandardCharsets.UTF_8)))
+        JsonNode body = read(baseUrl, "/api/v1/query?query=" + URLEncoder.encode(query, StandardCharsets.UTF_8));
+        JsonNode sample = body.path("data").path("result").path(0).path("value");
+        if (!sample.has(1)) return null;
+        // Both come from the central clock, so this machine's clock does not matter.
+        return Math.max(0, Math.round(sample.get(0).asDouble() - Double.parseDouble(sample.get(1).asText())));
+    }
+
+    private JsonNode read(String baseUrl, String path) throws IOException, InterruptedException {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseUrl.trim().replaceAll("/+$", "") + path))
                 .timeout(Duration.ofSeconds(8)).header("Accept", "application/json");
         String user = properties.getCentralQueryUser();
         if (user != null && !user.isBlank()) {
@@ -94,9 +118,6 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
         if (!"success".equals(body.path("status").asText())) {
             throw new IOException(baseUrl + " could not run the query");
         }
-        JsonNode sample = body.path("data").path("result").path(0).path("value");
-        if (!sample.has(1)) return null;
-        // Both come from the central clock, so this machine's clock does not matter.
-        return Math.max(0, Math.round(sample.get(0).asDouble() - Double.parseDouble(sample.get(1).asText())));
+        return body;
     }
 }
