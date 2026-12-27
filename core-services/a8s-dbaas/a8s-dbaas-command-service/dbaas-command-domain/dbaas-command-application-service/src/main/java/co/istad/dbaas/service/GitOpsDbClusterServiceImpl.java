@@ -28,6 +28,16 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
     private final GitOpsDeploymentRegistryPort registry;
 
     @Override
+    public Optional<String> findTargetCluster(Map<String, Object> payload) {
+        Map<String, Object> platformConfig = asMap(asMap(payload.get("cluster")).get("platformConfig"));
+        return Optional.ofNullable(firstNonBlank(
+                asString(platformConfig.get("targetClusterName")),
+                asString(payload.get("targetClusterName")),
+                asString(payload.get("targetClusterId"))
+        ));
+    }
+
+    @Override
     public Map<String, Object> deployClusterDatabase(String namespace, Map<String, Object> payload) {
         String normalizedNamespace = sanitizeSlug(namespace, "default");
         Map<String, Object> clusterMap = asMap(payload.get("cluster"));
@@ -43,11 +53,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 firstNonBlank(asString(payload.get("releaseName")), rawName),
                 "db-cluster"
         );
-        String targetClusterName = requireTargetCluster(
-                asString(platformConfig.get("targetClusterName")),
-                asString(payload.get("targetClusterName")),
-                asString(payload.get("targetClusterId"))
-        );
+        String targetClusterName = requireTargetCluster(findTargetCluster(payload).orElse(null));
         requireNewDatabase(Kind.CLUSTER, targetClusterName, normalizedNamespace, releaseName);
 
         String engine = firstNonBlank(asString(databaseMap.get("engine")), "POSTGRESQL").toUpperCase(Locale.ROOT);

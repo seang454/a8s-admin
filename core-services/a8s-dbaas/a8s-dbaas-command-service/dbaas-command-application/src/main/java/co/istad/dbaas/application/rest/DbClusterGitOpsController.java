@@ -40,6 +40,12 @@ public class DbClusterGitOpsController {
                     "requiredPlan", "PREMIUM"
             ));
         }
+        // A missing cluster is reported by the deployment itself.
+        String targetCluster = gitOpsDbClusterUseCase.findTargetCluster(payload).orElse(null);
+        if (targetCluster != null && !workspaceOwnershipGuard.canUseCluster(targetCluster, authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "message", "You cannot deploy to this cluster. Choose one of your own clusters or a shared one."));
+        }
         try {
             return ResponseEntity.status(HttpStatus.CREATED)
                     .body(gitOpsDbClusterUseCase.deployClusterDatabase(namespace, payload));

@@ -12,6 +12,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -112,7 +113,7 @@ public class WorkspaceOwnershipGuard {
         return allowed;
     }
 
-    /** True when the namespace belongs to a workspace the caller owns or has joined. */
+    /** True when this is the namespace, or the id, of a workspace the caller owns or has joined. */
     public boolean canAccessNamespace(String namespace, Authentication authentication) {
         if (TenantSecurityUtils.isAdmin(authentication)) {
             return true;
@@ -137,6 +138,60 @@ public class WorkspaceOwnershipGuard {
         return allowed;
     }
 
+    /**
+     * Why the caller may not deploy, or empty when they may. Every service that can start a deployment
+     * must ask, not only the first one: they are all reachable through the gateway.
+     *
+     * @param workspace     namespace or id of the workspace deployed into
+     * @param targetCluster the chosen cluster, or blank for the platform's default
+     */
+    public Optional<String> findDeploymentRefusal(String workspace, String targetCluster, Authentication authentication) {
+        if (!canAccessNamespace(workspace, authentication)) {
+            return Optional.of("You do not have access to this workspace.");
+        }
+        if (targetCluster != null && !targetCluster.isBlank() && !canUseCluster(targetCluster, authentication)) {
+            return Optional.of("You cannot deploy to this cluster. Choose one of your own clusters or a shared one.");
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * True when the caller may deploy to the cluster: their own, or a shared one offered to their plan.
+     * This is exactly the list the cluster service shows them when they choose a cluster.
+     *
+     * @param targetCluster a cluster id, with or without the "cluster-" prefix of its agent name
+     */
+    public boolean canUseCluster(String targetCluster, Authentication authentication) {
+        if (TenantSecurityUtils.isAdmin(authentication)) {
+            return true;
+        }
+        UUID callerUserId = TenantSecurityUtils.resolveCallerUserId(authentication);
+        String tokenValue = extractBearerToken(authentication);
+        String clusterId = targetCluster == null ? "" : targetCluster.trim().toLowerCase(Locale.ROOT).replaceFirst("^cluster-", "");
+        if (clusterId.isEmpty() || callerUserId == null || tokenValue == null || tokenValue.isBlank()) {
+            return false;
+        }
+
+        String cacheKey = "cluster:" + callerUserId + ":" + clusterId;
+        CacheEntry cached = cache.get(cacheKey);
+        Instant now = Instant.now();
+        if (cached != null && now.isBefore(cached.expiresAt())) {
+            return cached.allowed();
+        }
+        boolean allowed = false;
+        for (JsonNode cluster : fetchList("/api/v1/clusters?includeManaged=true", tokenValue)) {
+            if (clusterId.equals(cluster.path("id").asText())) {
+                allowed = true;
+                break;
+            }
+        }
+        cache.put(cacheKey, new CacheEntry(
+                allowed,
+                now.plusSeconds(allowed ? ALLOW_CACHE_TTL_SECONDS : DENY_CACHE_TTL_SECONDS)
+        ));
+        return allowed;
+    }
+
     /** The namespace of one of the caller's workspaces. */
     public Optional<String> findNamespace(UUID workspaceId, Authentication authentication) {
         String tokenValue = extractBearerToken(authentication);
@@ -154,18 +209,24 @@ public class WorkspaceOwnershipGuard {
 
     private boolean callerHasNamespace(String namespace, String bearerToken) {
         for (JsonNode workspace : fetchCallerWorkspaces(bearerToken)) {
-            if (namespace.equals(workspace.path("namespace").asText())) {
+            // A workspace without a namespace deploys into one named after its id.
+            if (namespace.equals(workspace.path("namespace").asText()) || namespace.equals(workspace.path("id").asText())) {
                 return true;
             }
         }
         return false;
     }
 
-    /** Workspaces the caller owns or has joined; empty when they cannot be read. */
+    /** Workspaces the caller owns or has joined. */
     private JsonNode fetchCallerWorkspaces(String bearerToken) {
+        return fetchList("/api/v1/workspaces/me", bearerToken);
+    }
+
+    /** Empty when the list cannot be read, which callers treat as "no access". */
+    private JsonNode fetchList(String path, String bearerToken) {
         try {
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(gatewayBaseUrl + "/api/v1/workspaces/me"))
+                    .uri(URI.create(gatewayBaseUrl + path))
                     .timeout(Duration.ofSeconds(4))
                     .header("Authorization", "Bearer " + bearerToken)
                     .header("Accept", "application/json")
@@ -176,7 +237,7 @@ public class WorkspaceOwnershipGuard {
                 return objectMapper.readTree(response.body());
             }
         } catch (Exception ignored) {
-            // Treated as "no access".
+            // Falls through to the empty list.
         }
         return objectMapper.createArrayNode();
     }

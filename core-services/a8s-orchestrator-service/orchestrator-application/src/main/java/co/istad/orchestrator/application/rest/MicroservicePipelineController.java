@@ -1,5 +1,6 @@
 package co.istad.orchestrator.application.rest;
 
+import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.orchestrator.application.service.ProjectCleanupMonitor;
 import co.istad.orchestrator.domain.aggregate.DeploymentPipelineAggregate;
 import co.istad.orchestrator.domain.enums.PipelineStatus;
@@ -16,6 +17,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -37,6 +39,7 @@ public class MicroservicePipelineController {
     private final TriggerDeploymentPipelineUseCase triggerDeploymentPipelineUseCase;
     private final DeploymentPipelineRepositoryPort pipelineRepositoryPort;
     private final ProjectCleanupMonitor projectCleanupMonitor;
+    private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
 
     @Autowired(required = false)
     private JenkinsPipelinePort jenkinsPipelinePort;
@@ -85,8 +88,15 @@ public class MicroservicePipelineController {
 
     @PostMapping("/api/v1/pipelines/monolithic/deploy")
     public ResponseEntity<Map<String, Object>> deployMonolith(
-            @RequestBody MonolithDeployRequest request
+            @RequestBody MonolithDeployRequest request,
+            Authentication authentication
     ) {
+        Optional<ResponseEntity<Map<String, Object>>> refusal =
+                refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
+        if (refusal.isPresent()) {
+            return refusal.get();
+        }
+
         UUID resolvedProjectId = request.projectId() != null ? request.projectId() : UUID.randomUUID();
         UUID resolvedClusterId = request.clusterId();
         if (resolvedClusterId == null) {
@@ -185,13 +195,21 @@ public class MicroservicePipelineController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Invalid internal webhook key."));
         }
-        return deployMicroservices(request);
+        // Git pushes carry no user; the internal key above stands in for the check.
+        return startMicroservicesDeploy(request);
     }
 
     @PostMapping("/api/v1/pipelines/microservices/destroy")
     public ResponseEntity<Map<String, Object>> destroyMicroservices(
-            @RequestBody MicroservicesDeployRequest request
+            @RequestBody MicroservicesDeployRequest request,
+            Authentication authentication
     ) {
+        Optional<ResponseEntity<Map<String, Object>>> refusal =
+                refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
+        if (refusal.isPresent()) {
+            return refusal.get();
+        }
+
         String resolvedTargetCluster = resolveDeployedCluster(request.targetCluster(), request.clusterId(), request.projectId());
 
         String servicesJson = (request.servicesJson() != null && !request.servicesJson().isBlank() && !"[]".equals(request.servicesJson().trim()))
@@ -218,8 +236,15 @@ public class MicroservicePipelineController {
 
     @PostMapping("/api/v1/pipelines/monolithic/destroy")
     public ResponseEntity<Map<String, Object>> destroyMonolith(
-            @RequestBody MonolithDeployRequest request
+            @RequestBody MonolithDeployRequest request,
+            Authentication authentication
     ) {
+        Optional<ResponseEntity<Map<String, Object>>> refusal =
+                refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
+        if (refusal.isPresent()) {
+            return refusal.get();
+        }
+
         String resolvedTargetCluster = resolveDeployedCluster(request.targetCluster(), request.clusterId(), request.projectId());
         return startCleanup(request.projectId(), request.userId(), request.projectName(), resolvedTargetCluster,
                 () -> jenkinsPipelinePort.triggerMonolithDelete(
@@ -231,6 +256,17 @@ public class MicroservicePipelineController {
                                 resolvedTargetCluster
                         )
                 ));
+    }
+
+    /** This API is reachable through the gateway, so it cannot rely on the workspace service's own checks. */
+    private Optional<ResponseEntity<Map<String, Object>>> refuse(
+            String workspace, String targetCluster, UUID clusterId, Authentication authentication
+    ) {
+        String requested = targetCluster != null && !targetCluster.isBlank()
+                ? targetCluster
+                : (clusterId != null ? clusterId.toString() : null);
+        return workspaceOwnershipGuard.findDeploymentRefusal(workspace, requested, authentication)
+                .map(reason -> ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", reason)));
     }
 
     /** Falls back to the cluster of the project's most recent deployment. */
@@ -294,8 +330,18 @@ public class MicroservicePipelineController {
 
     @PostMapping("/api/v1/pipelines/microservices/deploy")
     public ResponseEntity<Map<String, Object>> deployMicroservices(
-            @RequestBody MicroservicesDeployRequest request
+            @RequestBody MicroservicesDeployRequest request,
+            Authentication authentication
     ) {
+        Optional<ResponseEntity<Map<String, Object>>> refusal =
+                refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
+        if (refusal.isPresent()) {
+            return refusal.get();
+        }
+        return startMicroservicesDeploy(request);
+    }
+
+    private ResponseEntity<Map<String, Object>> startMicroservicesDeploy(MicroservicesDeployRequest request) {
         UUID resolvedProjectId = request.projectId() != null ? request.projectId() : UUID.randomUUID();
         UUID resolvedClusterId = request.clusterId();
         if (resolvedClusterId == null) {

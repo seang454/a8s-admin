@@ -67,6 +67,10 @@ public class DatabaseDeploymentController {
                 ? request.targetClusterName().trim()
                 : (StringUtils.hasText(request.targetClusterId()) ? request.targetClusterId().trim() : "");
         boolean useGitOps = gitOpsDbClusterUseCase != null && StringUtils.hasText(targetCluster);
+        if (useGitOps && !workspaceOwnershipGuard.canUseCluster(targetCluster, authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "message", "You cannot deploy to this cluster. Choose one of your own clusters or a shared one."));
+        }
         if (StringUtils.hasText(request.workspaceNamespace())
                 && !workspaceOwnershipGuard.canAccessNamespace(request.workspaceNamespace().trim(), authentication)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(

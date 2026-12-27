@@ -2,6 +2,7 @@ package co.istad.workspace.application.rest;
 
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
+import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
 import co.istad.workspace.domain.enums.SubscriptionTier;
@@ -35,6 +36,7 @@ public class MonolithDeployController {
     private final CreateWorkspaceUseCase createWorkspaceUseCase;
     private final UpdateProjectStatusUseCase updateProjectStatusUseCase;
     private final PlanEntitlementGuard planEntitlementGuard;
+    private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final ObjectMapper objectMapper;
     private final RestTemplate restTemplate = new RestTemplate();
 
@@ -83,6 +85,16 @@ public class MonolithDeployController {
                 : "monolith-app";
 
         WorkspaceAggregate workspace = resolveOrCreateWorkspace(request.workspaceId(), ownerUserUuid, authentication);
+
+        // Checked before anything is created, so a refused deployment leaves nothing behind.
+        String workspaceName = StringUtils.hasText(workspace.getNamespace())
+                ? workspace.getNamespace().trim()
+                : workspace.getId().toString();
+        Optional<String> refusal = workspaceOwnershipGuard.findDeploymentRefusal(
+                workspaceName, request.targetClusterId(), authentication);
+        if (refusal.isPresent()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", refusal.get()));
+        }
 
         int maxProjects = planEntitlementGuard.getLimit(authentication, "maxProjects", 10);
         if (maxProjects > 0) {

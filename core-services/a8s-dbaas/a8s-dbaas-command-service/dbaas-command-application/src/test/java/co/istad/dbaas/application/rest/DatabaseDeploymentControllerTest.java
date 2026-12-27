@@ -44,6 +44,7 @@ class DatabaseDeploymentControllerTest {
         ReflectionTestUtils.setField(controller, "gitOpsDbClusterUseCase", gitOps);
         when(ownership.canAccessWorkspace(workspaceId, user)).thenReturn(true);
         when(ownership.canAccessNamespace("ws-mine", user)).thenReturn(true);
+        when(ownership.canUseCluster("cluster-1", user)).thenReturn(true);
         when(plan.hasFeature(eq(user), any())).thenReturn(true);
         DatabaseDeploymentAggregate database = DatabaseDeploymentAggregate.builder()
                 .id(id).workspaceId(workspaceId).name("shop").engine(DatabaseEngine.MYSQL).build();
@@ -78,6 +79,19 @@ class DatabaseDeploymentControllerTest {
     void nobodyCanDeployIntoSomeoneElsesNamespace() {
         assertEquals(403, deployTo("ws-theirs"));
         verifyNoInteractions(deployments, gitOps);
+    }
+
+    @Test
+    void nobodyCanDeployToSomeoneElsesCluster() {
+        when(ownership.canUseCluster("cluster-1", user)).thenReturn(false);
+        assertEquals(403, deployTo("ws-mine"));
+
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership);
+        when(gitOps.findTargetCluster(any())).thenReturn(Optional.of("cluster-1"));
+        assertEquals(403, clusters.deployClusterDatabase("ws-mine", Map.of(), user).getStatusCode().value());
+
+        verifyNoInteractions(deployments);
+        verify(gitOps, never()).deployClusterDatabase(any(), any());
     }
 
     @Test

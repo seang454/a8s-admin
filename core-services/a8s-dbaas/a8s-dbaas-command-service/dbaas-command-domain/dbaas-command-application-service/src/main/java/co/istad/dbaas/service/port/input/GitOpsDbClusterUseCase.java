@@ -9,6 +9,9 @@ import java.util.Optional;
  */
 public interface GitOpsDbClusterUseCase {
 
+    /** The cluster a cluster-database payload asks for, read the same way as when deploying it. */
+    Optional<String> findTargetCluster(Map<String, Object> payload);
+
     Map<String, Object> deployClusterDatabase(String namespace, Map<String, Object> payload);
 
     Map<String, Object> deploySingleDatabase(String namespace, Map<String, Object> payload);

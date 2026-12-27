@@ -75,7 +75,7 @@ class ProjectDeleteCleanupTest {
                 "http://127.0.0.1:" + orchestrator.getAddress().getPort());
         projects = new ProjectCommandController(null, deleteProject, cleanup, null, getProject, null, null);
         ReflectionTestUtils.setField(projects, "securityScannerServiceUrl", "http://127.0.0.1:1");
-        microservices = new MicroserviceCanvasController(null, deleteProject, cleanup, getProject, getWorkspace, null, null, null);
+        microservices = new MicroserviceCanvasController(null, deleteProject, cleanup, null, getProject, getWorkspace, null, null, null);
     }
 
     @AfterEach

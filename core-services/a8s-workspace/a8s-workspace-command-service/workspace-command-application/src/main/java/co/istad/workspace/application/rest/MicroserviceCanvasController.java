@@ -2,6 +2,7 @@ package co.istad.workspace.application.rest;
 
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
+import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.workspace.application.service.ProjectCleanupService;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
@@ -31,6 +32,7 @@ public class MicroserviceCanvasController {
     private final CreateProjectUseCase createProjectUseCase;
     private final DeleteProjectUseCase deleteProjectUseCase;
     private final ProjectCleanupService projectCleanupService;
+    private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final GetProjectUseCase getProjectUseCase;
     private final GetWorkspaceUseCase getWorkspaceUseCase;
     private final ProjectRepositoryPort projectRepositoryPort;
@@ -119,6 +121,12 @@ public class MicroserviceCanvasController {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
                     "message", "Workspace not found. Complete onboarding first."
             ));
+        }
+
+        // Checked before anything is created, so a refused deployment leaves nothing behind.
+        Optional<String> refusal = findDeploymentRefusal(workspace, request.targetClusterId(), authentication);
+        if (refusal.isPresent()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", refusal.get()));
         }
 
         CanvasServiceItem primaryService = request.services().stream()
@@ -554,6 +562,11 @@ public class MicroserviceCanvasController {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "Workspace not found."));
         }
 
+        Optional<String> refusal = findDeploymentRefusal(workspace, request.targetClusterId(), authentication);
+        if (refusal.isPresent()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", refusal.get()));
+        }
+
         persistServicesConfig(project, request.services());
         return triggerOrchestratorDeploy(project, workspace, project.getUserUuid(), request, authHeader, HttpStatus.OK);
     }
@@ -604,6 +617,10 @@ public class MicroserviceCanvasController {
                 services
         );
 
+        Optional<String> refusal = findDeploymentRefusal(workspace, redeployRequest.targetClusterId(), authentication);
+        if (refusal.isPresent()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", refusal.get()));
+        }
         return triggerOrchestratorDeploy(project, workspace, project.getUserUuid(), redeployRequest, authHeader, HttpStatus.OK);
     }
 
@@ -691,6 +708,13 @@ public class MicroserviceCanvasController {
         deleteProjectUseCase.deleteProject(id);
 
         return ResponseEntity.noContent().build();
+    }
+
+    private Optional<String> findDeploymentRefusal(WorkspaceAggregate workspace, String targetCluster, Authentication authentication) {
+        String workspaceName = StringUtils.hasText(workspace.getNamespace())
+                ? workspace.getNamespace()
+                : workspace.getId().toString();
+        return workspaceOwnershipGuard.findDeploymentRefusal(workspaceName, targetCluster, authentication);
     }
 
     @SuppressWarnings("unchecked")
