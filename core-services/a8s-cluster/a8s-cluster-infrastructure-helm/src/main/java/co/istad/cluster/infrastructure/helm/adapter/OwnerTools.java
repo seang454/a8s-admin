@@ -8,7 +8,6 @@ import io.fabric8.kubernetes.client.KubernetesClient;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Finds the tools a cluster's owner already runs. It looks at the images that are really in use, in every
@@ -42,8 +41,6 @@ final class OwnerTools {
             "k8ssandra-operator", CASSANDRA,
             "argocd", ARGOCD);
 
-    private static final Set<Integer> WEB = Set.of(80, 443);
-
     private OwnerTools() {}
 
     /** @return tool to "namespace/name" of the owner's own copy; throws when the cluster cannot be read */
@@ -75,9 +72,14 @@ final class OwnerTools {
             });
             boolean onHost = Boolean.TRUE.equals(pod.getHostNetwork());
             boolean web = container.getPorts() != null && container.getPorts().stream().anyMatch(port ->
-                    WEB.contains(port.getHostPort()) || (onHost && WEB.contains(port.getContainerPort())));
+                    isWebPort(port.getHostPort()) || (onHost && isWebPort(port.getContainerPort())));
             if (web) found.putIfAbsent(WEB_PORTS, where);
         }
+    }
+
+    /** Most ports are not reserved on the server, and then this is null. */
+    private static boolean isWebPort(Integer port) {
+        return port != null && (port == 80 || port == 443);
     }
 
     /** "ghcr.io/org/name:1.2@sha256:..." to "name" */

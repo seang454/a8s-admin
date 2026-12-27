@@ -42,7 +42,12 @@ class OwnerToolsTest {
         workload("Deployment", "argocd", "argocd-server", "kubectl-client-side-apply", "quay.io/argoproj/argocd:v2.14.0", "");
         workload("Deployment", "argocd", "argocd-repo-server", "kubectl-client-side-apply", "quay.io/argoproj/argocd:v2.14.0", "");
         workload("Deployment", "kube-system", "metrics-server", "kubectl-client-side-apply", "registry.k8s.io/metrics-server/metrics-server:v0.7.2", "");
-        workload("Deployment", "weather", "cambodia-weather-backend", "kubectl-client-side-apply", "weather:1", "");
+        workload("Deployment", "weather", "cambodia-weather-backend", "kubectl-client-side-apply", "weather:1",
+                ",\"ports\":[{\"containerPort\":8080}]");
+        workload("StatefulSet", "weather", "cambodia-weather-postgres", "kubectl-client-side-apply", "postgres:16", "");
+        k8s.add("/apis/apps/v1/namespaces/kube-system/daemonsets/calico-node", "DaemonSet", "kubectl-client-side-apply",
+                "{\"spec\":{\"template\":{\"spec\":{\"hostNetwork\":true,\"containers\":[{\"name\":\"c\",\"ports\":[{\"name\":\"x\"}]}]}}}}");
+        k8s.add("/apis/apps/v1/namespaces/weather/deployments/empty", "Deployment", "kubectl-client-side-apply", null);
         k8s.crd("applications", "argoproj.io", "Application", "kubectl-client-side-apply");
         k8s.crd("certificates", "cert-manager.io", "Certificate", "helm");
         k8s.add("/apis/networking.k8s.io/v1/ingressclasses/traefik", "IngressClass", "helm", null);

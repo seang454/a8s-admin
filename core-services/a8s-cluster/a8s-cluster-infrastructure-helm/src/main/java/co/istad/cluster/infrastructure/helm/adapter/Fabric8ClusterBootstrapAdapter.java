@@ -336,9 +336,12 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
             return new ClusterCompatibilityReport(canProceed, status, results, recommendation);
         } catch (Exception ex) {
-            log.error("Error inspecting cluster compatibility: {}", ex.getMessage());
-            results.add(new ComponentInspectionResult("API Connectivity", ComponentState.CONFLICT, "Unknown", "Valid K8s API", "Failed to connect: " + ex.getMessage()));
-            return new ClusterCompatibilityReport(false, "CONFLICT_PAUSED", results, "Cannot reach Kubernetes API server.");
+            log.error("Error inspecting cluster compatibility: {}", ex.getMessage(), ex);
+            boolean noAnswer = ex instanceof io.fabric8.kubernetes.client.KubernetesClientException || ex instanceof IllegalStateException;
+            results.add(new ComponentInspectionResult(noAnswer ? "API Connectivity" : "Cluster check", ComponentState.CONFLICT, "Unknown", "Valid K8s API",
+                    (noAnswer ? "The cluster did not answer: " : "A8S failed while checking, which is a fault in A8S and not in the cluster: ") + ex.getMessage()));
+            return new ClusterCompatibilityReport(false, "CONFLICT_PAUSED", results,
+                    "The cluster could not be checked, so nothing was installed.");
         }
     }
 
