@@ -7,11 +7,14 @@ import co.istad.cluster.infrastructure.helm.config.ArgoCdProperties;
 import co.istad.cluster.infrastructure.helm.config.PlatformTelemetryProperties;
 import co.istad.cluster.service.dto.ArgoCdAgentStatusInfo;
 import co.istad.cluster.service.dto.ArgoCdPortForwardInfo;
+import co.istad.cluster.service.dto.ClusterCleanupResult;
 import co.istad.cluster.service.dto.ClusterCompatibilityReport;
 import co.istad.cluster.service.dto.ClusterCompatibilityReport.ComponentInspectionResult;
 import co.istad.cluster.service.dto.ClusterCompatibilityReport.ComponentState;
 import co.istad.cluster.service.dto.ClusterPreflightReport;
+import co.istad.cluster.service.dto.ClusterRemovalPlan;
 import co.istad.cluster.service.dto.LonghornPortForwardInfo;
+import co.istad.cluster.service.exception.ClusterRemovalBlockedException;
 import co.istad.cluster.service.port.output.ClusterBootstrapPort;
 import io.fabric8.kubernetes.api.model.*;
 import io.fabric8.kubernetes.api.model.apps.DaemonSet;
@@ -67,6 +70,8 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
     private final Map<UUID, AutoCloseable> activeLonghornHandles = new ConcurrentHashMap<>();
     private final Map<UUID, LonghornPortForwardInfo> activeLonghornInfos = new ConcurrentHashMap<>();
     private final Set<UUID> cancelledBootstraps = ConcurrentHashMap.newKeySet();
+    private final ClusterToolCleaner toolCleaner =
+            new ClusterToolCleaner(java.time.Duration.ofMinutes(3), java.time.Duration.ofMillis(2500));
 
     @org.springframework.beans.factory.annotation.Value("${a8s.registry.url:${HARBOR_REGISTRY_URL:harbor-production.seang.shop}}")
     private String registryUrl;
@@ -326,6 +331,13 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         }
         try (KubernetesClient client = getClient(cluster)) {
             if (isBootstrapCancelled(cluster.getId())) return false;
+            // Before anything is installed: note what the user already had, so removal leaves it alone
+            try {
+                toolCleaner.recordBeforeInstall(client);
+            } catch (Exception ex) {
+                log.warn("Could not record the tools already on cluster '{}': {}", cluster.getName(), ex.getMessage());
+            }
+
             // Step 3: Ensure core platform namespaces exist
             ensureNamespace(client, "databases");
             ensureNamespace(client, "cnpg-system");
@@ -363,119 +375,63 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
     }
 
     @Override
-    public void teardownBootstrappedResources(ClusterAggregate cluster) {
-        teardownBootstrappedResources(cluster, null);
+    public ClusterRemovalPlan planRemoval(ClusterAggregate cluster) {
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        if (!hasKubeconfig && !agentProxyPort.isAgentConnected(cluster.getId())) {
+            return ClusterRemovalPlan.unreachable("The A8S agent on this cluster is offline, so A8S cannot remove its tools.");
+        }
+        try (KubernetesClient client = getClient(cluster)) {
+            return toolCleaner.plan(client, cluster);
+        } catch (Exception ex) {
+            log.warn("Could not check cluster '{}' before removal: {}", cluster.getName(), ex.getMessage());
+            return ClusterRemovalPlan.unreachable("A8S could not read this cluster, so it cannot remove its tools safely.");
+        }
     }
 
     @Override
-    public void teardownBootstrappedResources(ClusterAggregate cluster, java.util.function.Consumer<String> logConsumer) {
-        java.util.function.Consumer<String> emit = msg -> {
-            if (logConsumer != null && msg != null) {
-                logConsumer.accept(msg);
-            }
-        };
-        log.info("Tearing down all bootstrapped platform resources on cluster '{}'", cluster.getName());
-        emit.accept("[2/3] Deleting platform namespaces (databases, cnpg-system, monitoring, cert-manager, storage, Argo CD)...");
+    public ClusterCleanupResult removeInstalledTools(
+            ClusterAggregate cluster,
+            Set<String> confirmedTools,
+            java.util.function.Consumer<String> logConsumer
+    ) {
         stopLonghornPortForward(cluster.getId());
         stopArgoCdPortForward(cluster.getId());
         try (KubernetesClient client = getClient(cluster)) {
-            // 1. Delete workload & operator namespaces first
-            for (String ns : List.of("databases", "cnpg-system", "monitoring", "cert-manager")) {
-                try {
-                    if (client.namespaces().withName(ns).get() != null) {
-                        client.namespaces().withName(ns).delete();
-                        log.info("Deleted namespace '{}' on cluster '{}'", ns, cluster.getName());
-                    }
-                } catch (Exception ignored) {}
-            }
-
-            // 2. Tear down storage provider resources (Longhorn or Local Path Storage)
-            teardownStorage(client, cluster);
-
-            // 2b. Clean up argocd-agent (and argocd namespace ONLY if installed by a8s-platform)
-            teardownArgoCd(client, cluster);
-
-            // 2c. Wait for workload/operator/storage namespaces to finish terminating while a8s-agent is still connected
-            emit.accept("Waiting for platform namespaces to finish terminating...");
-            waitForNamespacesDeleted(client, cluster.getName(),
-                    List.of("databases", "cnpg-system", "monitoring", "cert-manager", "longhorn-system", "local-path-storage"),
-                    45_000L);
-
-            // 3. Delete Cluster-scoped IngressClass
-            try { client.network().v1().ingressClasses().withName("traefik").delete(); } catch (Exception ignored) {}
-
-            // 3. Delete operator & monitoring ClusterRoleBindings (keep agent RBAC until the end!)
-            for (String crb : List.of("traefik-ingress-controller", "cnpg-manager", "percona-server-mongodb-operator",
-                    "percona-xtradb-cluster-operator", "redis-operator", "k8ssandra-operator", "cass-operator",
-                    "cert-manager", "kube-state-metrics", "a8s-prometheus")) {
-                try { client.rbac().clusterRoleBindings().withName(crb).delete(); } catch (Exception ex) { log.debug("Skip delete CRB '{}': {}", crb, ex.getMessage()); }
-            }
-
-            // 4. Delete operator & monitoring ClusterRoles
-            for (String cr : List.of("traefik-ingress-controller", "cnpg-manager", "percona-server-mongodb-operator",
-                    "percona-xtradb-cluster-operator", "redis-operator", "k8ssandra-operator", "cass-operator",
-                    "cert-manager", "kube-state-metrics", "a8s-prometheus")) {
-                try { client.rbac().clusterRoles().withName(cr).delete(); } catch (Exception ex) { log.debug("Skip delete CR '{}': {}", cr, ex.getMessage()); }
-            }
-
-            // 5. Delete CNPG WebhookConfigurations
-            try { client.admissionRegistration().v1().mutatingWebhookConfigurations().withName("cnpg-mutating-webhook-configuration").delete(); } catch (Exception ignored) {}
-            try { client.admissionRegistration().v1().validatingWebhookConfigurations().withName("cnpg-validating-webhook-configuration").delete(); } catch (Exception ignored) {}
-
-            // 6. Note: CustomResourceDefinitions (CRDs) are retained cluster-wide across teardowns
-            // to avoid kube-apiserver discovery cache invalidation thrashes and prevent data loss.
-
-            // 7. Delete a8s-system namespace BEFORE revoking agent RBAC so the agent retains permission to delete its own namespace
-            emit.accept("[3/3] Deleting a8s-system (a8s-agent) and revoking agent RBAC...");
-            try {
-                if (client.namespaces().withName("a8s-system").get() != null) {
-                    client.namespaces().withName("a8s-system").delete();
-                    log.info("Deleted namespace 'a8s-system' on cluster '{}'", cluster.getName());
-                }
-            } catch (Exception ex) {
-                log.warn("Failed deleting namespace 'a8s-system' on cluster '{}': {}", cluster.getName(), ex.getMessage());
-            }
-
-            // 8. Finally revoke agent RBAC (after a8s-system deletion is issued)
-            for (String crb : List.of("a8s-agent-rolebinding", "a8s-agent-cluster-admin")) {
-                try { client.rbac().clusterRoleBindings().withName(crb).delete(); } catch (Exception ignored) {}
-            }
-            try { client.rbac().clusterRoles().withName("a8s-agent-role").delete(); } catch (Exception ignored) {}
-
-            log.info("Complete teardown of cluster '{}' finished successfully.", cluster.getName());
+            return toolCleaner.clean(client, cluster, confirmedTools,
+                    (release, namespace, timeout) -> uninstallHelmRelease(cluster, release, namespace, timeout),
+                    () -> {
+                        boolean usedHub = cluster.getArgocdAgentStatus() != null
+                                && !"NOT_CONNECTED".equalsIgnoreCase(cluster.getArgocdAgentStatus());
+                        return disconnectFromHub(cluster) || !usedHub ? null : "its entry in the central Argo CD";
+                    },
+                    logConsumer);
+        } catch (ClusterRemovalBlockedException ex) {
+            throw ex;
         } catch (Exception ex) {
-            log.warn("Failed to tear down resources on cluster '{}': {}", cluster.getName(), ex.getMessage());
+            log.warn("Removing the tools on cluster '{}' failed: {}", cluster.getName(), ex.getMessage());
+            return new ClusterCleanupResult(List.of(String.valueOf(ex.getMessage())), List.of());
         } finally {
-            if (cluster.getId() != null) {
-                cancelledBootstraps.remove(cluster.getId());
-            }
+            cancelledBootstraps.remove(cluster.getId());
         }
     }
 
-    private void waitForNamespacesDeleted(KubernetesClient client, String clusterName, List<String> namespaces, long timeoutMs) {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            List<String> remaining = new ArrayList<>();
-            for (String ns : namespaces) {
-                try {
-                    if (client.namespaces().withName(ns).get() != null) {
-                        remaining.add(ns);
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-            if (remaining.isEmpty()) {
-                log.info("All platform namespaces terminated cleanly on cluster '{}'.", clusterName);
-                return;
-            }
-            try {
-                Thread.sleep(2500L);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                return;
-            }
+    @Override
+    public boolean disconnectFromHub(ClusterAggregate cluster) {
+        return deleteHubNamespace(cluster);
+    }
+
+    private void uninstallHelmRelease(ClusterAggregate cluster, String release, String namespace, String timeout) throws Exception {
+        boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
+        if (!hasKubeconfig) {
+            AgentProxyPort.HelmCommandResult result = agentProxyPort.executeHelmCommand(
+                    cluster.getId(), "UNINSTALL", release, namespace, null, null, null, null, timeout);
+            if (!result.success()) throw new IllegalStateException(result.output());
+            return;
         }
-        log.warn("Timed out waiting for some namespaces to finish terminating on cluster '{}' before removing a8s-agent.", clusterName);
+        try (HelmKubeconfigContext helmCtx = prepareHelmKubeconfig(cluster, "a8s-kubeconfig-teardown-")) {
+            runHelmCommand(List.of("helm", "uninstall", release, "--namespace", namespace, "--wait", "--timeout", timeout),
+                    helmCtx.kubeconfigArgs(), null);
+        }
     }
 
     /**
@@ -1824,6 +1780,9 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             Files.writeString(kubeconfigFile, proxyKubeconfig);
             kubeconfigFile.toFile().deleteOnExit();
             log.info("Started temporary local Helm-to-Agent proxy on 127.0.0.1:{} for cluster '{}'", proxyPort, cluster.getName());
+        } else {
+            // Without --kubeconfig, Helm would use this machine's own Kubernetes connection.
+            throw new IllegalStateException("A8S has no connection to cluster '" + cluster.getName() + "': its agent is offline.");
         }
 
         List<String> args = kubeconfigFile != null
@@ -1978,165 +1937,6 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             log.info("Successfully deployed local-path-provisioner.");
         } catch (Exception ex) {
             log.warn("Failed to deploy local-path-provisioner (non-fatal, may already exist on K3s): {}", ex.getMessage());
-        }
-    }
-
-    /**
-     * Tears down storage resources provisioned for the cluster based on its StorageProvider.
-     */
-    private void teardownStorage(KubernetesClient client, ClusterAggregate cluster) {
-        StorageProvider sp = cluster.getStorageProvider() != null
-                ? cluster.getStorageProvider()
-                : StorageProvider.LOCAL_STORAGE;
-
-        if (sp == StorageProvider.LONGHORN || client.namespaces().withName("longhorn-system").get() != null) {
-            log.info("Tearing down Longhorn storage resources on cluster '{}'...", cluster.getName());
-
-            // Step 1: Set Longhorn deleting-confirmation-flag=true so Longhorn allows uninstall
-            try {
-                var setting = client.genericKubernetesResources("longhorn.io/v1beta2", "Setting")
-                        .inNamespace("longhorn-system")
-                        .withName("deleting-confirmation-flag")
-                        .get();
-                if (setting != null) {
-                    setting.getAdditionalProperties().put("value", "true");
-                    setting.getMetadata().setManagedFields(null);
-                    setting.getMetadata().setResourceVersion(null);
-                    client.genericKubernetesResources("longhorn.io/v1beta2", "Setting")
-                            .inNamespace("longhorn-system")
-                            .resource(setting)
-                            .forceConflicts()
-                            .serverSideApply();
-                    log.info("Set Longhorn deleting-confirmation-flag=true on cluster '{}'.", cluster.getName());
-                }
-            } catch (Exception ex) {
-                log.warn("Failed setting Longhorn deleting-confirmation-flag on cluster '{}': {}", cluster.getName(), ex.getMessage());
-            }
-
-            // Step 2: Try helm uninstall first (in-cluster via a8s-agent if in agent mode, or local helm CLI)
-            boolean helmUninstalled = false;
-            boolean useAgentHelm = (cluster.getKubeconfigEncrypted() == null || cluster.getKubeconfigEncrypted().isBlank())
-                    && cluster.getId() != null
-                    && agentProxyPort.isAgentConnected(cluster.getId());
-
-            if (useAgentHelm) {
-                AgentProxyPort.HelmCommandResult result = agentProxyPort.executeHelmCommand(
-                        cluster.getId(), "UNINSTALL", "longhorn", "longhorn-system", null, null, null, null, "5m"
-                );
-                if (result.success()) {
-                    helmUninstalled = true;
-                    log.info("Longhorn Helm release uninstalled via a8s-agent on cluster '{}'.", cluster.getName());
-                } else {
-                    log.warn("agent helm uninstall longhorn failed (may not have been installed via Helm): {}", result.output());
-                }
-            } else {
-                try (HelmKubeconfigContext helmCtx = prepareHelmKubeconfig(cluster, "a8s-kubeconfig-teardown-")) {
-                    runHelmCommand(
-                            List.of("helm", "uninstall", "longhorn", "--namespace", "longhorn-system", "--wait", "--timeout", "5m"),
-                            helmCtx.kubeconfigArgs(),
-                            null
-                    );
-                    helmUninstalled = true;
-                    log.info("Longhorn Helm release uninstalled on cluster '{}'.", cluster.getName());
-                } catch (Exception ex) {
-                    log.warn("helm uninstall longhorn failed (may not have been installed via Helm): {}", ex.getMessage());
-                }
-            }
-
-            // Step 3: Remove stale Longhorn admission webhooks first so they cannot block finalizer cleanup
-            try { client.admissionRegistration().v1().mutatingWebhookConfigurations().withName("longhorn-webhook-mutator").delete(); } catch (Exception ignored) {}
-            try { client.admissionRegistration().v1().validatingWebhookConfigurations().withName("longhorn-webhook-validator").delete(); } catch (Exception ignored) {}
-
-            // Step 4: If helm uninstall failed (or left CRs behind), strip finalizers on Longhorn CRs so namespace won't hang in Terminating
-            if (!helmUninstalled) {
-                stripLonghornFinalizers(client);
-            }
-
-            // Step 5: Force-clean any remaining resources (belt-and-suspenders)
-            try { client.storage().v1().storageClasses().withName("longhorn").delete(); } catch (Exception ignored) {}
-            try { client.storage().v1().storageClasses().withName("longhorn-static").delete(); } catch (Exception ignored) {}
-            try { client.storage().v1().csiDrivers().withName("driver.longhorn.io").delete(); } catch (Exception ignored) {}
-            try {
-                if (client.namespaces().withName("longhorn-system").get() != null) {
-                    client.namespaces().withName("longhorn-system").delete();
-                    log.info("Deleted namespace 'longhorn-system' on cluster '{}'", cluster.getName());
-                }
-            } catch (Exception ex) {
-                log.warn("Failed deleting namespace 'longhorn-system': {}", ex.getMessage());
-            }
-            for (String crb : List.of("longhorn-bind", "longhorn-support-bundle")) {
-                try { client.rbac().clusterRoleBindings().withName(crb).delete(); } catch (Exception ignored) {}
-            }
-            for (String cr : List.of("longhorn-role")) {
-                try { client.rbac().clusterRoles().withName(cr).delete(); } catch (Exception ignored) {}
-            }
-        }
-
-        // Always clean up our fallback local-path StorageClass and local-path-storage namespace if present
-        try { client.storage().v1().storageClasses().withName("a8s-local-storage").delete(); } catch (Exception ignored) {}
-        if (sp == StorageProvider.LOCAL_STORAGE) {
-            try {
-                if (client.namespaces().withName("local-path-storage").get() != null) {
-                    client.namespaces().withName("local-path-storage").delete();
-                    log.info("Deleted namespace 'local-path-storage' on cluster '{}'", cluster.getName());
-                }
-            } catch (Exception ignored) {}
-            try { client.storage().v1().storageClasses().withName("local-path").delete(); } catch (Exception ignored) {}
-            try { client.rbac().clusterRoleBindings().withName("local-path-provisioner-bind").delete(); } catch (Exception ignored) {}
-            try { client.rbac().clusterRoles().withName("local-path-provisioner-role").delete(); } catch (Exception ignored) {}
-        }
-    }
-
-    /**
-     * Strips finalizers from any leftover namespaced Longhorn CRs in 'longhorn-system'
-     * so deleting the namespace does not hang in Terminating state.
-     */
-    private void stripLonghornFinalizers(KubernetesClient client) {
-        try {
-            List<CustomResourceDefinition> crds = client.apiextensions().v1().customResourceDefinitions().list().getItems();
-            for (CustomResourceDefinition crd : crds) {
-                if (crd.getSpec() == null || !"longhorn.io".equals(crd.getSpec().getGroup())) {
-                    continue;
-                }
-                if (!"Namespaced".equals(crd.getSpec().getScope()) || crd.getSpec().getNames() == null) {
-                    continue;
-                }
-                String kind = crd.getSpec().getNames().getKind();
-                var versions = crd.getSpec().getVersions();
-                if (kind == null || versions == null || versions.isEmpty()) {
-                    continue;
-                }
-                String version = versions.stream()
-                        .filter(v -> Boolean.TRUE.equals(v.getStorage()))
-                        .map(v -> v.getName())
-                        .findFirst()
-                        .orElse(versions.get(0).getName());
-                String apiVersion = "longhorn.io/" + version;
-
-                try {
-                    var list = client.genericKubernetesResources(apiVersion, kind)
-                            .inNamespace("longhorn-system")
-                            .list();
-                    if (list == null || list.getItems() == null) {
-                        continue;
-                    }
-                    for (GenericKubernetesResource item : list.getItems()) {
-                        if (item.getMetadata() != null
-                                && item.getMetadata().getFinalizers() != null
-                                && !item.getMetadata().getFinalizers().isEmpty()) {
-                            item.getMetadata().setFinalizers(Collections.emptyList());
-                            client.genericKubernetesResources(apiVersion, kind)
-                                    .inNamespace("longhorn-system")
-                                    .resource(item)
-                                    .update();
-                        }
-                    }
-                } catch (Exception ex) {
-                    log.debug("Skip stripping finalizers for {}/{}: {}", apiVersion, kind, ex.getMessage());
-                }
-            }
-        } catch (Exception ex) {
-            log.warn("Failed stripping Longhorn CR finalizers: {}", ex.getMessage());
         }
     }
 
@@ -2794,8 +2594,8 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .build();
         }
 
-        // 3. Fallback: local in-cluster (for dev/test only)
-        return new KubernetesClientBuilder().build();
+        // Never fall back to this machine's own Kubernetes connection: it may be a different cluster.
+        throw new IllegalStateException("A8S has no connection to cluster '" + cluster.getName() + "': its agent is offline.");
     }
 
     private long parseCpuToMillis(Quantity quantity) {
@@ -3308,21 +3108,6 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         }
     }
 
-    private void teardownArgoCd(KubernetesClient client, ClusterAggregate cluster) {
-        try {
-            removeArgoCdAgentResources(client);
-            deleteHubNamespace(cluster);
-            Namespace ns = client.namespaces().withName("argocd").get();
-            if (ns != null && ns.getMetadata() != null && ns.getMetadata().getLabels() != null
-                    && "true".equalsIgnoreCase(ns.getMetadata().getLabels().get("a8s.istad.co/installed-argocd"))) {
-                client.namespaces().withName("argocd").delete();
-                log.info("Deleted a8s-managed namespace 'argocd' on cluster '{}'.", cluster.getName());
-            }
-        } catch (Exception ex) {
-            log.warn("Failed tearing down Argo CD resources on cluster '{}': {}", cluster.getName(), ex.getMessage());
-        }
-    }
-
     /**
      * Stage 2: Deploys argocd-agent (spoke) into namespace 'argocd' so the private cluster
      * dials outbound over gRPC (:443) to the central Argo CD Principal hub.
@@ -3758,9 +3543,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         return new KubernetesClientBuilder().build();
     }
 
-    private void deleteHubNamespace(ClusterAggregate cluster) {
+    /** @return false when the central Argo CD could not be reached or refused */
+    private boolean deleteHubNamespace(ClusterAggregate cluster) {
         if (cluster == null || cluster.getId() == null) {
-            return;
+            return true;
         }
         String agentIdentity = "cluster-" + cluster.getId();
         try (KubernetesClient hubClient = buildHubKubernetesClient()) {
@@ -3777,8 +3563,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                 hubClient.namespaces().withName(agentIdentity).delete();
                 log.info("Deleted central hub namespace '{}' on vm1 for cluster '{}'.", agentIdentity, cluster.getName());
             }
+            return true;
         } catch (Exception ex) {
             log.warn("Could not delete central hub namespace '{}' on vm1: {}", agentIdentity, ex.getMessage());
+            return false;
         }
     }
 
@@ -3856,6 +3644,13 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             }
             emit.accept("Updating Helm chart repositories...");
             runHelmCommandStreaming(List.of("helm", "repo", "update"), List.of(), emit);
+
+            try (KubernetesClient client = getClient(cluster)) {
+                toolCleaner.recordBeforeAddon(client, "kyverno");
+                if (includeFalco) toolCleaner.recordBeforeAddon(client, "falco");
+            } catch (Exception ex) {
+                log.warn("Could not record the add-ons already on cluster '{}': {}", cluster.getName(), ex.getMessage());
+            }
 
             if (hasKubeconfig) {
                 try (HelmKubeconfigContext helmCtx = prepareHelmKubeconfig(cluster, "a8s-security-")) {

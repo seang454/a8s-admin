@@ -95,7 +95,9 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
                 getClusterUseCase.getClusterById(clusterId).ifPresent(cluster -> {
                     boolean isSellCluster = "SELL".equalsIgnoreCase(cluster.getPlanTierTag());
                     boolean needsBootstrap = cluster.getStatus() != ClusterStatus.ACTIVE
-                            && cluster.getStatus() != ClusterStatus.BOOTSTRAPPING;
+                            && cluster.getStatus() != ClusterStatus.BOOTSTRAPPING
+                            && cluster.getStatus() != ClusterStatus.DELETING
+                            && cluster.getStatus() != ClusterStatus.CLEANUP_FAILED;
                     if (isSellCluster && needsBootstrap && inFlightBootstraps.add(clusterId)) {
                         sessionRegistry.appendLog(clusterId, "Auto-bootstrap triggered for provisioned SELL cluster...");
                         triggerBootstrap(cluster);
@@ -147,6 +149,9 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
         }
         ClusterAggregate cluster = getClusterUseCase.getClusterById(clusterId)
                 .orElseThrow(() -> new IllegalArgumentException("Cluster not found: " + clusterId));
+        if (cluster.getStatus() == ClusterStatus.DELETING) {
+            return false; // would reinstall what is being removed
+        }
         triggerBootstrap(cluster);
         return true;
     }

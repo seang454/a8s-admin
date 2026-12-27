@@ -588,8 +588,16 @@ public class AdminClusterController {
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Void> deleteCluster(@PathVariable UUID id) {
-        deleteClusterUseCase.deleteCluster(id);
+    public ResponseEntity<Void> deleteCluster(
+            @PathVariable UUID id,
+            @RequestParam(value = "confirm", required = false) java.util.Set<String> confirmedTools,
+            @RequestParam(value = "entryOnly", defaultValue = "false") boolean entryOnly
+    ) {
+        if (entryOnly) {
+            deleteClusterUseCase.forgetCluster(id);
+        } else {
+            deleteClusterUseCase.deleteCluster(id, confirmedTools != null ? confirmedTools : java.util.Set.of());
+        }
         return ResponseEntity.noContent().build();
     }
 

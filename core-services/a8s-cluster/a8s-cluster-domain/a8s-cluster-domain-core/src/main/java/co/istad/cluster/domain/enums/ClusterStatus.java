@@ -10,5 +10,6 @@ public enum ClusterStatus {
     DEGRADED,
     DISCONNECTED,
     DELETING,
+    CLEANUP_FAILED,
     DECOMMISSIONED
 }

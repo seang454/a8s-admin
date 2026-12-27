@@ -204,6 +204,11 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
         this.status = ClusterStatus.DELETING;
     }
 
+    /** Removal stopped with things left over; the cluster stays so it can be tried again. */
+    public void markCleanupFailed() {
+        this.status = ClusterStatus.CLEANUP_FAILED;
+    }
+
     public void markDecommissioned() {
         this.status = ClusterStatus.DECOMMISSIONED;
     }

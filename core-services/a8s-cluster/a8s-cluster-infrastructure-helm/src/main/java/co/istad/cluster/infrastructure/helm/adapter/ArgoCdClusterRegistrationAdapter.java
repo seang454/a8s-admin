@@ -81,6 +81,12 @@ public class ArgoCdClusterRegistrationAdapter implements ArgoCdClusterRegistrati
         if (!properties.isEnabled() || !StringUtils.hasText(cluster.getApiServerEndpoint())) {
             return;
         }
+        // Agent clusters were never registered here. Their address is "kubernetes.default.svc", which to the
+        // central Argo CD means itself, so this call would remove the hub's own cluster.
+        if (!StringUtils.hasText(cluster.getKubeconfigEncrypted())
+                || cluster.getApiServerEndpoint().contains("kubernetes.default.svc")) {
+            return;
+        }
 
         try {
             String url = properties.getServerUrl().replaceAll("/+$", "") + "/api/v1/clusters/" + cluster.getApiServerEndpoint();

@@ -3,8 +3,10 @@ package co.istad.cluster.service.port.output;
 import co.istad.cluster.domain.aggregate.ClusterAggregate;
 import co.istad.cluster.service.dto.ArgoCdAgentStatusInfo;
 import co.istad.cluster.service.dto.ArgoCdPortForwardInfo;
+import co.istad.cluster.service.dto.ClusterCleanupResult;
 import co.istad.cluster.service.dto.ClusterCompatibilityReport;
 import co.istad.cluster.service.dto.ClusterPreflightReport;
+import co.istad.cluster.service.dto.ClusterRemovalPlan;
 import co.istad.cluster.service.dto.LonghornPortForwardInfo;
 
 import java.util.UUID;
@@ -15,10 +17,13 @@ public interface ClusterBootstrapPort {
     boolean executeIdempotentBootstrap(ClusterAggregate cluster, ClusterCompatibilityReport report);
     default void cancelBootstrap(UUID clusterId) {}
     default boolean isBootstrapCancelled(UUID clusterId) { return false; }
-    default void teardownBootstrappedResources(ClusterAggregate cluster) {}
-    default void teardownBootstrappedResources(ClusterAggregate cluster, java.util.function.Consumer<String> logConsumer) {
-        teardownBootstrappedResources(cluster);
-    }
+    /** Reads the cluster and says what removing it would delete. Changes nothing. */
+    ClusterRemovalPlan planRemoval(ClusterAggregate cluster);
+    /** Removes the tools A8S installed and checks they are gone. The agent stays while anything is left over. */
+    ClusterCleanupResult removeInstalledTools(ClusterAggregate cluster, java.util.Set<String> confirmedTools,
+                                              java.util.function.Consumer<String> logConsumer);
+    /** @return false when the central Argo CD could not be reached */
+    default boolean disconnectFromHub(ClusterAggregate cluster) { return true; }
     default LonghornPortForwardInfo startLonghornPortForward(ClusterAggregate cluster) {
         throw new UnsupportedOperationException("Longhorn port-forward not supported");
     }

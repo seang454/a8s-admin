@@ -181,7 +181,7 @@ public class WorkspaceOwnershipGuard {
         boolean allowed = false;
         for (JsonNode cluster : fetchList("/api/v1/clusters?includeManaged=true", tokenValue)) {
             if (clusterId.equals(cluster.path("id").asText())) {
-                allowed = true;
+                allowed = !"DELETING".equals(cluster.path("status").asText()); // its tools are being removed
                 break;
             }
         }

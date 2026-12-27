@@ -2,8 +2,11 @@ package co.istad.cluster.service;
 
 import co.istad.cluster.domain.aggregate.ClusterAggregate;
 import co.istad.cluster.domain.enums.ClusterStatus;
+import co.istad.cluster.service.dto.ClusterCleanupResult;
 import co.istad.cluster.service.dto.ClusterCompatibilityReport;
 import co.istad.cluster.service.dto.ClusterPreflightReport;
+import co.istad.cluster.service.dto.ClusterRemovalPlan;
+import co.istad.cluster.service.exception.ClusterRemovalBlockedException;
 import co.istad.cluster.service.port.input.CreateClusterUseCase;
 import co.istad.cluster.service.port.input.DeleteClusterUseCase;
 import co.istad.cluster.service.port.input.GetClusterUseCase;
@@ -18,6 +21,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.net.URI;
@@ -27,7 +31,9 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -184,66 +190,141 @@ public class ClusterApplicationServiceImpl implements CreateClusterUseCase, GetC
         return executeBootstrapPipeline(cluster);
     }
 
+    private final Set<UUID> removalsInProgress = ConcurrentHashMap.newKeySet();
+
     @Override
-    public void deleteCluster(UUID clusterId) {
-        ClusterAggregate cluster = repositoryPort.findById(clusterId)
-                .orElseThrow(() -> new IllegalArgumentException("Cluster not found with ID: " + clusterId));
+    @Transactional(propagation = Propagation.NOT_SUPPORTED) // reading a remote cluster can take seconds
+    public ClusterRemovalPlan planRemoval(UUID clusterId) {
+        return planRemoval(findCluster(clusterId));
+    }
 
-        log.info("Marking cluster '{}' ({}) as DELETING, cancelling any active bootstrap, and running ordered teardown...", cluster.getName(), clusterId);
-
-        // 1. Mark DELETING in DB so UI keeps showing teardown status until cleanup completes
-        cluster.markDeleting();
-        repositoryPort.save(cluster);
-
-        // 2. Cancel any in-flight bootstrap pipeline so it stops creating resources immediately
-        if (clusterBootstrapPort != null) {
-            clusterBootstrapPort.cancelBootstrap(clusterId);
+    private ClusterRemovalPlan planRemoval(ClusterAggregate cluster) {
+        // PENDING means its agent never connected, so A8S never installed anything there.
+        if (clusterBootstrapPort == null || cluster.getStatus() == ClusterStatus.PENDING) {
+            return ClusterRemovalPlan.nothingInstalled();
         }
+        return clusterBootstrapPort.planRemoval(cluster);
+    }
 
-        // 3. Perform ArgoCD unregister + ordered Kubernetes teardown, then delete DB record once clean
-        java.util.function.Consumer<String> agentLog = msg -> {
-            if (clusterAgentPort != null && msg != null) {
-                clusterAgentPort.appendLog(clusterId, msg);
+    @Override
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public void deleteCluster(UUID clusterId, Set<String> confirmedTools) {
+        ClusterAggregate cluster = findCluster(clusterId);
+        if (!removalsInProgress.add(clusterId)) {
+            log.info("Cluster '{}' ({}) is already being removed.", cluster.getName(), clusterId);
+            return;
+        }
+        boolean started = false;
+        try {
+            ClusterRemovalPlan plan = planRemoval(cluster);
+            if (!plan.canRemove()) {
+                throw new ClusterRemovalBlockedException(plan);
             }
-        };
-        agentLog.accept("Starting cluster deletion & teardown for '" + cluster.getName() + "'...");
-        Thread.ofVirtual().name("cluster-teardown-" + clusterId).start(() -> {
-            try {
+            boolean nothingInstalled = !plan.reachable();
+            cluster.markDeleting();
+            repositoryPort.save(cluster);
+            // Stops a running bootstrap from creating things while they are being removed
+            if (clusterBootstrapPort != null) {
+                clusterBootstrapPort.cancelBootstrap(clusterId);
+            }
+            Thread.ofVirtual().name("cluster-removal-" + clusterId).start(() -> {
                 try {
-                    if (argoCdClusterRegistrationPort != null) {
-                        agentLog.accept("[1/3] Unregistering cluster from Argo CD...");
-                        argoCdClusterRegistrationPort.unregisterClusterFromArgoCd(cluster);
+                    if (nothingInstalled) {
+                        removeEntry(cluster);
+                    } else {
+                        removeTools(cluster, confirmedTools);
                     }
-                } catch (Exception ex) {
-                    log.warn("Best-effort ArgoCD unregister failed for cluster {}: {}", clusterId, ex.getMessage());
-                    agentLog.accept("WARN: Argo CD unregister skipped (" + ex.getMessage() + ")");
+                } finally {
+                    removalsInProgress.remove(clusterId);
                 }
+            });
+            started = true;
+        } finally {
+            if (!started) {
+                removalsInProgress.remove(clusterId);
+            }
+        }
+    }
 
-                try {
-                    if ("AGENT".equalsIgnoreCase(cluster.getConnectionMode())) {
-                        if (clusterBootstrapPort != null) {
-                            clusterBootstrapPort.teardownBootstrappedResources(cluster, agentLog);
-                        } else if (clusterAgentPort != null) {
-                            boolean sent = clusterAgentPort.dispatchTeardown(clusterId);
-                            log.info("Teardown command dispatched to agent for cluster {}: {}", clusterId, sent);
-                            agentLog.accept("Dispatched teardown command to agent (" + sent + ").");
-                        }
-                    } else if (clusterBootstrapPort != null && cluster.getKubeconfigEncrypted() != null
-                            && !cluster.getKubeconfigEncrypted().isBlank()) {
-                        clusterBootstrapPort.teardownBootstrappedResources(cluster, agentLog);
-                    }
-                } catch (Exception ex) {
-                    log.warn("Best-effort teardown failed for cluster {}: {}", clusterId, ex.getMessage());
-                    agentLog.accept("WARN: Teardown encountered an error (" + ex.getMessage() + ")");
-                }
-            } finally {
-                agentLog.accept("Cluster teardown finished. Removing cluster record...");
-                cleanupClusterWildcardDns(clusterId);
-                cluster.markDecommissioned();
-                repositoryPort.deleteById(clusterId);
-                log.info("Cluster '{}' ({}) teardown finished and removed from database.", cluster.getName(), clusterId);
-            }
+    private void removeTools(ClusterAggregate cluster, Set<String> confirmedTools) {
+        UUID clusterId = cluster.getId();
+        agentLog(clusterId, "Removing cluster '" + cluster.getName() + "'...");
+        List<String> leftovers;
+        try {
+            ClusterCleanupResult result = clusterBootstrapPort.removeInstalledTools(
+                    cluster, confirmedTools, line -> agentLog(clusterId, line));
+            result.kept().forEach(item -> agentLog(clusterId, "Kept: " + item));
+            leftovers = result.leftovers();
+        } catch (Exception ex) {
+            leftovers = List.of(String.valueOf(ex.getMessage()));
+        }
+        if (leftovers.isEmpty()) {
+            agentLog(clusterId, "Everything A8S installed is gone.");
+            removeEntry(cluster);
+            return;
+        }
+        leftovers.forEach(item -> agentLog(clusterId, "FAILED: still there: " + item));
+        log.warn("Cleanup of cluster '{}' ({}) is not finished, keeping it for a retry. Left: {}",
+                cluster.getName(), clusterId, leftovers);
+        repositoryPort.findById(clusterId).ifPresent(current -> {
+            current.markCleanupFailed();
+            repositoryPort.save(current);
         });
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public void forgetCluster(UUID clusterId) {
+        ClusterAggregate cluster = findCluster(clusterId);
+        if (!removalsInProgress.add(clusterId)) {
+            return;
+        }
+        try {
+            if (clusterBootstrapPort != null) {
+                clusterBootstrapPort.cancelBootstrap(clusterId);
+                if (!clusterBootstrapPort.disconnectFromHub(cluster)) {
+                    log.warn("Cluster '{}' ({}) may still have an entry in the central Argo CD.", cluster.getName(), clusterId);
+                }
+            }
+            removeEntry(cluster);
+        } finally {
+            removalsInProgress.remove(clusterId);
+        }
+    }
+
+    private void removeEntry(ClusterAggregate cluster) {
+        if (argoCdClusterRegistrationPort != null) {
+            try {
+                argoCdClusterRegistrationPort.unregisterClusterFromArgoCd(cluster);
+            } catch (Exception ex) {
+                log.warn("Could not unregister cluster {} from Argo CD: {}", cluster.getId(), ex.getMessage());
+            }
+        }
+        cleanupClusterWildcardDns(cluster.getId());
+        repositoryPort.deleteById(cluster.getId());
+        log.info("Cluster '{}' ({}) removed from A8S.", cluster.getName(), cluster.getId());
+    }
+
+    /** A restart stops a running removal. Without this the cluster would say "removing" forever. */
+    public void markInterruptedRemovals() {
+        repositoryPort.findAll().stream()
+                .filter(cluster -> cluster.getStatus() == ClusterStatus.DELETING && !removalsInProgress.contains(cluster.getId()))
+                .forEach(cluster -> {
+                    cluster.markCleanupFailed();
+                    repositoryPort.save(cluster);
+                    log.warn("Removal of cluster '{}' ({}) was interrupted by a restart.", cluster.getName(), cluster.getId());
+                });
+    }
+
+    private ClusterAggregate findCluster(UUID clusterId) {
+        return repositoryPort.findById(clusterId)
+                .orElseThrow(() -> new IllegalArgumentException("Cluster not found with ID: " + clusterId));
+    }
+
+    private void agentLog(UUID clusterId, String line) {
+        if (clusterAgentPort != null && line != null) {
+            clusterAgentPort.appendLog(clusterId, line);
+        }
     }
 
     private ClusterCompatibilityReport executeBootstrapPipeline(ClusterAggregate cluster) {

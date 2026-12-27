@@ -16,6 +16,7 @@ import co.istad.cluster.domain.aggregate.ClusterAggregate;
 import co.istad.cluster.service.dto.ArgoCdAgentStatusInfo;
 import co.istad.cluster.service.dto.ArgoCdPortForwardInfo;
 import co.istad.cluster.service.dto.ClusterCompatibilityReport;
+import co.istad.cluster.service.dto.ClusterRemovalPlan;
 import co.istad.cluster.service.dto.LonghornPortForwardInfo;
 import co.istad.cluster.service.port.input.CreateClusterUseCase;
 import co.istad.cluster.service.port.input.DeleteClusterUseCase;
@@ -275,7 +276,12 @@ public class ClusterController {
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Void> deleteCluster(@PathVariable UUID id, Authentication authentication) {
+    public ResponseEntity<Void> deleteCluster(
+            @PathVariable UUID id,
+            @RequestParam(value = "confirm", required = false) java.util.Set<String> confirmedTools,
+            @RequestParam(value = "entryOnly", defaultValue = "false") boolean entryOnly,
+            Authentication authentication
+    ) {
         ClusterAggregate cluster = getClusterUseCase.getClusterById(id).orElse(null);
         if (cluster == null) {
             return ResponseEntity.notFound().build();
@@ -283,8 +289,25 @@ public class ClusterController {
         if (!canAccessCluster(cluster, authentication, true)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
-        deleteClusterUseCase.deleteCluster(id);
+        if (entryOnly) {
+            deleteClusterUseCase.forgetCluster(id);
+        } else {
+            deleteClusterUseCase.deleteCluster(id, confirmedTools != null ? confirmedTools : java.util.Set.of());
+        }
         return ResponseEntity.noContent().build();
+    }
+
+    /** What removing this cluster would delete. Read only. */
+    @GetMapping("/{id}/removal-plan")
+    public ResponseEntity<ClusterRemovalPlan> getRemovalPlan(@PathVariable UUID id, Authentication authentication) {
+        ClusterAggregate cluster = getClusterUseCase.getClusterById(id).orElse(null);
+        if (cluster == null) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!canAccessCluster(cluster, authentication, true)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        return ResponseEntity.ok(deleteClusterUseCase.planRemoval(id));
     }
 
     @GetMapping("/namespace-readiness")

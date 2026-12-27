@@ -125,7 +125,9 @@ public class AgentGrpcTunnelService extends AgentTunnelServiceGrpc.AgentTunnelSe
                 boolean isProvisionedOrSell = cluster.getProvider() != co.istad.cluster.domain.enums.ClusterProvider.BYOK
                         || "SELL".equalsIgnoreCase(cluster.getPlanTierTag());
                 boolean needsBootstrap = cluster.getStatus() != ClusterStatus.ACTIVE
-                        && cluster.getStatus() != ClusterStatus.BOOTSTRAPPING;
+                        && cluster.getStatus() != ClusterStatus.BOOTSTRAPPING
+                        && cluster.getStatus() != ClusterStatus.DELETING
+                        && cluster.getStatus() != ClusterStatus.CLEANUP_FAILED;
                 if (isProvisionedOrSell && needsBootstrap) {
                     sessionRegistry.appendLog(clusterId, "Auto-bootstrap triggered via gRPC handshake...");
                     agentWebSocketHandler.triggerBootstrap(clusterId);
