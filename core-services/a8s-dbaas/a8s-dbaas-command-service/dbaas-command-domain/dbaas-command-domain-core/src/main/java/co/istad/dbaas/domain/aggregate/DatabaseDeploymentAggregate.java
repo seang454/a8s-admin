@@ -95,7 +95,7 @@ public class DatabaseDeploymentAggregate extends AggregateRoot<UUID> {
 
     @EventSourcingHandler
     public void on(DatabaseTerminatedEvent event) {
-        this.status = DatabaseStatus.FAILED;
+        this.status = DatabaseStatus.TERMINATED;
     }
 
     public static DatabaseDeploymentAggregate createNew(

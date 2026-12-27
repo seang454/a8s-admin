@@ -95,6 +95,7 @@ logging:
 a8s:
   gitops:
     repo-url: ${GITOPS_REPO_URL:https://github.com/seang454/db-cluster-gitops.git}
+    single-db-repo-url: ${GITOPS_SINGLE_DB_REPO_URL:https://github.com/seang454/gitops-db-single.git}
     blueprints-repo-url: ${BLUEPRINTS_REPO_URL:https://github.com/seang454/a8s-blueprints.git}
     default-revision: ${GITOPS_DEFAULT_REVISION:master}
     github-token: ${GITOPS_GITHUB_TOKEN:}

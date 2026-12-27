@@ -34,5 +34,11 @@ public record DeployDatabaseRequest(
 
         String targetClusterName,
 
-        String workspaceNamespace
+        String workspaceNamespace,
+
+        String databaseName,
+
+        String username,
+
+        String password
 ) {}

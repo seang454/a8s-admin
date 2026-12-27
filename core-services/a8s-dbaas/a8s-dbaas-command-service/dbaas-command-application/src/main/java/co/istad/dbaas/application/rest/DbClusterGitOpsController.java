@@ -1,6 +1,8 @@
 package co.istad.dbaas.application.rest;
 
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
+import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.dbaas.service.DatabaseAlreadyExistsException;
 import co.istad.dbaas.service.port.input.GitOpsDbClusterUseCase;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -8,7 +10,6 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.List;
 import java.util.Map;
 
 /**
@@ -22,13 +23,17 @@ public class DbClusterGitOpsController {
 
     private final GitOpsDbClusterUseCase gitOpsDbClusterUseCase;
     private final PlanEntitlementGuard planEntitlementGuard;
+    private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
 
     @PostMapping("/cluster-deployments")
-    public ResponseEntity<Map<String, Object>> deployClusterDatabase(
+    public ResponseEntity<?> deployClusterDatabase(
             @PathVariable String namespace,
             @RequestBody Map<String, Object> payload,
             Authentication authentication
     ) {
+        if (!workspaceOwnershipGuard.canAccessNamespace(namespace, authentication)) {
+            return forbidden();
+        }
         if (!planEntitlementGuard.hasFeature(authentication, "DATABASE_CLUSTER")) {
             return ResponseEntity.status(HttpStatus.PAYMENT_REQUIRED).body(Map.of(
                     "message", "HA Database Cluster deployments require the Premium plan. Upgrade your workspace to continue.",
@@ -36,38 +41,58 @@ public class DbClusterGitOpsController {
             ));
         }
         try {
-            Map<String, Object> result = gitOpsDbClusterUseCase.deployClusterDatabase(namespace, payload);
-            return ResponseEntity.status(HttpStatus.CREATED).body(result);
+            return ResponseEntity.status(HttpStatus.CREATED)
+                    .body(gitOpsDbClusterUseCase.deployClusterDatabase(namespace, payload));
         } catch (IllegalArgumentException ex) {
             return ResponseEntity.badRequest().body(Map.of("message", ex.getMessage()));
+        } catch (DatabaseAlreadyExistsException ex) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", ex.getMessage()));
         } catch (IllegalStateException ex) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", ex.getMessage()));
         }
     }
 
     @GetMapping("/clusters")
-    public ResponseEntity<List<Map<String, Object>>> listClusters(@PathVariable String namespace) {
+    public ResponseEntity<?> listClusters(@PathVariable String namespace, Authentication authentication) {
+        if (!workspaceOwnershipGuard.canAccessNamespace(namespace, authentication)) {
+            return forbidden();
+        }
         return ResponseEntity.ok(gitOpsDbClusterUseCase.listClusters(namespace));
     }
 
-    @GetMapping("/cluster-deployments/{clusterId}")
-    public ResponseEntity<Map<String, Object>> getClusterDeployment(
-            @PathVariable String namespace,
-            @PathVariable String clusterId
-    ) {
-        return gitOpsDbClusterUseCase.getCluster(namespace, clusterId)
-                .map(ResponseEntity::ok)
-                .orElseGet(() -> ResponseEntity.notFound().build());
-    }
-
-    @DeleteMapping("/cluster-deployments/{clusterId}")
-    public ResponseEntity<Map<String, Object>> deleteClusterDeployment(
+    /** The frontend reads and deletes clusters under /clusters. */
+    @GetMapping({"/clusters/{clusterId}", "/cluster-deployments/{clusterId}"})
+    public ResponseEntity<?> getClusterDeployment(
             @PathVariable String namespace,
             @PathVariable String clusterId,
-            @RequestParam(required = false) String targetClusterName
+            Authentication authentication
     ) {
-        return ResponseEntity.ok(
-                gitOpsDbClusterUseCase.deleteClusterDatabase(namespace, clusterId, targetClusterName)
-        );
+        if (!workspaceOwnershipGuard.canAccessNamespace(namespace, authentication)) {
+            return forbidden();
+        }
+        return ResponseEntity.of(gitOpsDbClusterUseCase.getCluster(namespace, clusterId));
+    }
+
+    @DeleteMapping({"/clusters/{clusterId}", "/cluster-deployments/{clusterId}"})
+    public ResponseEntity<?> deleteClusterDeployment(
+            @PathVariable String namespace,
+            @PathVariable String clusterId,
+            @RequestParam(required = false) String targetClusterName,
+            Authentication authentication
+    ) {
+        if (!workspaceOwnershipGuard.canAccessNamespace(namespace, authentication)) {
+            return forbidden();
+        }
+        try {
+            return ResponseEntity.of(gitOpsDbClusterUseCase.deleteClusterDatabase(namespace, clusterId, targetClusterName));
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
+                    "message", "The cluster was not deleted because it could not be removed from the GitOps repository. Please try again."));
+        }
+    }
+
+    private static ResponseEntity<?> forbidden() {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                "message", "You do not have access to this workspace namespace."));
     }
 }

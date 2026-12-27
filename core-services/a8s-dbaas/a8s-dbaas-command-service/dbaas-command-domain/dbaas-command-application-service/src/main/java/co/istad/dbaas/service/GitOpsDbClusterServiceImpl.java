@@ -1,6 +1,9 @@
 package co.istad.dbaas.service;
 
 import co.istad.dbaas.service.port.input.GitOpsDbClusterUseCase;
+import co.istad.dbaas.service.port.output.GitOpsDeploymentRegistryPort;
+import co.istad.dbaas.service.port.output.GitOpsDeploymentRegistryPort.Entry;
+import co.istad.dbaas.service.port.output.GitOpsDeploymentRegistryPort.Kind;
 import co.istad.dbaas.service.port.output.GitOpsRepositoryPort;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -9,11 +12,11 @@ import org.springframework.util.StringUtils;
 
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Application Service implementing GitOpsDbClusterUseCase.
- * Renders Helm values.yaml aligned with a8s-blueprints and delegates Git commits to GitOpsRepositoryPort.
+ * Commits one values.yaml per database to the GitOps repositories, where the Argo CD
+ * ApplicationSets turn it into a release of the matching a8s-blueprints chart.
  */
 @Service
 @RequiredArgsConstructor
@@ -21,9 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
     private final GitOpsRepositoryPort gitOpsRepositoryPort;
-
-    // namespace -> (clusterId -> cluster metadata)
-    private final Map<String, Map<String, Map<String, Object>>> registry = new ConcurrentHashMap<>();
+    private final GitOpsDeploymentRegistryPort registry;
 
     @Override
     public Map<String, Object> deployClusterDatabase(String namespace, Map<String, Object> payload) {
@@ -31,7 +32,6 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         Map<String, Object> clusterMap = asMap(payload.get("cluster"));
         Map<String, Object> platformConfig = asMap(clusterMap.get("platformConfig"));
         Map<String, Object> databaseMap = asMap(payload.get("database"));
-        Map<String, Object> secretsMap = asMap(payload.get("secrets"));
 
         String rawName = firstNonBlank(
                 asString(clusterMap.get("name")),
@@ -42,70 +42,67 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 firstNonBlank(asString(payload.get("releaseName")), rawName),
                 "db-cluster"
         );
-        String targetClusterName = normalizeAgentClusterName(
-                firstNonBlank(
-                        asString(platformConfig.get("targetClusterName")),
-                        asString(payload.get("targetClusterName")),
-                        asString(payload.get("targetClusterId"))
-                )
+        String targetClusterName = requireTargetCluster(
+                asString(platformConfig.get("targetClusterName")),
+                asString(payload.get("targetClusterName")),
+                asString(payload.get("targetClusterId"))
         );
-        if (!StringUtils.hasText(targetClusterName)) {
-            throw new IllegalArgumentException(
-                    "targetClusterName (e.g. cluster-<uuid>) is required to route via argocd-agent.");
-        }
+        requireNewDatabase(Kind.CLUSTER, targetClusterName, normalizedNamespace, releaseName);
 
         String engine = firstNonBlank(asString(databaseMap.get("engine")), "POSTGRESQL").toUpperCase(Locale.ROOT);
         int instances = asInt(databaseMap.get("instances"), 3);
         String storageSize = firstNonBlank(asString(databaseMap.get("storageSize")), "10Gi");
         String storageClass = firstNonBlank(asString(databaseMap.get("storageClass")), "longhorn");
         String databaseName = firstNonBlank(asString(databaseMap.get("databaseName")), "appdb");
-        String username = firstNonBlank(asString(databaseMap.get("username")), "appuser");
+        String username = switch (engine) {
+            // These two charts create no application user, so report the account that really exists.
+            case "MYSQL" -> "root";
+            case "REDIS" -> "default";
+            case "MONGODB" -> firstNonBlank(asString(databaseMap.get("username")), "databaseAdmin");
+            case "CASSANDRA" -> firstNonBlank(asString(databaseMap.get("username")), "cassandra");
+            default -> firstNonBlank(asString(databaseMap.get("username")), "appuser");
+        };
+        String password = resolvePassword(engine, clusterPassword(engine, payload, databaseMap));
 
         Map<String, Object> resourceMap = asMap(databaseMap.get("resource"));
-        String cpuRequest = firstNonBlank(asString(resourceMap.get("cpuRequest")), "250m");
-        String cpuLimit = firstNonBlank(asString(resourceMap.get("cpuLimit")), "1500m");
-        String memRequest = firstNonBlank(asString(resourceMap.get("memRequest")), "512Mi");
-        String memLimit = firstNonBlank(asString(resourceMap.get("memLimit")), "2Gi");
+        DatabaseValuesRenderer.Resources resources = new DatabaseValuesRenderer.Resources(
+                firstNonBlank(asString(resourceMap.get("cpuRequest")), "250m"),
+                firstNonBlank(asString(resourceMap.get("memRequest")), "512Mi"),
+                firstNonBlank(asString(resourceMap.get("cpuLimit")), "1500m"),
+                firstNonBlank(asString(resourceMap.get("memLimit")), "2Gi")
+        );
 
         Map<String, Object> backupMap = asMap(databaseMap.get("backup"));
-        boolean backupEnabled = asBoolean(backupMap.get("enabled"), false);
-
-        boolean externalAccess = asBoolean(
-                payload.get("externalAccess") != null ? payload.get("externalAccess") : databaseMap.get("externalAccess"),
-                false
-        );
         String baseDomain = firstNonBlank(
                 asString(platformConfig.get("platformDomain")),
                 asString(payload.get("platformDomain")),
                 "seang.shop"
         );
         String clusterDomain = resolveClusterDomain(targetClusterName, baseDomain);
-        String externalHost = externalAccess && StringUtils.hasText(clusterDomain)
-                ? releaseName + "." + clusterDomain
-                : "";
-        int defaultPort = defaultPortForEngine(engine);
-        int requestedNodePort = asInt(
-                payload.get("nodePort") != null ? payload.get("nodePort") : databaseMap.get("nodePort"),
-                0
+        String requestedHost = databaseMap.get("publicHostnames") instanceof List<?> hosts && !hosts.isEmpty()
+                ? asString(hosts.get(0))
+                : null;
+        boolean externalAccess = requestedHost != null || asBoolean(
+                payload.get("externalAccess") != null ? payload.get("externalAccess") : databaseMap.get("externalAccess"),
+                false
         );
-        int externalPort = externalAccess
-                ? (requestedNodePort >= 30000 && requestedNodePort <= 32767
-                    ? requestedNodePort
-                    : deterministicNodePort(normalizedNamespace + "/" + releaseName))
-                : defaultPort;
+        String externalHost = externalAccess ? firstNonBlank(requestedHost, releaseName + "." + clusterDomain) : null;
 
-        String valuesYaml = renderValuesYaml(
-                engine, releaseName, instances, storageSize, storageClass,
-                databaseName, username, cpuRequest, cpuLimit, memRequest, memLimit,
-                backupEnabled, externalAccess, externalHost, externalPort,
-                databaseMap, secretsMap
-        );
+        String valuesYaml = DatabaseValuesRenderer.renderCluster(new DatabaseValuesRenderer.Cluster(
+                engine, releaseName, asString(databaseMap.get("version")), instances, databaseName, username, password,
+                storageSize, storageClass, resources,
+                asBoolean(asMap(databaseMap.get("postgresql")).get("walEnabled"), false),
+                asInt(asMap(databaseMap.get("mysql")).get("haproxySize"), 2),
+                asBoolean(backupMap.get("enabled"), false),
+                asString(backupMap.get("schedule")),
+                externalHost, clusterDomain
+        ));
 
+        // Layout required by gitops-db-cluster/apps/applicationset.yaml
         String gitopsPath = String.format(
                 "db-cluster/clusters/%s/%s/%s/values.yaml",
                 targetClusterName, normalizedNamespace, releaseName
         );
-
         String commitSha = gitOpsRepositoryPort.commitFile(
                 gitopsPath,
                 valuesYaml,
@@ -113,11 +110,25 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                         engine.toLowerCase(Locale.ROOT), normalizedNamespace, releaseName, targetClusterName)
         );
 
-        String clusterId = releaseName;
-        String internalHost = releaseName + "." + normalizedNamespace + ".svc.cluster.local";
+        int port = defaultPortForEngine(engine);
+        String internalHost = clusterServiceName(engine, releaseName) + "." + normalizedNamespace + ".svc.cluster.local";
+
+        Map<String, Object> dbSummary = new LinkedHashMap<>();
+        dbSummary.put("engine", engine);
+        dbSummary.put("instances", instances);
+        dbSummary.put("storageSize", storageSize);
+        dbSummary.put("storageClass", storageClass);
+        dbSummary.put("databaseName", databaseName);
+        dbSummary.put("username", username);
+        dbSummary.put("port", port);
+        dbSummary.put("internalHost", internalHost);
+        dbSummary.put("externalAccess", externalAccess);
+        dbSummary.put("externalHost", externalHost);
+        dbSummary.put("externalPort", externalAccess ? port : null);
+        dbSummary.put("publicHostnames", externalAccess ? List.of(externalHost) : List.of());
 
         Map<String, Object> record = new LinkedHashMap<>();
-        record.put("clusterId", clusterId);
+        record.put("clusterId", releaseName);
         record.put("name", rawName);
         record.put("releaseName", releaseName);
         record.put("namespace", normalizedNamespace);
@@ -130,11 +141,11 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                         + "). Central Argo CD ApplicationSet will sync to " + targetClusterName + ".");
         record.put("readyPods", 0);
         record.put("totalPods", instances);
-        record.put("servicePort", defaultPort);
+        record.put("servicePort", port);
         record.put("internalHost", internalHost);
         record.put("externalAccess", externalAccess);
         record.put("externalHost", externalHost);
-        record.put("externalPort", externalAccess ? externalPort : null);
+        record.put("externalPort", externalAccess ? port : null);
         record.put("gitopsRepo", gitOpsRepositoryPort.getRepoUrl());
         record.put("gitopsBranch", gitOpsRepositoryPort.getDefaultRevision());
         record.put("gitopsPath", gitopsPath);
@@ -142,205 +153,233 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         record.put("blueprintsRepo", gitOpsRepositoryPort.getBlueprintsRepoUrl());
         record.put("blueprintsChartPath", gitOpsRepositoryPort.getHaDbChartPath());
         record.put("createdAt", Instant.now().toString());
-        Map<String, Object> dbSummary = new LinkedHashMap<>();
-        dbSummary.put("engine", engine);
-        dbSummary.put("instances", instances);
-        dbSummary.put("storageSize", storageSize);
-        dbSummary.put("storageClass", storageClass);
-        dbSummary.put("databaseName", databaseName);
-        dbSummary.put("username", username);
-        dbSummary.put("port", defaultPort);
-        dbSummary.put("internalHost", internalHost);
-        dbSummary.put("externalAccess", externalAccess);
-        dbSummary.put("externalHost", externalHost);
-        dbSummary.put("externalPort", externalAccess ? externalPort : null);
         record.put("database", dbSummary);
 
-        registry.computeIfAbsent(normalizedNamespace, k -> new ConcurrentHashMap<>())
-                .put(clusterId, record);
-
+        registry.save(new Entry(Kind.CLUSTER, asString(payload.get("deploymentId")), targetClusterName,
+                normalizedNamespace, releaseName, record));
         return record;
     }
 
     @Override
-    public List<Map<String, Object>> listClusters(String namespace) {
+    public Map<String, Object> deploySingleDatabase(String namespace, Map<String, Object> payload) {
         String normalizedNamespace = sanitizeSlug(namespace, "default");
-        Map<String, Map<String, Object>> nsClusters = registry.get(normalizedNamespace);
-        if (nsClusters == null || nsClusters.isEmpty()) {
-            return List.of();
+        Map<String, Object> databaseMap = asMap(payload.get("database"));
+
+        String releaseName = sanitizeSlug(
+                firstNonBlank(asString(payload.get("releaseName")), asString(databaseMap.get("name")), "db-single"),
+                "db-single"
+        );
+        String targetClusterName = requireTargetCluster(
+                asString(payload.get("targetClusterName")),
+                asString(payload.get("targetClusterId"))
+        );
+        requireNewDatabase(Kind.SINGLE, targetClusterName, normalizedNamespace, releaseName);
+
+        String engine = firstNonBlank(asString(databaseMap.get("engine")), "POSTGRESQL").toUpperCase(Locale.ROOT);
+        String chartName = DatabaseValuesRenderer.chartFor(engine);
+        String username = firstNonBlank(asString(databaseMap.get("username")), engine.equals("REDIS") ? "default" : "appuser");
+        if (engine.equals("MYSQL") && username.equalsIgnoreCase("root")) {
+            throw new IllegalArgumentException("Choose a username other than 'root': MySQL creates that account itself.");
         }
-        return new ArrayList<>(nsClusters.values());
+
+        String valuesYaml = DatabaseValuesRenderer.renderSingle(new DatabaseValuesRenderer.Single(
+                engine, releaseName,
+                firstNonBlank(asString(databaseMap.get("version")), "16"),
+                firstNonBlank(asString(databaseMap.get("databaseName")), releaseName.replace("-", "_")),
+                username,
+                resolvePassword(engine, rawString(databaseMap.get("password"))),
+                firstNonBlank(asString(databaseMap.get("storageSize")), "10Gi"),
+                asString(databaseMap.get("storageClass")),
+                DatabaseValuesRenderer.Resources.forSingle(engine, asString(databaseMap.get("profile")))
+        ));
+
+        // Layout required by gitops-db-single/apps/applicationset.yaml
+        String gitopsPath = String.format(
+                "db-single/clusters/%s/%s/%s/%s/values.yaml",
+                targetClusterName, normalizedNamespace, chartName, releaseName
+        );
+        String commitSha = gitOpsRepositoryPort.commitFileToRepo(
+                gitOpsRepositoryPort.getSingleDbRepoUrl(),
+                gitopsPath,
+                valuesYaml,
+                String.format("feat(dbaas): deploy single %s %s/%s on %s",
+                        engine.toLowerCase(Locale.ROOT), normalizedNamespace, releaseName, targetClusterName)
+        );
+
+        Map<String, Object> record = new LinkedHashMap<>();
+        record.put("releaseName", releaseName);
+        record.put("namespace", normalizedNamespace);
+        record.put("targetClusterName", targetClusterName);
+        record.put("chartName", chartName);
+        record.put("gitopsRepo", gitOpsRepositoryPort.getSingleDbRepoUrl());
+        record.put("gitopsPath", gitopsPath);
+        record.put("gitopsCommitSha", commitSha);
+        record.put("status", "PROVISIONING");
+
+        registry.save(new Entry(Kind.SINGLE, asString(payload.get("deploymentId")), targetClusterName,
+                normalizedNamespace, releaseName, record));
+        return record;
+    }
+
+    @Override
+    public Map<String, Object> deleteDatabaseDeployment(
+            String deploymentId,
+            String namespace,
+            String releaseName,
+            String engine,
+            String targetClusterNameOverride
+    ) {
+        Optional<Entry> known = registry.findByDeploymentId(deploymentId);
+        if (known.isPresent()) {
+            return deleteEntry(known.get());
+        }
+
+        // Deployed before databases were registered, so look for its file. The namespace must match:
+        // another workspace may have a database with the same name.
+        String targetClusterName = normalizeAgentClusterName(targetClusterNameOverride);
+        String normalizedRelease = sanitizeSlug(releaseName, "db-single");
+        String normalizedNamespace = sanitizeSlug(namespace, "default");
+        String singleDbRepo = gitOpsRepositoryPort.getSingleDbRepoUrl();
+        String pathStart = "db-single/clusters/" + (targetClusterName != null ? targetClusterName + "/" : "");
+        String pathEnd = String.format("/%s/%s/%s/values.yaml",
+                normalizedNamespace, DatabaseValuesRenderer.chartFor(engine), normalizedRelease);
+        List<String> matches = gitOpsRepositoryPort.listFiles(singleDbRepo).stream()
+                .filter(path -> path.startsWith(pathStart) && path.endsWith(pathEnd))
+                .toList();
+        if (matches.size() > 1) {
+            throw new IllegalStateException("'" + normalizedRelease + "' runs on more than one cluster: " + matches);
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("releaseName", normalizedRelease);
+        result.put("namespace", normalizedNamespace);
+        result.put("gitopsDeleted", !matches.isEmpty());
+        if (!matches.isEmpty()) {
+            gitOpsRepositoryPort.deleteFileFromRepo(singleDbRepo, matches.get(0),
+                    deleteMessage(normalizedNamespace, normalizedRelease));
+            result.put("gitopsPath", matches.get(0));
+        }
+        return result;
+    }
+
+    @Override
+    public List<Map<String, Object>> listClusters(String namespace) {
+        return registry.findAll(Kind.CLUSTER, sanitizeSlug(namespace, "default")).stream()
+                .map(Entry::details)
+                .toList();
     }
 
     @Override
     public Optional<Map<String, Object>> getCluster(String namespace, String clusterId) {
-        String normalizedNamespace = sanitizeSlug(namespace, "default");
-        Map<String, Map<String, Object>> nsClusters = registry.get(normalizedNamespace);
-        if (nsClusters == null) {
-            return Optional.empty();
-        }
-        return Optional.ofNullable(nsClusters.get(clusterId));
+        return findCluster(namespace, clusterId, null).map(Entry::details);
     }
 
     @Override
-    public Map<String, Object> deleteClusterDatabase(String namespace, String clusterId, String targetClusterNameOverride) {
-        String normalizedNamespace = sanitizeSlug(namespace, "default");
-        Map<String, Map<String, Object>> nsClusters = registry.get(normalizedNamespace);
-        Map<String, Object> existing = nsClusters != null ? nsClusters.get(clusterId) : null;
-
-        String releaseName = existing != null ? asString(existing.get("releaseName")) : sanitizeSlug(clusterId, clusterId);
-        String targetClusterName = firstNonBlank(
-                normalizeAgentClusterName(targetClusterNameOverride),
-                existing != null ? asString(existing.get("targetClusterName")) : null
-        );
-
-        String gitopsPath = existing != null && StringUtils.hasText(asString(existing.get("gitopsPath")))
-                ? asString(existing.get("gitopsPath"))
-                : (StringUtils.hasText(targetClusterName)
-                    ? String.format("db-cluster/clusters/%s/%s/%s/values.yaml",
-                        targetClusterName, normalizedNamespace, releaseName)
-                    : null);
-
-        if (StringUtils.hasText(gitopsPath)) {
-            gitOpsRepositoryPort.deleteFile(
-                    gitopsPath,
-                    String.format("chore(dbaas): remove %s/%s from %s", normalizedNamespace, releaseName, targetClusterName)
-            );
-        }
-
-        if (nsClusters != null) {
-            nsClusters.remove(clusterId);
-        }
-
-        return Map.of(
-                "deleted", true,
-                "clusterId", clusterId,
-                "namespace", normalizedNamespace,
-                "gitopsPath", gitopsPath != null ? gitopsPath : ""
-        );
+    public Optional<Map<String, Object>> deleteClusterDatabase(String namespace, String clusterId, String targetClusterNameOverride) {
+        return findCluster(namespace, clusterId, normalizeAgentClusterName(targetClusterNameOverride))
+                .map(entry -> {
+                    Map<String, Object> result = deleteEntry(entry);
+                    result.put("deleted", true);
+                    result.put("clusterId", clusterId);
+                    return result;
+                });
     }
 
-    private String renderValuesYaml(
-            String engine, String releaseName, int instances, String storageSize, String storageClass,
-            String databaseName, String username, String cpuRequest, String cpuLimit,
-            String memRequest, String memLimit, boolean backupEnabled,
-            boolean externalAccess, String externalHost, int externalPort,
-            Map<String, Object> databaseMap, Map<String, Object> secretsMap
-    ) {
-        StringBuilder yaml = new StringBuilder();
-        yaml.append("# Auto-generated by A8S DBaaS GitOps Publisher\n");
-        yaml.append("ingress:\n");
-        yaml.append("  className: traefik\n\n");
-        yaml.append("externalAccess:\n");
-        yaml.append("  enabled: ").append(externalAccess).append("\n");
-        if (externalAccess) {
-            yaml.append("  serviceType: NodePort\n");
-            yaml.append("  nodePort: ").append(externalPort).append("\n");
-            yaml.append("  host: \"").append(externalHost).append("\"\n");
-        }
-        yaml.append("\nexternalTcpProxy:\n");
-        yaml.append("  enabled: ").append(externalAccess).append("\n");
-        if (externalAccess) {
-            yaml.append("  host: \"").append(externalHost).append("\"\n");
-            yaml.append("  nodePort: ").append(externalPort).append("\n");
-        }
-        yaml.append("\n");
-
-        switch (engine) {
-            case "POSTGRESQL" -> {
-                Map<String, Object> pg = asMap(databaseMap.get("postgresql"));
-                boolean walEnabled = asBoolean(pg.get("walEnabled"), false);
-                String password = firstNonBlank(asString(secretsMap.get("pgPassword")), "");
-                yaml.append("postgresql:\n");
-                yaml.append("  enabled: true\n");
-                yaml.append("  tls:\n");
-                yaml.append("    enabled: false\n");
-                if (StringUtils.hasText(password)) {
-                    yaml.append("  credentials:\n");
-                    yaml.append("    admin: ").append(quoteYaml(password)).append("\n");
-                }
-                yaml.append("  cluster:\n");
-                yaml.append("    instances: ").append(instances).append("\n");
-                yaml.append("    bootstrap:\n");
-                yaml.append("      database: ").append(quoteYaml(databaseName)).append("\n");
-                yaml.append("      owner: ").append(quoteYaml(username)).append("\n");
-                appendResourcesAndStorage(yaml, cpuRequest, cpuLimit, memRequest, memLimit, storageSize, storageClass);
-                yaml.append("    wal:\n");
-                yaml.append("      enabled: ").append(walEnabled).append("\n");
-                yaml.append("  backup:\n");
-                yaml.append("    enabled: ").append(backupEnabled).append("\n");
-            }
-            case "MYSQL" -> {
-                Map<String, Object> mysql = asMap(databaseMap.get("mysql"));
-                int haproxySize = asInt(mysql.get("haproxySize"), 2);
-                yaml.append("mysql:\n");
-                yaml.append("  enabled: true\n");
-                yaml.append("  cluster:\n");
-                yaml.append("    instances: ").append(instances).append("\n");
-                yaml.append("    haproxySize: ").append(haproxySize).append("\n");
-                appendResourcesAndStorage(yaml, cpuRequest, cpuLimit, memRequest, memLimit, storageSize, storageClass);
-                yaml.append("  backup:\n");
-                yaml.append("    enabled: ").append(backupEnabled).append("\n");
-            }
-            case "MONGODB" -> {
-                yaml.append("mongodb:\n");
-                yaml.append("  enabled: true\n");
-                yaml.append("  cluster:\n");
-                yaml.append("    instances: ").append(instances).append("\n");
-                appendResourcesAndStorage(yaml, cpuRequest, cpuLimit, memRequest, memLimit, storageSize, storageClass);
-                yaml.append("  backup:\n");
-                yaml.append("    enabled: ").append(backupEnabled).append("\n");
-            }
-            case "REDIS" -> {
-                yaml.append("redis:\n");
-                yaml.append("  enabled: true\n");
-                yaml.append("  cluster:\n");
-                yaml.append("    instances: ").append(instances).append("\n");
-                appendResourcesAndStorage(yaml, cpuRequest, cpuLimit, memRequest, memLimit, storageSize, storageClass);
-            }
-            case "CASSANDRA" -> {
-                yaml.append("cassandra:\n");
-                yaml.append("  enabled: true\n");
-                yaml.append("  cluster:\n");
-                yaml.append("    name: ").append(quoteYaml(releaseName)).append("\n");
-                yaml.append("    instances: ").append(instances).append("\n");
-                appendResourcesAndStorage(yaml, cpuRequest, cpuLimit, memRequest, memLimit, storageSize, storageClass);
-            }
-            default -> throw new IllegalArgumentException("Unsupported database cluster engine: " + engine);
-        }
-
-        return yaml.toString();
+    private Optional<Entry> findCluster(String namespace, String clusterId, String targetClusterName) {
+        return registry.findAll(Kind.CLUSTER, sanitizeSlug(namespace, "default")).stream()
+                .filter(entry -> entry.releaseName().equals(clusterId))
+                .filter(entry -> targetClusterName == null || entry.targetClusterName().equals(targetClusterName))
+                .findFirst();
     }
 
-    private void appendResourcesAndStorage(
-            StringBuilder yaml, String cpuRequest, String cpuLimit,
-            String memRequest, String memLimit, String storageSize, String storageClass
-    ) {
-        yaml.append("    resources:\n");
-        yaml.append("      requests:\n");
-        yaml.append("        cpu: ").append(quoteYaml(cpuRequest)).append("\n");
-        yaml.append("        memory: ").append(quoteYaml(memRequest)).append("\n");
-        yaml.append("      limits:\n");
-        yaml.append("        cpu: ").append(quoteYaml(cpuLimit)).append("\n");
-        yaml.append("        memory: ").append(quoteYaml(memLimit)).append("\n");
-        yaml.append("  storage:\n");
-        yaml.append("    size: ").append(quoteYaml(storageSize)).append("\n");
-        yaml.append("    storageClass: ").append(quoteYaml(storageClass)).append("\n");
+    /** Forgets the database only once its file is gone, so a failed delete can be tried again. */
+    private Map<String, Object> deleteEntry(Entry entry) {
+        String gitopsPath = asString(entry.details().get("gitopsPath"));
+        gitOpsRepositoryPort.deleteFileFromRepo(
+                entry.kind() == Kind.SINGLE ? gitOpsRepositoryPort.getSingleDbRepoUrl() : gitOpsRepositoryPort.getRepoUrl(),
+                gitopsPath,
+                deleteMessage(entry.namespace(), entry.releaseName())
+        );
+        registry.delete(entry);
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("releaseName", entry.releaseName());
+        result.put("namespace", entry.namespace());
+        result.put("gitopsDeleted", true);
+        result.put("gitopsPath", gitopsPath);
+        return result;
+    }
+
+    private static String deleteMessage(String namespace, String releaseName) {
+        return String.format("chore(dbaas): delete database %s/%s", namespace, releaseName);
+    }
+
+    private String requireTargetCluster(String... candidates) {
+        String targetClusterName = normalizeAgentClusterName(firstNonBlank(candidates));
+        if (targetClusterName == null) {
+            throw new IllegalArgumentException("Choose the cluster this database should run on.");
+        }
+        return targetClusterName;
+    }
+
+    /** Writing over an existing file would change the stored password but not the running database's. */
+    private void requireNewDatabase(Kind kind, String targetClusterName, String namespace, String releaseName) {
+        boolean taken = registry.findAll(kind, namespace).stream()
+                .anyMatch(entry -> entry.targetClusterName().equals(targetClusterName) && entry.releaseName().equals(releaseName));
+        if (taken) {
+            throw new DatabaseAlreadyExistsException(namespace, releaseName);
+        }
+    }
+
+    private String clusterPassword(String engine, Map<String, Object> payload, Map<String, Object> databaseMap) {
+        Map<String, Object> secrets = asMap(payload.get("secrets"));
+        String key = switch (engine) {
+            case "MYSQL" -> "mysqlPassword";
+            case "MONGODB" -> "mongoPassword";
+            case "REDIS" -> "redisPassword";
+            case "CASSANDRA" -> "cassandraPassword";
+            default -> "pgPassword";
+        };
+        String fromSecrets = rawString(secrets.get(key));
+        return fromSecrets != null ? fromSecrets : rawString(databaseMap.get("password"));
+    }
+
+    private String resolvePassword(String engine, String requested) {
+        if (requested == null) {
+            return DatabaseValuesRenderer.randomPassword();
+        }
+        if (engine.equals("REDIS") && requested.chars().anyMatch(Character::isWhitespace)) {
+            throw new IllegalArgumentException("A Redis password cannot contain spaces.");
+        }
+        return requested;
+    }
+
+    /** The services the operators create, as routed by the chart's traefik-ingressroutetcp.yaml. */
+    private String clusterServiceName(String engine, String releaseName) {
+        return releaseName + switch (engine) {
+            case "MYSQL" -> "-mysql-haproxy";
+            case "MONGODB" -> "-mongodb-rs0";
+            case "REDIS" -> "-redis-leader";
+            case "CASSANDRA" -> "-cassandra-dc1-service";
+            default -> "-postgresql-rw";
+        };
     }
 
     private String normalizeAgentClusterName(String raw) {
         if (!StringUtils.hasText(raw)) return null;
         String trimmed = raw.trim();
-        if (trimmed.startsWith("cluster-")) return trimmed;
-        if (trimmed.matches("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) {
-            return "cluster-" + trimmed;
+        String name = trimmed.matches("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+                ? "cluster-" + trimmed
+                : trimmed;
+        // It becomes a folder name in the GitOps repository.
+        if (!name.matches("[A-Za-z0-9][A-Za-z0-9.-]*")) {
+            throw new IllegalArgumentException("Invalid target cluster name.");
         }
-        return trimmed;
+        return name;
     }
 
     private int defaultPortForEngine(String engine) {
         return switch (engine) {
-            case "POSTGRESQL" -> 5432;
             case "MYSQL" -> 3306;
             case "MONGODB" -> 27017;
             case "REDIS" -> 6379;
@@ -358,11 +397,6 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         return slug.isEmpty() ? fallback : slug;
     }
 
-    private String quoteYaml(String value) {
-        if (value == null) return "\"\"";
-        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
-    }
-
     private String shortSha(String sha) {
         return (sha != null && sha.length() >= 7) ? sha.substring(0, 7) : (sha != null ? sha : "");
     }
@@ -374,6 +408,11 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
     private String asString(Object value) {
         return value instanceof String s && !s.isBlank() ? s.trim() : null;
+    }
+
+    /** For passwords, where surrounding spaces count. */
+    private String rawString(Object value) {
+        return value instanceof String s && !s.isBlank() ? s : null;
     }
 
     private int asInt(Object value, int fallback) {
@@ -399,19 +438,12 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
     private String resolveClusterDomain(String targetClusterName, String baseDomain) {
         String domain = StringUtils.hasText(baseDomain) ? baseDomain.trim() : "seang.shop";
-        if (StringUtils.hasText(targetClusterName)
-                && targetClusterName.startsWith("cluster-")
-                && !domain.toLowerCase(Locale.ROOT).startsWith("c-")) {
+        if (targetClusterName.startsWith("cluster-") && !domain.toLowerCase(Locale.ROOT).startsWith("c-")) {
             String rawId = targetClusterName.substring("cluster-".length()).replace("-", "");
             if (rawId.length() >= 8) {
                 return "c-" + rawId.substring(0, 8) + "." + domain;
             }
         }
         return domain;
-    }
-
-    private int deterministicNodePort(String key) {
-        int hash = Math.abs(key.hashCode());
-        return 30100 + (hash % 2500);
     }
 }

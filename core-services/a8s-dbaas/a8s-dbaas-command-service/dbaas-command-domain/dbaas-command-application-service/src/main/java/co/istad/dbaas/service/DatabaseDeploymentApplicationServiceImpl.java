@@ -50,20 +50,22 @@ public class DatabaseDeploymentApplicationServiceImpl implements DeployDatabaseU
 
         commandGateway.sendAndWait(axonCommand);
 
-        DatabaseDeploymentAggregate aggregate = repositoryPort.findById(databaseId).orElseGet(() -> DatabaseDeploymentAggregate.builder()
-                .id(databaseId)
-                .workspaceId(command.workspaceId())
-                .name(command.name())
-                .engine(command.engine())
-                .engineVersion(command.version())
-                .topology(command.topology())
-                .profile(command.profile())
-                .storageSize(command.storageSize())
-                .status(DatabaseStatus.PROVISIONING)
-                .build());
+        DatabaseDeploymentAggregate aggregate = repositoryPort.findById(databaseId).orElseGet(() -> repositoryPort.save(
+                DatabaseDeploymentAggregate.builder()
+                        .id(databaseId)
+                        .workspaceId(command.workspaceId())
+                        .name(command.name())
+                        .engine(command.engine())
+                        .engineVersion(command.version())
+                        .topology(command.topology())
+                        .profile(command.profile())
+                        .storageSize(command.storageSize())
+                        .status(DatabaseStatus.PROVISIONING)
+                        .build()
+        ));
 
-        // Provision to Kubernetes via Fabric8 if adapter is present
-        if (k8sProvisioningPort != null) {
+        // Provision to Kubernetes via Fabric8 only when NOT delegated to multi-cluster GitOps (argocd-agent)
+        if (k8sProvisioningPort != null && !command.skipDirectK8sProvisioning()) {
             try {
                 k8sProvisioningPort.provisionDatabaseInstance(aggregate, null);
                 log.info("Kubernetes DBaaS provisioning triggered for database '{}'", aggregate.getName());
@@ -81,9 +83,22 @@ public class DatabaseDeploymentApplicationServiceImpl implements DeployDatabaseU
                 }
                 throw new IllegalStateException("Database provisioning failed and was rolled back: " + ex.getMessage(), ex);
             }
+        } else if (command.skipDirectK8sProvisioning()) {
+            log.info("Skipping direct Fabric8 K8s provisioning for database '{}' (delegated to GitOps / argocd-agent)", aggregate.getName());
         }
 
         return aggregate;
+    }
+
+    @Override
+    public void deleteDatabase(UUID id) {
+        log.info("Deleting database deployment ID: {}", id);
+        try {
+            commandGateway.sendAndWait(new co.istad.dbaas.domain.command.TerminateDatabaseCommand(id));
+        } catch (Exception ex) {
+            log.warn("TerminateDatabaseCommand dispatch warning for {}: {}", id, ex.getMessage());
+        }
+        repositoryPort.deleteById(id);
     }
 
     @Override

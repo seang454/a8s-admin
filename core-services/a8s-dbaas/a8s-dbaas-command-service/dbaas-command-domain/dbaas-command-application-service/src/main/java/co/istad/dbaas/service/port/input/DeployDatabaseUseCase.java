@@ -10,6 +10,8 @@ import java.util.UUID;
 public interface DeployDatabaseUseCase {
     DatabaseDeploymentAggregate deployDatabase(DeployDatabaseCommand command);
 
+    void deleteDatabase(UUID id);
+
     record DeployDatabaseCommand(
             UUID workspaceId,
             String name,
@@ -17,6 +19,19 @@ public interface DeployDatabaseUseCase {
             String version,
             DatabaseTopology topology,
             ResourceProfile profile,
-            String storageSize
-    ) {}
+            String storageSize,
+            boolean skipDirectK8sProvisioning
+    ) {
+        public DeployDatabaseCommand(
+                UUID workspaceId,
+                String name,
+                DatabaseEngine engine,
+                String version,
+                DatabaseTopology topology,
+                ResourceProfile profile,
+                String storageSize
+        ) {
+            this(workspaceId, name, engine, version, topology, profile, storageSize, false);
+        }
+    }
 }

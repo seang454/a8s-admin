@@ -1,0 +1,221 @@
+package co.istad.dbaas.service;
+
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Builds the values.yaml files read by the charts in a8s-blueprints/databases.
+ * The keys must match those charts: Helm silently ignores a key it does not know.
+ */
+final class DatabaseValuesRenderer {
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final String PASSWORD_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+    private DatabaseValuesRenderer() {}
+
+    record Resources(String cpuRequest, String memoryRequest, String cpuLimit, String memoryLimit) {
+
+        /** Sizes offered for a single database. */
+        static Resources forSingle(String engine, String profile) {
+            return switch (profile == null ? "" : profile) {
+                case "SMALL_1C_2G" -> new Resources("250m", "512Mi", "1", "2Gi");
+                case "MEDIUM_2C_4G" -> new Resources("500m", "1Gi", "2", "4Gi");
+                case "LARGE_4C_8G" -> new Resources("1", "2Gi", "4", "8Gi");
+                case "XLARGE_8C_16G" -> new Resources("2", "4Gi", "8", "16Gi");
+                default -> switch (engine) {
+                    // The chart gives Cassandra a 512 MB heap, so a 512Mi limit kills it at startup.
+                    case "CASSANDRA" -> new Resources("250m", "1Gi", "1", "2Gi");
+                    case "MYSQL", "MONGODB" -> new Resources("100m", "512Mi", "500m", "1Gi");
+                    default -> new Resources("100m", "256Mi", "500m", "512Mi");
+                };
+            };
+        }
+
+        private Map<String, Object> toValues() {
+            return map(
+                    "requests", map("cpu", cpuRequest, "memory", memoryRequest),
+                    "limits", map("cpu", cpuLimit, "memory", memoryLimit));
+        }
+    }
+
+    record Single(
+            String engine, String releaseName, String version, String databaseName, String username, String password,
+            String storageSize, String storageClass, Resources resources
+    ) {}
+
+    record Cluster(
+            String engine, String releaseName, String version, int instances, String databaseName, String username,
+            String password, String storageSize, String storageClass, Resources resources, boolean walVolume,
+            int haproxySize, boolean backupEnabled, String backupSchedule, String externalHost, String gatewayDomain
+    ) {}
+
+    static String chartFor(String engine) {
+        return switch (engine) {
+            case "POSTGRESQL" -> "a8s-postgresql";
+            case "MYSQL" -> "a8s-mysql";
+            case "MONGODB" -> "a8s-mongodb";
+            case "REDIS" -> "a8s-redis";
+            case "CASSANDRA" -> "a8s-cassandra";
+            default -> throw new IllegalArgumentException("Unsupported database engine: " + engine);
+        };
+    }
+
+    static String renderSingle(Single db) {
+        Map<String, Object> auth = map(
+                "createSecret", true,
+                "database", db.databaseName(),
+                "username", db.username(),
+                "password", db.password());
+        if (List.of("MYSQL", "MONGODB", "CASSANDRA").contains(db.engine())) {
+            // These charts refuse to render without their own administrator password.
+            auth.put("rootPassword", randomPassword());
+        }
+        Map<String, Object> persistence = map("enabled", true, "size", db.storageSize());
+        if (db.storageClass() != null && !db.storageClass().isBlank()) {
+            persistence.put("storageClassName", db.storageClass());
+        }
+        return toYaml("Managed by A8S (gitops-db-single)", map(
+                "fullnameOverride", db.releaseName(),
+                "image", map("tag", db.version()),
+                "auth", auth,
+                "persistence", persistence,
+                "resources", db.resources().toValues(),
+                "networkPolicy", map("enabled", false)));
+    }
+
+    static String renderCluster(Cluster db) {
+        Map<String, Object> cluster = map("instances", db.instances(), "resources", db.resources().toValues());
+        Map<String, Object> storage = map("size", db.storageSize(), "storageClass", db.storageClass());
+        Map<String, Object> backup = map("enabled", db.backupEnabled());
+        Map<String, Object> engine = map("enabled", true, "cluster", cluster, "storage", storage);
+
+        switch (db.engine()) {
+            case "POSTGRESQL" -> {
+                if (db.version() != null && db.version().matches("\\d{2}(\\.\\d+)?")) {
+                    cluster.put("imageName", "ghcr.io/cloudnative-pg/postgresql:" + db.version());
+                }
+                cluster.put("bootstrap", map("database", db.databaseName(), "owner", db.username()));
+                storage.put("wal", map("enabled", db.walVolume()));
+                engine.put("tls", map("enabled", false));
+                engine.put("credentials", map("superuser", randomPassword(), "admin", db.password()));
+                if (db.backupSchedule() != null) {
+                    // CloudNativePG schedules start with a seconds field.
+                    backup.put("schedule", map("cron", "0 " + db.backupSchedule()));
+                }
+                engine.put("backup", backup);
+            }
+            case "MYSQL" -> {
+                engine.put("haproxy", map("size", db.haproxySize()));
+                engine.put("credentials", map(
+                        "rootPassword", db.password(),
+                        "replicationPassword", randomPassword(),
+                        "monitorPassword", randomPassword(),
+                        "clusterCheckPassword", randomPassword()));
+                if (db.backupSchedule() != null) {
+                    backup.put("schedule", map("cron", db.backupSchedule()));
+                }
+                engine.put("backup", backup);
+            }
+            case "MONGODB" -> {
+                engine.put("credentials", map(
+                        "databaseAdminUser", db.username(),
+                        "databaseAdminPassword", db.password(),
+                        "clusterAdminPassword", randomPassword(),
+                        "userAdminPassword", randomPassword(),
+                        "clusterMonitorPassword", randomPassword(),
+                        "backupPassword", randomPassword(),
+                        "replicationKey", randomPassword()));
+                if (db.backupSchedule() != null) {
+                    backup.put("task", map("schedule", db.backupSchedule()));
+                }
+                engine.put("backup", backup);
+            }
+            case "REDIS" -> engine.put("auth", map("password", db.password()));
+            case "CASSANDRA" -> {
+                cluster.put("config", map("clusterName", db.releaseName() + "-cassandra"));
+                engine.put("credentials", map("username", db.username(), "password", db.password()));
+                if (db.backupSchedule() != null) {
+                    backup.put("schedule", map("cron", db.backupSchedule()));
+                }
+                engine.put("backup", backup);
+            }
+            default -> throw new IllegalArgumentException("Unsupported database cluster engine: " + db.engine());
+        }
+
+        // The chart's own default is one fixed public hostname for every cluster, with routing switched on.
+        boolean external = db.externalHost() != null;
+        engine.put("externalAccess", map(
+                "enabled", false,
+                "publicHostnames", external ? List.of(db.externalHost()) : List.of()));
+
+        return toYaml("Managed by A8S (db-cluster-gitops)", map(
+                "ingress", map("className", "traefik"),
+                "traefikTcpGateway", map("enabled", external, "clusterDomain", db.gatewayDomain()),
+                db.engine().toLowerCase(java.util.Locale.ROOT), engine));
+    }
+
+    static String randomPassword() {
+        StringBuilder password = new StringBuilder(24);
+        for (int i = 0; i < 24; i++) {
+            password.append(PASSWORD_CHARS.charAt(RANDOM.nextInt(PASSWORD_CHARS.length())));
+        }
+        return password.toString();
+    }
+
+    private static Map<String, Object> map(Object... pairs) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) {
+            result.put((String) pairs[i], pairs[i + 1]);
+        }
+        return result;
+    }
+
+    private static String toYaml(String comment, Map<String, Object> values) {
+        StringBuilder yaml = new StringBuilder("# ").append(comment).append('\n');
+        append(yaml, values, 0);
+        return yaml.toString();
+    }
+
+    private static void append(StringBuilder yaml, Map<?, ?> values, int depth) {
+        values.forEach((key, value) -> {
+            yaml.append("  ".repeat(depth)).append(key).append(':');
+            if (value instanceof Map<?, ?> nested) {
+                yaml.append('\n');
+                append(yaml, nested, depth + 1);
+            } else {
+                yaml.append(' ').append(scalar(value)).append('\n');
+            }
+        });
+    }
+
+    /** Every string is quoted and escaped, so user input can never add keys to the file. */
+    private static String scalar(Object value) {
+        if (value instanceof Boolean || value instanceof Integer) {
+            return value.toString();
+        }
+        if (value instanceof List<?> items) {
+            List<String> parts = new ArrayList<>();
+            items.forEach(item -> parts.add(scalar(item)));
+            return "[" + String.join(", ", parts) + "]";
+        }
+        StringBuilder quoted = new StringBuilder("\"");
+        for (char c : String.valueOf(value == null ? "" : value).toCharArray()) {
+            switch (c) {
+                case '"' -> quoted.append("\\\"");
+                case '\\' -> quoted.append("\\\\");
+                default -> {
+                    if (c < 0x20 || c == 0x7f || c == 0x85 || c == 0x2028 || c == 0x2029) {
+                        quoted.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        quoted.append(c);
+                    }
+                }
+            }
+        }
+        return quoted.append('"').toString();
+    }
+}

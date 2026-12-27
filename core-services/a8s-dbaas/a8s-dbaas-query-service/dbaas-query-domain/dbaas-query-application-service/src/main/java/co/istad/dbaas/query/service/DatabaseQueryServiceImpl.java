@@ -23,6 +23,9 @@ public class DatabaseQueryServiceImpl implements GetDatabaseSummaryUseCase {
 
     @Override
     public List<DatabaseSummaryProjection> getSummariesByWorkspaceId(UUID workspaceId) {
-        return repositoryPort.findAllByWorkspaceId(workspaceId);
+        return repositoryPort.findAllByWorkspaceId(workspaceId)
+                .stream()
+                .filter(database -> !"TERMINATED".equals(database.getStatus()))
+                .toList();
     }
 }

@@ -9,6 +9,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -16,8 +17,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -41,15 +44,21 @@ public class GitHubGitOpsRepositoryAdapter implements GitOpsRepositoryPort {
 
     @Override
     public String commitFile(String filePath, String content, String commitMessage) {
+        return commitFileToRepo(properties.getRepoUrl(), filePath, content, commitMessage);
+    }
+
+    @Override
+    public String commitFileToRepo(String repoUrl, String filePath, String content, String commitMessage) {
+        String effectiveRepoUrl = StringUtils.hasText(repoUrl) ? repoUrl.trim() : properties.getRepoUrl();
         String token = properties.getGithubToken();
         if (!StringUtils.hasText(token)) {
             throw new IllegalStateException(
                     "GITOPS_GITHUB_TOKEN is not configured on dbaas-command. "
                             + "Set GITOPS_GITHUB_TOKEN (fine-grained GitHub PAT with Contents: Read and write on "
-                            + properties.getRepoUrl() + ") and restart dbaas-command.");
+                            + effectiveRepoUrl + ") and restart dbaas-command.");
         }
 
-        String[] ownerRepo = parseOwnerRepo(properties.getRepoUrl());
+        String[] ownerRepo = parseOwnerRepo(effectiveRepoUrl);
         String branch = StringUtils.hasText(properties.getDefaultRevision()) ? properties.getDefaultRevision() : "master";
         String apiBase = properties.getGithubApiUrl().replaceAll("/+$", "");
         String encodedPath = encodePathSegments(filePath);
@@ -96,13 +105,18 @@ public class GitHubGitOpsRepositoryAdapter implements GitOpsRepositoryPort {
 
     @Override
     public void deleteFile(String filePath, String commitMessage) {
+        deleteFileFromRepo(properties.getRepoUrl(), filePath, commitMessage);
+    }
+
+    @Override
+    public void deleteFileFromRepo(String repoUrl, String filePath, String commitMessage) {
+        String effectiveRepoUrl = StringUtils.hasText(repoUrl) ? repoUrl.trim() : properties.getRepoUrl();
         String token = properties.getGithubToken();
         if (!StringUtils.hasText(token)) {
-            log.warn("Skipping GitHub delete for '{}' because GITOPS_GITHUB_TOKEN is not set", filePath);
-            return;
+            throw new IllegalStateException("GITOPS_GITHUB_TOKEN is not configured on dbaas-command.");
         }
 
-        String[] ownerRepo = parseOwnerRepo(properties.getRepoUrl());
+        String[] ownerRepo = parseOwnerRepo(effectiveRepoUrl);
         String branch = StringUtils.hasText(properties.getDefaultRevision()) ? properties.getDefaultRevision() : "master";
         String apiBase = properties.getGithubApiUrl().replaceAll("/+$", "");
         String encodedPath = encodePathSegments(filePath);
@@ -134,15 +148,58 @@ public class GitHubGitOpsRepositoryAdapter implements GitOpsRepositoryPort {
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
                 log.info("Deleted GitOps values '{}' from {}/{}", filePath, ownerRepo[0], ownerRepo[1]);
             } else {
-                log.warn("GitHub delete returned HTTP {} for '{}': {}", response.statusCode(), filePath, response.body());
+                throw new IllegalStateException(
+                        "GitHub Contents API returned HTTP " + response.statusCode() + ": " + response.body());
             }
+        } catch (IllegalStateException ex) {
+            throw ex;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while deleting GitOps values from GitHub.", ex);
         } catch (Exception ex) {
-            log.warn("Failed to delete '{}' from GitHub: {}", filePath, ex.getMessage());
+            throw new IllegalStateException("Failed to delete GitOps values from GitHub: " + ex.getMessage(), ex);
+        }
+    }
+
+    @Override
+    public List<String> listFiles(String repoUrl) {
+        String token = properties.getGithubToken();
+        if (!StringUtils.hasText(token)) {
+            throw new IllegalStateException("GITOPS_GITHUB_TOKEN is not configured on dbaas-command.");
+        }
+        String[] ownerRepo = parseOwnerRepo(repoUrl);
+        String url = String.format("%s/repos/%s/%s/git/trees/%s?recursive=1",
+                properties.getGithubApiUrl().replaceAll("/+$", ""), ownerRepo[0], ownerRepo[1],
+                URLEncoder.encode(properties.getDefaultRevision(), StandardCharsets.UTF_8));
+        try {
+            HttpResponse<String> response = httpClient.send(HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(20))
+                    .header("Accept", "application/vnd.github+json")
+                    .header("Authorization", "Bearer " + token.trim())
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .GET()
+                    .build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            JsonNode root = response.statusCode() == 200 ? objectMapper.readTree(response.body()) : null;
+            if (root == null || root.path("truncated").asBoolean()) {
+                throw new IllegalStateException("Could not list the GitOps repository (HTTP " + response.statusCode() + ").");
+            }
+            List<String> paths = new ArrayList<>();
+            root.path("tree").forEach(node -> paths.add(node.path("path").asText()));
+            return paths;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while listing the GitOps repository.", ex);
+        } catch (IOException ex) {
+            throw new IllegalStateException("Could not list the GitOps repository: " + ex.getMessage(), ex);
         }
     }
 
     @Override
     public String getRepoUrl() { return properties.getRepoUrl(); }
+
+    @Override
+    public String getSingleDbRepoUrl() { return properties.getSingleDbRepoUrl(); }
 
     @Override
     public String getDefaultRevision() { return properties.getDefaultRevision(); }
@@ -153,25 +210,25 @@ public class GitHubGitOpsRepositoryAdapter implements GitOpsRepositoryPort {
     @Override
     public String getHaDbChartPath() { return properties.getHaDbChartPath(); }
 
-    private String fetchExistingFileSha(String contentsUrl, String branch, String token) {
-        try {
-            HttpRequest getReq = HttpRequest.newBuilder()
-                    .uri(URI.create(contentsUrl + "?ref=" + URLEncoder.encode(branch, StandardCharsets.UTF_8)))
-                    .timeout(Duration.ofSeconds(15))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("Authorization", "Bearer " + token.trim())
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .GET()
-                    .build();
-            HttpResponse<String> response = httpClient.send(getReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (response.statusCode() == 200) {
-                JsonNode node = objectMapper.readTree(response.body());
-                return node.path("sha").asText(null);
-            }
-        } catch (Exception ex) {
-            log.debug("Checking existing file sha returned: {}", ex.getMessage());
+    private String fetchExistingFileSha(String contentsUrl, String branch, String token) throws IOException, InterruptedException {
+        HttpRequest getReq = HttpRequest.newBuilder()
+                .uri(URI.create(contentsUrl + "?ref=" + URLEncoder.encode(branch, StandardCharsets.UTF_8)))
+                .timeout(Duration.ofSeconds(15))
+                .header("Accept", "application/vnd.github+json")
+                .header("Authorization", "Bearer " + token.trim())
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .GET()
+                .build();
+        HttpResponse<String> response = httpClient.send(getReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (response.statusCode() == 404) {
+            return null;
         }
-        return null;
+        if (response.statusCode() != 200) {
+            // Treating this as "no such file" would report a delete that never happened.
+            throw new IllegalStateException(
+                    "GitHub Contents API returned HTTP " + response.statusCode() + ": " + response.body());
+        }
+        return objectMapper.readTree(response.body()).path("sha").asText(null);
     }
 
     private String[] parseOwnerRepo(String repoUrl) {

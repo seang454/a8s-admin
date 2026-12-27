@@ -33,7 +33,7 @@ public class A8sResourceServerSecurityConfig {
     @Bean
     @ConditionalOnMissingBean(WorkspaceOwnershipGuard.class)
     public WorkspaceOwnershipGuard workspaceOwnershipGuard(
-            @Value("${a8s.security.workspace-verify-base-url:http://localhost:8080}") String gatewayBaseUrl
+            @Value("${a8s.security.workspace-verify-base-url:http://localhost:9999}") String gatewayBaseUrl
     ) {
         return new WorkspaceOwnershipGuard(gatewayBaseUrl);
     }

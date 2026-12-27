@@ -11,9 +11,15 @@ public interface GitOpsDbClusterUseCase {
 
     Map<String, Object> deployClusterDatabase(String namespace, Map<String, Object> payload);
 
+    Map<String, Object> deploySingleDatabase(String namespace, Map<String, Object> payload);
+
+    /** Removes the GitOps file of a database_deployments row, whether it is a single database or a cluster. */
+    Map<String, Object> deleteDatabaseDeployment(String deploymentId, String namespace, String releaseName, String engine, String targetClusterNameOverride);
+
     List<Map<String, Object>> listClusters(String namespace);
 
     Optional<Map<String, Object>> getCluster(String namespace, String clusterId);
 
-    Map<String, Object> deleteClusterDatabase(String namespace, String clusterId, String targetClusterNameOverride);
+    /** Empty when no such cluster is known in the namespace. */
+    Optional<Map<String, Object>> deleteClusterDatabase(String namespace, String clusterId, String targetClusterNameOverride);
 }

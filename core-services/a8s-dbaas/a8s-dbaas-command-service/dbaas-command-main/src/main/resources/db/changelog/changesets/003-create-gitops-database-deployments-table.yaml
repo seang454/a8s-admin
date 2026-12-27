@@ -1,0 +1,58 @@
+databaseChangeLog:
+  - changeSet:
+      id: 003-create-gitops-database-deployments-table
+      author: a8s
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - tableExists:
+                tableName: gitops_database_deployments
+      changes:
+        - createTable:
+            tableName: gitops_database_deployments
+            columns:
+              - column:
+                  name: id
+                  type: VARCHAR(400)
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: kind
+                  type: VARCHAR(20)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: deployment_id
+                  type: VARCHAR(64)
+              - column:
+                  name: target_cluster_name
+                  type: VARCHAR(100)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: namespace
+                  type: VARCHAR(100)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: release_name
+                  type: VARCHAR(100)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: details_json
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created_at
+                  type: TIMESTAMP
+                  constraints:
+                    nullable: false
+        - createIndex:
+            tableName: gitops_database_deployments
+            indexName: idx_gitops_db_deployment_id
+            columns:
+              - column:
+                  name: deployment_id
