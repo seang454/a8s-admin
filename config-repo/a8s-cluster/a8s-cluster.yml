@@ -89,6 +89,8 @@ platform:
     central-thanos-endpoint: ${CENTRAL_THANOS_ENDPOINT:https://thanos-querier.seang.shop}
     # Public IP that central monitoring connects from; shown to users who choose gRPC
     central-egress-ip: ${CENTRAL_EGRESS_IP:}
+    # Warns owners whose gRPC port lets A8S in. Set to false if A8S and central monitoring share one public IP
+    check-open-grpc-port: ${CHECK_OPEN_GRPC_PORT:true}
     central-query-user: ${CENTRAL_QUERY_USER:}
     central-query-password: ${CENTRAL_QUERY_PASSWORD:}
     thanos-grpc-port: ${THANOS_GRPC_PORT:10901}

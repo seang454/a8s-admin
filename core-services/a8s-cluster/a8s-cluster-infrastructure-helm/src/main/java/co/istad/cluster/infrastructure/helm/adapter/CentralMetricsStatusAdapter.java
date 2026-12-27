@@ -1,6 +1,7 @@
 package co.istad.cluster.infrastructure.helm.adapter;
 
 import co.istad.cluster.domain.aggregate.ClusterAggregate;
+import co.istad.cluster.domain.enums.ClusterStatus;
 import co.istad.cluster.infrastructure.helm.config.PlatformTelemetryProperties;
 import co.istad.cluster.service.dto.ClusterMetricsStatus;
 import co.istad.cluster.service.dto.ClusterMetricsStatus.State;
@@ -22,6 +23,7 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Asks central monitoring when it last saw a cluster, instead of guessing from an open port. */
@@ -35,6 +37,7 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
     private static final long CACHE_MILLIS = 15_000;
 
     private final PlatformTelemetryProperties properties;
+    private OpenPortCheck openPort = new OpenPortCheck();
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build();
     private final Map<UUID, Cached> cache = new ConcurrentHashMap<>();
@@ -54,7 +57,15 @@ public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
         if (cached != null && cached.until() > now && cached.setup().equals(setup)) {
             return cached.status();
         }
+        // Side by side: a port that is closed as it should be takes three seconds to say so.
+        var open = CompletableFuture.supplyAsync(() -> address != null && properties.isCheckOpenGrpcPort()
+                && cluster.getStatus() == ClusterStatus.ACTIVE
+                && openPort.isOpen(cluster.getMetricsHost(), Integer.parseInt(address.substring(address.lastIndexOf(':') + 1))));
         ClusterMetricsStatus status = ask(cluster.getId(), mode, address);
+        if (open.join()) {
+            String allowed = properties.getCentralEgressIp();
+            status = status.openToOthers(allowed != null && !allowed.isBlank() ? allowed.trim() : null);
+        }
         cache.values().removeIf(entry -> entry.until() <= now);
         cache.put(cluster.getId(), new Cached(status, setup, now + CACHE_MILLIS));
         return status;
