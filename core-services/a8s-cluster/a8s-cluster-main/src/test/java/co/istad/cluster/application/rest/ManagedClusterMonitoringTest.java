@@ -31,7 +31,7 @@ class ManagedClusterMonitoringTest {
     private final AgentProperties agent = mock(AgentProperties.class);
     private final ClusterRepositoryPort repository = mock(ClusterRepositoryPort.class);
     private final AdminClusterController controller = new AdminClusterController(create, get, null, agent,
-            mock(AgentSessionRegistry.class), null, null, null, repository);
+            mock(AgentSessionRegistry.class), null, null, null, repository, null);
     private final ClusterAggregate cluster = new ClusterAggregate();
 
     @BeforeEach

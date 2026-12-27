@@ -22,5 +22,9 @@ public class PlatformTelemetryProperties {
     private String otlpAuthUser = "";
     private String otlpAuthPassword = "";
     private String spokeMetricsMode = "thanos_sidecar";
+    /** Where to ask whether a cluster's metrics arrive; centralThanosEndpoint answers for Thanos Sidecar. */
+    private String centralPrometheusUrl = "https://prometheus.seang.shop";
+    private String centralQueryUser = "";
+    private String centralQueryPassword = "";
     private int thanosGrpcPort = 10901;
 }

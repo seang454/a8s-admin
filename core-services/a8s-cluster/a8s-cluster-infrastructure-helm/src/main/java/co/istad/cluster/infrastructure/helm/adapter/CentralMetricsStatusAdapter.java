@@ -1,0 +1,102 @@
+package co.istad.cluster.infrastructure.helm.adapter;
+
+import co.istad.cluster.domain.aggregate.ClusterAggregate;
+import co.istad.cluster.infrastructure.helm.config.PlatformTelemetryProperties;
+import co.istad.cluster.service.dto.ClusterMetricsStatus;
+import co.istad.cluster.service.dto.ClusterMetricsStatus.State;
+import co.istad.cluster.service.port.output.ClusterMetricsStatusPort;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/** Asks central monitoring when it last saw a cluster, instead of guessing from an open port. */
+@Component
+@RequiredArgsConstructor
+@Slf4j
+public class CentralMetricsStatusAdapter implements ClusterMetricsStatusPort {
+
+    /** Prometheus itself treats a series as gone after five minutes without a new value. */
+    private static final long STALE_AFTER_SECONDS = 300;
+    private static final long CACHE_MILLIS = 15_000;
+
+    private final PlatformTelemetryProperties properties;
+    private final ObjectMapper json = new ObjectMapper();
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build();
+    private final Map<UUID, Cached> cache = new ConcurrentHashMap<>();
+
+    private record Cached(ClusterMetricsStatus status, String mode, long until) {}
+
+    @Override
+    public ClusterMetricsStatus check(ClusterAggregate cluster) {
+        String chosen = cluster.getSpokeMetricsMode();
+        String mode = (chosen != null && !chosen.isBlank() ? chosen : properties.getSpokeMetricsMode()).trim().toLowerCase();
+        long now = System.currentTimeMillis();
+        Cached cached = cache.get(cluster.getId());
+        if (cached != null && cached.until() > now && cached.mode().equals(mode)) {
+            return cached.status();
+        }
+        ClusterMetricsStatus status = ask(cluster.getId(), mode);
+        cache.values().removeIf(entry -> entry.until() <= now);
+        cache.put(cluster.getId(), new Cached(status, mode, now + CACHE_MILLIS));
+        return status;
+    }
+
+    private ClusterMetricsStatus ask(UUID clusterId, String mode) {
+        // Sent metrics are stored in the central Prometheus; the others are only visible through Thanos.
+        boolean sent = "remote_write".equals(mode);
+        try {
+            return judge(mode, lastSeen(sent ? properties.getCentralPrometheusUrl() : properties.getCentralThanosEndpoint(), clusterId));
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ex) {
+            log.warn("Central monitoring did not answer about cluster {}: {}", clusterId, ex.getMessage());
+        }
+        return new ClusterMetricsStatus(State.UNKNOWN, mode, null);
+    }
+
+    private static ClusterMetricsStatus judge(String mode, Long secondsAgo) {
+        boolean fresh = secondsAgo != null && secondsAgo <= STALE_AFTER_SECONDS;
+        return new ClusterMetricsStatus(fresh ? State.RECEIVING : State.NOT_RECEIVING, mode, secondsAgo);
+    }
+
+    /** @return seconds since the last value, or null when there was none in six hours */
+    private Long lastSeen(String baseUrl, UUID clusterId) throws IOException, InterruptedException {
+        String series = "timestamp(up{cluster_id=\"" + clusterId + "\"})";
+        String query = "max(" + series + ") or max(max_over_time(" + series + "[6h:1m]))";
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseUrl.trim().replaceAll("/+$", "")
+                        + "/api/v1/query?query=" + URLEncoder.encode(query, StandardCharsets.UTF_8)))
+                .timeout(Duration.ofSeconds(8)).header("Accept", "application/json");
+        String user = properties.getCentralQueryUser();
+        if (user != null && !user.isBlank()) {
+            request.header("Authorization", "Basic " + Base64.getEncoder().encodeToString(
+                    (user.trim() + ":" + properties.getCentralQueryPassword()).getBytes(StandardCharsets.UTF_8)));
+        }
+        HttpResponse<String> response = http.send(request.GET().build(), HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            throw new IOException(baseUrl + " answered " + response.statusCode());
+        }
+        JsonNode body = json.readTree(response.body());
+        if (!"success".equals(body.path("status").asText())) {
+            throw new IOException(baseUrl + " could not run the query");
+        }
+        JsonNode sample = body.path("data").path("result").path(0).path("value");
+        if (!sample.has(1)) return null;
+        // Both come from the central clock, so this machine's clock does not matter.
+        return Math.max(0, Math.round(sample.get(0).asDouble() - Double.parseDouble(sample.get(1).asText())));
+    }
+}

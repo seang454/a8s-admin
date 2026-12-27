@@ -16,6 +16,7 @@ import co.istad.cluster.domain.aggregate.ClusterAggregate;
 import co.istad.cluster.service.dto.ArgoCdAgentStatusInfo;
 import co.istad.cluster.service.dto.ArgoCdPortForwardInfo;
 import co.istad.cluster.service.dto.ClusterCompatibilityReport;
+import co.istad.cluster.service.dto.ClusterMetricsStatus;
 import co.istad.cluster.service.dto.ClusterRemovalPlan;
 import co.istad.cluster.service.dto.LonghornPortForwardInfo;
 import co.istad.cluster.service.port.input.CreateClusterUseCase;
@@ -23,6 +24,7 @@ import co.istad.cluster.service.port.input.DeleteClusterUseCase;
 import co.istad.cluster.service.port.input.GetClusterUseCase;
 import co.istad.cluster.service.port.input.RebootstrapClusterUseCase;
 import co.istad.cluster.service.port.output.ClusterBootstrapPort;
+import co.istad.cluster.service.port.output.ClusterMetricsStatusPort;
 import co.istad.cluster.service.port.output.ClusterRepositoryPort;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -53,6 +55,7 @@ public class ClusterController {
     private final AgentWebSocketHandler agentWebSocketHandler;
     private final ClusterRepositoryPort clusterRepositoryPort;
     private final PlanEntitlementGuard planEntitlementGuard;
+    private final ClusterMetricsStatusPort clusterMetricsStatusPort;
 
     @Autowired(required = false)
     private ClusterBootstrapPort clusterBootstrapPort;
@@ -311,6 +314,19 @@ public class ClusterController {
             deleteClusterUseCase.deleteCluster(id, confirmedTools != null ? confirmedTools : java.util.Set.of());
         }
         return ResponseEntity.noContent().build();
+    }
+
+    /** Whether central monitoring receives this cluster's metrics. */
+    @GetMapping("/{id}/metrics-status")
+    public ResponseEntity<ClusterMetricsStatus> getMetricsStatus(@PathVariable UUID id, Authentication authentication) {
+        ClusterAggregate cluster = getClusterUseCase.getClusterById(id).orElse(null);
+        if (cluster == null) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!canAccessCluster(cluster, authentication, true)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        return ResponseEntity.ok(clusterMetricsStatusPort.check(cluster));
     }
 
     /** What removing this cluster would delete. Read only. */

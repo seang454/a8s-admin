@@ -85,6 +85,10 @@ platform:
     otlp-auth-user: ${OTLP_AUTH_USER:}
     otlp-auth-password: ${OTLP_AUTH_PASSWORD:}
     spoke-metrics-mode: ${SPOKE_METRICS_MODE:thanos_sidecar}
+    central-prometheus-url: ${CENTRAL_PROMETHEUS_URL:https://prometheus.seang.shop}
+    central-thanos-endpoint: ${CENTRAL_THANOS_ENDPOINT:https://thanos-querier.seang.shop}
+    central-query-user: ${CENTRAL_QUERY_USER:}
+    central-query-password: ${CENTRAL_QUERY_PASSWORD:}
     thanos-grpc-port: ${THANOS_GRPC_PORT:10901}
 
 logging:

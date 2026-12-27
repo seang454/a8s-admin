@@ -45,6 +45,7 @@ public class AdminClusterController {
     private final ClusterHealthAgentService clusterHealthAgentService;
     private final co.istad.cluster.application.agent.ExecTicketService execTicketService;
     private final ClusterRepositoryPort clusterRepositoryPort;
+    private final co.istad.cluster.service.port.output.ClusterMetricsStatusPort clusterMetricsStatusPort;
 
     @Autowired(required = false)
     private ClusterBootstrapPort clusterBootstrapPort;
@@ -231,6 +232,14 @@ public class AdminClusterController {
             case "SELL", "DEDICATED", "FOR_SALE" -> "SELL";
             default -> "ALL";
         };
+    }
+
+    /** Whether central monitoring receives this cluster's metrics. */
+    @GetMapping("/{id}/metrics-status")
+    public ResponseEntity<co.istad.cluster.service.dto.ClusterMetricsStatus> getMetricsStatus(@PathVariable UUID id) {
+        return getClusterUseCase.getClusterById(id)
+                .map(cluster -> ResponseEntity.ok(clusterMetricsStatusPort.check(cluster)))
+                .orElse(ResponseEntity.notFound().build());
     }
 
     @GetMapping("/{id}/health")
