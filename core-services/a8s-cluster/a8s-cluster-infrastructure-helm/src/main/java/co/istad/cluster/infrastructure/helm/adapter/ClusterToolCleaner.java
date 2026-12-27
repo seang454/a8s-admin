@@ -151,9 +151,14 @@ class ClusterToolCleaner {
         boolean firstTime = known.isEmpty()
                 && client.configMaps().inNamespace(A8S_NAMESPACE).withName("a8s-cluster-identity").get() == null;
         Map<String, String> found = new LinkedHashMap<>();
+        Map<String, String> owned = OwnerTools.find(client);
         for (Tool tool : TOOLS) {
             if (tool.viaHelm() && !"longhorn".equals(tool.key())) continue; // recorded when the add-on is installed
             note(found, "tool." + tool.key(), isInstalled(client, tool), firstTime);
+            // The owner may run it under another name; Longhorn looks the same whoever installed it.
+            if (owned.containsKey(tool.key()) && !"longhorn".equals(tool.key())) {
+                found.put("tool." + tool.key(), ALREADY_THERE);
+            }
         }
         for (Tool tool : withCore()) {
             for (String group : tool.crds().keySet()) {
@@ -180,6 +185,11 @@ class ClusterToolCleaner {
         if (!known.containsKey("tool." + key) && !isInstalled(client, tool)) {
             writeRecord(client, known, Map.of("tool." + key, BY_A8S));
         }
+    }
+
+    /** True only when the record says so; without a record nobody knows. */
+    boolean isRecordedAsOurs(KubernetesClient client, String key) {
+        return BY_A8S.equals(readRecord(client).get("tool." + key));
     }
 
     private static void note(Map<String, String> found, String key, boolean present, boolean firstTime) {

@@ -318,6 +318,15 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             // 6. Kubernetes Metrics Server (live CPU/Memory & HPA)
             inspectMetricsServer(client, results);
 
+            // 7. The owner's own tools, under any name: these lines replace the guesses above
+            Map<String, String> owned = findOwnerTools(client);
+            owned.forEach((tool, where) -> {
+                if (tool.equals(OwnerTools.WEB_PORTS) && owned.containsKey(OwnerTools.TRAEFIK)) return;
+                String name = OwnerTools.componentOf(tool);
+                results.removeIf(result -> name.equals(result.componentName()));
+                results.add(new ComponentInspectionResult(name, ComponentState.COMPATIBLE, where, where, OwnerTools.describe(tool, where)));
+            });
+
             boolean hasConflict = results.stream().anyMatch(r -> r.state() == ComponentState.CONFLICT);
             boolean canProceed = !hasConflict;
             String status = canProceed ? "COMPATIBLE" : "CONFLICT_PAUSED";
@@ -348,6 +357,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                 log.warn("Could not record the tools already on cluster '{}': {}", cluster.getName(), ex.getMessage());
             }
 
+            // Read this again right before installing. If it fails, stop: installing blindly could break the owner's tools.
+            Map<String, String> owned = findOwnerTools(client);
+            owned.forEach((tool, where) -> log.info("Cluster '{}': {} - {}", cluster.getName(), tool, OwnerTools.describe(tool, where)));
+
             // Step 3: Ensure core platform namespaces exist
             ensureNamespace(client, "databases");
             ensureNamespace(client, "cnpg-system");
@@ -356,7 +369,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
             if (isBootstrapCancelled(cluster.getId())) return false;
             // Step 3a: Provision Storage based on user selection
-            provisionStorage(client, cluster);
+            provisionStorage(client, cluster, owned);
 
             if (isBootstrapCancelled(cluster.getId())) return false;
             // Step 3b (cont): Inject Dynamic Cluster Identity & Telemetry Credentials
@@ -364,11 +377,11 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
             if (isBootstrapCancelled(cluster.getId())) return false;
             // Steps 4 & 5: Ensure Missing Prerequisites & Database Operators
-            deployMissingComponents(client, report, cluster);
+            deployMissingComponents(client, report, cluster, owned);
 
             if (isBootstrapCancelled(cluster.getId())) return false;
             // Step 5b: Stage 1 - Idempotently install Argo CD (same as Kubespray argocd_enabled: true; skip if already present)
-            if (argoCdProperties.isBootstrapEnabled()) {
+            if (argoCdProperties.isBootstrapEnabled() && !owned.containsKey(OwnerTools.ARGOCD)) {
                 deployArgoCdIfMissing(client, cluster);
             }
 
@@ -497,24 +510,63 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
     /**
      * Deploys missing operators and prerequisites safely based on the inspection report.
      */
-    private void deployMissingComponents(KubernetesClient client, ClusterCompatibilityReport report, ClusterAggregate cluster) {
+    /** The owner's own tools, wherever they run. */
+    private Map<String, String> findOwnerTools(KubernetesClient client) {
+        Map<String, String> owned = OwnerTools.find(client);
+        // Helm installs Longhorn the same way for everyone, so only A8S's own record can tell them apart.
+        if (owned.containsKey(OwnerTools.LONGHORN) && toolCleaner.isRecordedAsOurs(client, "longhorn")) {
+            owned.remove(OwnerTools.LONGHORN);
+        }
+        return owned;
+    }
+
+    /**
+     * Deploys A8S's Traefik, unless the owner already serves web traffic: two of them cannot share ports 80 and
+     * 443. One that A8S added before and that never got those ports is removed again.
+     */
+    private void deployTraefikUnlessOwned(KubernetesClient client, Map<String, String> owned) {
+        if (!OwnerTools.handlesWebTraffic(owned)) {
+            ensureTraefikIngressController(client);
+            return;
+        }
+        var ours = client.apps().daemonSets().inNamespace("a8s-system").withName("traefik-ingress");
+        DaemonSet stuck = ours.get();
+        if (stuck != null) {
+            Integer ready = stuck.getStatus() != null ? stuck.getStatus().getNumberReady() : null;
+            if (ready != null && ready > 0) {
+                ensureTraefikIngressController(client); // it works, so both get along here
+                return;
+            }
+            ours.delete();
+            client.services().inNamespace("a8s-system").withName("traefik-ingress").delete();
+            log.info("Removed A8S's own Traefik, which never started because the owner's uses ports 80 and 443.");
+        }
+        if (client.network().v1().ingressClasses().withName("traefik").get() == null) {
+            log.warn("There is no ingress class 'traefik', so sites deployed by A8S will not be reachable until the owner adds one.");
+        }
+    }
+
+    private void deployMissingComponents(KubernetesClient client, ClusterCompatibilityReport report,
+                                         ClusterAggregate cluster, Map<String, String> owned) {
         if (report != null && report.components() != null) {
             for (ComponentInspectionResult component : report.components()) {
-                if (component.state() == ComponentState.MISSING) {
+                boolean fromOwner = owned.keySet().stream()
+                        .anyMatch(tool -> component.componentName().equals(OwnerTools.componentOf(tool)));
+                if (component.state() == ComponentState.MISSING && !fromOwner) {
                     log.info("Provisioning missing component '{}' into cluster...", component.componentName());
                     switch (component.componentName()) {
                         case "StorageClass" -> {
                             // Storage is handled by provisionStorage() — skip here
                             log.info("StorageClass provisioning handled by provisionStorage(), skipping in component loop.");
                         }
-                        case "IngressController" -> ensureTraefikIngressController(client);
+                        case "IngressController" -> deployTraefikUnlessOwned(client, owned);
                         case "CertManager" -> ensureCertManager(client);
                         case "MetricsServer" -> ensureMetricsServer(client);
                         case "PostgresOperator" -> deployCloudNativePG(client);
                         case "RedisOperator" -> deployRedisOperator(client);
                         case "MongoOperator" -> deployMongoPsmdbOperator(client);
                         case "MySQLOperator" -> deployMysqlPxcOperator(client);
-                        case "CassandraOperator" -> deployK8ssandraOperator(client);
+                        case "CassandraOperator" -> deployK8ssandraOperator(client, owned);
                         case "ArgoCD" -> {
                             if (argoCdProperties.isBootstrapEnabled()) {
                                 deployArgoCdIfMissing(client, cluster);
@@ -526,8 +578,8 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             }
         }
 
-        // Failsafe: Unconditionally ensure database operators and ingress controller exist if their deployments are not yet running
-        ensureOperatorDeploymentsIfMissing(client);
+        // Failsafe: ensure database operators and ingress controller exist, except where the owner has their own
+        ensureOperatorDeploymentsIfMissing(client, owned);
     }
 
     private void ensureAllDatabaseCrds(KubernetesClient client) {
@@ -582,48 +634,48 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         }
     }
 
-    private void ensureOperatorDeploymentsIfMissing(KubernetesClient client) {
+    private void ensureOperatorDeploymentsIfMissing(KubernetesClient client, Map<String, String> owned) {
         // 0. Register all database CRDs first before starting operator pods to avoid startup race conditions
         ensureAllDatabaseCrds(client);
 
         try {
-            ensureTraefikIngressController(client);
+            deployTraefikUnlessOwned(client, owned);
         } catch (Exception ex) {
             log.warn("Check/deploy Traefik Ingress: {}", ex.getMessage());
         }
 
         try {
-            deployCloudNativePG(client);
+            if (!owned.containsKey(OwnerTools.POSTGRES)) deployCloudNativePG(client);
         } catch (Exception ex) {
             log.warn("Check/deploy PostgresOperator: {}", ex.getMessage());
         }
 
         try {
-            deployRedisOperator(client);
+            if (!owned.containsKey(OwnerTools.REDIS)) deployRedisOperator(client);
         } catch (Exception ex) {
             log.warn("Check/deploy RedisOperator: {}", ex.getMessage());
         }
 
         try {
-            deployMongoPsmdbOperator(client);
+            if (!owned.containsKey(OwnerTools.MONGODB)) deployMongoPsmdbOperator(client);
         } catch (Exception ex) {
             log.warn("Check/deploy MongoOperator: {}", ex.getMessage());
         }
 
         try {
-            deployMysqlPxcOperator(client);
+            if (!owned.containsKey(OwnerTools.MYSQL)) deployMysqlPxcOperator(client);
         } catch (Exception ex) {
             log.warn("Check/deploy MySQLOperator: {}", ex.getMessage());
         }
 
         try {
-            ensureCertManager(client);
+            if (!owned.containsKey(OwnerTools.CERT_MANAGER)) ensureCertManager(client);
         } catch (Exception ex) {
             log.warn("Check/deploy CertManager: {}", ex.getMessage());
         }
 
         try {
-            deployK8ssandraOperator(client);
+            if (!owned.containsKey(OwnerTools.CASSANDRA)) deployK8ssandraOperator(client, owned);
         } catch (Exception ex) {
             log.warn("Check/deploy CassandraOperator: {}", ex.getMessage());
         }
@@ -1361,10 +1413,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
     /**
      * Deploys K8ssandra Operator + cass-operator into databases namespace for Cassandra clusters.
      */
-    private void deployK8ssandraOperator(KubernetesClient client) {
+    private void deployK8ssandraOperator(KubernetesClient client, Map<String, String> owned) {
         log.info("Deploying K8ssandra (Cassandra) Operator into 'databases'...");
         try {
-            ensureCertManager(client);
+            if (!owned.containsKey(OwnerTools.CERT_MANAGER)) ensureCertManager(client);
             ensureNamespace(client, "databases");
 
             // CRDs for K8ssandra, Cass-Operator, Medusa, Reaper, Stargate, Control
@@ -1546,18 +1598,19 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
      * Routes storage provisioning based on the user-selected StorageProvider.
      * Called early in the bootstrap pipeline — before operators that need PVCs.
      */
-    private void provisionStorage(KubernetesClient client, ClusterAggregate cluster) {
+    private void provisionStorage(KubernetesClient client, ClusterAggregate cluster, Map<String, String> owned) {
         StorageProvider sp = cluster.getStorageProvider();
         if (sp == null) sp = StorageProvider.LOCAL_STORAGE;
 
         switch (sp) {
             case LONGHORN -> {
+                if (owned.containsKey(OwnerTools.LONGHORN)) return; // installing over it would reset the owner's settings
                 log.info("StorageProvider=LONGHORN — deploying Longhorn v1.13.0 into cluster '{}'", cluster.getName());
                 deployLonghorn(client, cluster);
             }
             case LOCAL_STORAGE -> {
                 log.info("StorageProvider=LOCAL_STORAGE — deploying local-path provisioner + fallback StorageClass into cluster '{}'", cluster.getName());
-                deployLocalPathProvisioner(client);
+                if (!owned.containsKey(OwnerTools.LOCAL_PATH)) deployLocalPathProvisioner(client);
                 ensureFallbackStorageClass(client);
             }
         }
