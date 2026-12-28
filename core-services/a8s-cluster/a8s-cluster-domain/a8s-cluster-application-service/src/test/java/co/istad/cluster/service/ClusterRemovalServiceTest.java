@@ -6,6 +6,7 @@ import co.istad.cluster.service.dto.ClusterCleanupResult;
 import co.istad.cluster.service.dto.ClusterRemovalPlan;
 import co.istad.cluster.service.exception.ClusterRemovalBlockedException;
 import co.istad.cluster.service.port.output.ClusterBootstrapPort;
+import co.istad.cluster.service.port.output.ClusterEventPublisherPort;
 import co.istad.cluster.service.port.output.ClusterRepositoryPort;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,7 +30,8 @@ class ClusterRemovalServiceTest {
 
     private final ClusterRepositoryPort repository = mock(ClusterRepositoryPort.class);
     private final ClusterBootstrapPort bootstrap = mock(ClusterBootstrapPort.class);
-    private final ClusterApplicationServiceImpl service = new ClusterApplicationServiceImpl(repository, null);
+    private final ClusterEventPublisherPort events = mock(ClusterEventPublisherPort.class);
+    private final ClusterApplicationServiceImpl service = new ClusterApplicationServiceImpl(repository, events);
     private final ClusterAggregate cluster = new ClusterAggregate();
     private final UUID id = UUID.randomUUID();
 
@@ -51,6 +53,7 @@ class ClusterRemovalServiceTest {
         service.deleteCluster(id, Set.of("longhorn"));
         verify(repository, timeout(8000)).deleteById(id);
         verify(bootstrap).removeInstalledTools(any(), org.mockito.ArgumentMatchers.eq(Set.of("longhorn")), any());
+        verify(events, timeout(3000)).publishClusterDeleted(cluster);
     }
 
     @Test
@@ -66,6 +69,7 @@ class ClusterRemovalServiceTest {
             Thread.sleep(50);
         }
         verify(repository, never()).deleteById(any());
+        verify(events, never()).publishClusterDeleted(any());
     }
 
     @Test
@@ -81,6 +85,7 @@ class ClusterRemovalServiceTest {
     void forgettingAClusterDeletesNothingOnIt() {
         service.forgetCluster(id);
         verify(repository).deleteById(id);
+        verify(events, timeout(3000)).publishClusterDeleted(cluster);
         verify(bootstrap, never()).removeInstalledTools(any(), any(), any());
     }
 

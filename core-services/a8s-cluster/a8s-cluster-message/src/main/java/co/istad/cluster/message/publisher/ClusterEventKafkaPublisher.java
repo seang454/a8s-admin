@@ -10,6 +10,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
+import java.util.Map;
+
 @Slf4j
 @Component
 @RequiredArgsConstructor
@@ -34,7 +36,9 @@ public class ClusterEventKafkaPublisher implements ClusterEventPublisherPort {
 
     @Override
     public void publishClusterDeleted(ClusterAggregate cluster) {
-        sendSafely("CLUSTER_DELETED", cluster);
+        // Only what is needed to clean up elsewhere, never the credentials that the full cluster holds
+        sendSafely("CLUSTER_DELETED", cluster, Map.of(
+                "id", cluster.getId().toString(), "name", cluster.getName() != null ? cluster.getName() : ""));
     }
 
     @Override
@@ -61,8 +65,12 @@ public class ClusterEventKafkaPublisher implements ClusterEventPublisherPort {
     }
 
     private void sendSafely(String eventType, ClusterAggregate cluster) {
+        sendSafely(eventType, cluster, cluster);
+    }
+
+    private void sendSafely(String eventType, ClusterAggregate cluster, Object payload) {
         try {
-            A8sEvent<ClusterAggregate> event = new A8sEvent<>(eventType, cluster.getId(), cluster);
+            A8sEvent<Object> event = new A8sEvent<>(eventType, cluster.getId(), payload);
             log.info("Publishing {} event for cluster ID: {}", eventType, cluster.getId());
             kafkaTemplate.send(A8sKafkaTopics.CLUSTER_EVENTS, cluster.getId().toString(), event);
         } catch (Exception ex) {

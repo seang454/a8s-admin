@@ -303,6 +303,10 @@ public class ClusterApplicationServiceImpl implements CreateClusterUseCase, GetC
         cleanupClusterWildcardDns(cluster.getId());
         repositoryPort.deleteById(cluster.getId());
         log.info("Cluster '{}' ({}) removed from A8S.", cluster.getName(), cluster.getId());
+        if (eventPublisherPort != null) {
+            // On its own: an unreachable Kafka may block for a minute, and the cluster is already gone
+            Thread.startVirtualThread(() -> eventPublisherPort.publishClusterDeleted(cluster));
+        }
     }
 
     /** A restart stops a running removal. Without this the cluster would say "removing" forever. */
