@@ -20,6 +20,10 @@ class MonitoringModeTest {
     private final ClusterAggregate cluster = new ClusterAggregate();
 
     private void bootstrapWith(String mode) {
+        run("deployPrometheusWithThanosSidecar", mode);
+    }
+
+    private void run(String step, String mode) {
         cluster.setId(new UUID(1, 2));
         cluster.setName("managed");
         cluster.setSpokeMetricsMode(mode);
@@ -27,7 +31,7 @@ class MonitoringModeTest {
         try (KubernetesClient client = new KubernetesClientBuilder()
                 .withConfig(new ConfigBuilder(Config.empty()).withMasterUrl("https://kubernetes.default.svc").withHttp2Disable(true).build())
                 .withHttpClientFactory(new AgentProxyHttpClientFactory(cluster.getId(), k8s)).build()) {
-            ReflectionTestUtils.invokeMethod(adapter, "deployPrometheusWithThanosSidecar", client, cluster);
+            ReflectionTestUtils.invokeMethod(adapter, step, client, cluster);
         }
     }
 
@@ -59,5 +63,13 @@ class MonitoringModeTest {
         bootstrapWith("thanos_sidecar");
         assertThat(portIsOpen()).isTrue();
         assertThat(sendsMetricsOut()).isFalse();
+    }
+
+    @Test
+    void onlyCustomersAppsAreProfiled() {
+        run("deployTelemetryShippers", "thanos_sidecar");
+        String collector = k8s.get("/configmaps/alloy-config").at("/data/config.alloy").asText();
+        String targets = collector.substring(collector.indexOf("discovery.relabel \"ebpf_pods\""), collector.indexOf("pyroscope.ebpf"));
+        assertThat(targets).containsPattern("__meta_kubernetes_namespace\"\\]\\s+regex\\s+= \"ws-\\.\\+\"\\s+action\\s+= \"keep\"");
     }
 }

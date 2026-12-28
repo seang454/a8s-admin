@@ -2298,6 +2298,12 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
                 discovery.relabel "ebpf_pods" {
                   targets = discovery.kubernetes.ebpf_pods.targets
+                  // Only customers' apps. The system tools were nine tenths of the data, and nobody can see them in A8S
+                  rule {
+                    source_labels = ["__meta_kubernetes_namespace"]
+                    regex         = "ws-.+"
+                    action        = "keep"
+                  }
                   rule {
                     source_labels = ["__meta_kubernetes_pod_phase"]
                     regex         = "Running"
