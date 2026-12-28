@@ -67,7 +67,8 @@ public interface ClusterBootstrapPort {
     default void syncRegistryPullSecrets(ClusterAggregate cluster) {
         // optional
     }
-    default String detectClusterPublicIp(ClusterAggregate cluster) {
-        return null;
+    /** Every public IPv4 address known for a cluster, the likeliest way in first. Not all of them have to accept visitors. */
+    default java.util.Set<String> publicAddresses(ClusterAggregate cluster) {
+        return java.util.Set.of();
     }
 }

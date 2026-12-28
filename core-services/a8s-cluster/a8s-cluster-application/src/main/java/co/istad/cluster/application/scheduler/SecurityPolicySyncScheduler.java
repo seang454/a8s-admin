@@ -20,6 +20,9 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Periodically polls Kubernetes PolicyReport CRDs (wgpolicyk8s.io/v1alpha2) from connected
@@ -54,7 +57,10 @@ public class SecurityPolicySyncScheduler {
     @Value("${a8s.dns.platform-domain:seang.shop}")
     private String defaultPlatformDomain;
 
-    private final java.util.Set<java.util.UUID> dnsSyncedClusters = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Where each cluster's DNS record points, as last written by this run of the service. */
+    private final Map<UUID, String> dnsTargets = new ConcurrentHashMap<>();
+    /** The last reason a record could not be written, so the log says it once and not every two minutes. */
+    private final Map<UUID, String> dnsProblems = new ConcurrentHashMap<>();
 
     public SecurityPolicySyncScheduler(
             GetClusterUseCase getClusterUseCase,
@@ -92,7 +98,7 @@ public class SecurityPolicySyncScheduler {
                 continue; // syncing would put back what the removal is taking away
             }
             try {
-                ensureClusterWildcardDnsSynced(cluster);
+                syncWildcardDns(cluster);
             } catch (Exception ex) {
                 log.debug("Skipping scheduled wildcard DNS sync for cluster '{}': {}",
                         cluster != null ? cluster.getName() : "unknown", ex.getMessage());
@@ -132,55 +138,67 @@ public class SecurityPolicySyncScheduler {
         }
     }
 
-    private void ensureClusterWildcardDnsSynced(ClusterAggregate cluster) {
-        if (cluster == null || cluster.getId() == null || dnsSyncedClusters.contains(cluster.getId())) {
+    /** Points *.&lt;cluster domain&gt; at an address where the cluster really answers, and follows it when that changes. */
+    void syncWildcardDns(ClusterAggregate cluster) {
+        if (cluster == null || cluster.getId() == null) return;
+        String base = defaultPlatformDomain != null && !defaultPlatformDomain.isBlank() ? defaultPlatformDomain.trim() : "seang.shop";
+        String domain = cluster.getDefaultIngressDomain();
+        if (domain == null || domain.isBlank() || domain.equalsIgnoreCase(base)) {
+            domain = "c-" + cluster.getId().toString().replace("-", "").substring(0, 8) + "." + base;
+        } else if (!domain.toLowerCase(java.util.Locale.ROOT).endsWith("." + base.toLowerCase(java.util.Locale.ROOT))) {
+            return; // the owner's own domain: only they can change its DNS
+        }
+
+        Set<String> known = clusterBootstrapPort.publicAddresses(cluster);
+        if (known == null || known.isEmpty()) {
+            dnsProblem(cluster, domain, "no public IP address was found for the cluster");
             return;
         }
-        String publicIp = clusterBootstrapPort.detectClusterPublicIp(cluster);
-        if (publicIp == null || publicIp.isBlank()) {
+        String current = dnsTargets.get(cluster.getId());
+        if (current != null && known.contains(current) && (opens(current, 443) || opens(current, 80))) return;
+        // Apps need HTTPS, and Let's Encrypt needs HTTP to issue the certificate for it: best is an address with both
+        String target = known.stream().filter(ip -> opens(ip, 443) && opens(ip, 80)).findFirst()
+                .or(() -> known.stream().filter(ip -> opens(ip, 443) || opens(ip, 80)).findFirst()).orElse(null);
+        if (target == null) {
+            dnsProblem(cluster, domain, "ports 80 and 443 are closed on " + String.join(", ", known));
             return;
-        }
-        // Never overwrite DNS with an outbound-only Cloud NAT IP that drops inbound HTTP/HTTPS
-        if (!isPortReachable(publicIp, 80, 2000) && !isPortReachable(publicIp, 443, 2000)) {
-            log.debug("Skipping automatic wildcard DNS sync for '{}': detected IP {} is not reachable on port 80/443 (likely outbound-only NAT).",
-                    cluster.getName(), publicIp);
-            return;
-        }
-        String baseDomain = (defaultPlatformDomain != null && !defaultPlatformDomain.isBlank())
-                ? defaultPlatformDomain.trim()
-                : "seang.shop";
-        String clusterDomain = cluster.getDefaultIngressDomain();
-        if (clusterDomain == null || clusterDomain.isBlank() || clusterDomain.equalsIgnoreCase(baseDomain)) {
-            String shortId = cluster.getId().toString().replace("-", "").substring(0, 8);
-            clusterDomain = "c-" + shortId + "." + baseDomain;
         }
         try {
             String url = (dnsServiceUrl != null && !dnsServiceUrl.isBlank()
-                    ? dnsServiceUrl.replaceAll("/+$", "")
-                    : "http://localhost:20268") + "/api/v1/dns-records/cluster-wildcard";
+                    ? dnsServiceUrl.replaceAll("/+$", "") : "http://localhost:20268") + "/api/v1/dns-records/cluster-wildcard";
             Map<String, Object> body = Map.of(
-                    "workspaceId", cluster.getWorkspaceId() != null ? cluster.getWorkspaceId().toString() : cluster.getId().toString(),
+                    "workspaceId", String.valueOf(cluster.getWorkspaceId() != null ? cluster.getWorkspaceId() : cluster.getId()),
                     "clusterId", cluster.getId().toString(),
-                    "clusterDomain", clusterDomain,
-                    "targetIp", publicIp
-            );
-            HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(10))
+                    "clusterDomain", domain,
+                    "targetIp", target);
+            HttpResponse<String> answer = httpClient.send(HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(20))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
-                    .build();
-            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
-            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                dnsSyncedClusters.add(cluster.getId());
-                log.info("Auto-synced Cloudflare wildcard DNS *.{} -> {} for cluster '{}'.",
-                        clusterDomain, publicIp, cluster.getName());
-            } else {
-                log.debug("DNS wildcard sync for '{}' returned HTTP {}: {}", cluster.getName(), resp.statusCode(), resp.body());
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            if (answer.statusCode() / 100 != 2) {
+                dnsProblem(cluster, domain, "the DNS service answered HTTP " + answer.statusCode() + " " + answer.body());
+                return;
             }
+            dnsTargets.put(cluster.getId(), target);
+            dnsProblems.remove(cluster.getId());
+            log.info("DNS record *.{} now points to {} for cluster '{}'{}", domain, target, cluster.getName(),
+                    current != null ? " (was " + current + ")" : "");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         } catch (Exception ex) {
-            log.debug("Could not sync wildcard DNS for cluster '{}': {}", cluster.getName(), ex.getMessage());
+            dnsProblem(cluster, domain, "the DNS service could not be reached: " + ex.getMessage());
         }
+    }
+
+    private void dnsProblem(ClusterAggregate cluster, String domain, String reason) {
+        if (!reason.equals(dnsProblems.put(cluster.getId(), reason))) {
+            log.warn("Apps on cluster '{}' cannot be opened yet. The DNS record *.{} was not written: {}", cluster.getName(), domain, reason);
+        }
+    }
+
+    boolean opens(String ip, int port) {
+        return isPortReachable(ip, port, 2000);
     }
 
     private static boolean isPortReachable(String ip, int port, int timeoutMs) {

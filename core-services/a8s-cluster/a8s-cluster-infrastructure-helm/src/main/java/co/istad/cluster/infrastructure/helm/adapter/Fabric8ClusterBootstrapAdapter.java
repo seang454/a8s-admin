@@ -4400,67 +4400,48 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
     }
 
     @Override
-    public String detectClusterPublicIp(ClusterAggregate cluster) {
-        if (cluster == null || cluster.getId() == null) return null;
-        String fromEndpoint = extractPublicIpv4FromText(cluster.getApiServerEndpoint());
-        if (fromEndpoint != null) return fromEndpoint;
-
-        String fromAgentRemote = extractPublicIpv4FromText(agentProxyPort.getAgentRemoteIp(cluster.getId()));
-        if (fromAgentRemote != null) return fromAgentRemote;
-
+    public java.util.Set<String> publicAddresses(ClusterAggregate cluster) {
+        java.util.Set<String> found = new java.util.LinkedHashSet<>();
+        if (cluster == null || cluster.getId() == null) return found;
         boolean hasKubeconfig = cluster.getKubeconfigEncrypted() != null && !cluster.getKubeconfigEncrypted().isBlank();
-        boolean agentOnline = agentProxyPort.isAgentConnected(cluster.getId());
-        if (!hasKubeconfig && !agentOnline) return null;
-
-        try (KubernetesClient client = getClient(cluster)) {
-            // 1. Check LoadBalancer Services (e.g. a8s-system/traefik-ingress)
-            for (String ns : List.of("a8s-system", "ingress-nginx", "kube-system")) {
-                try {
-                    ServiceList svcs = client.services().inNamespace(ns).list();
-                    if (svcs != null && svcs.getItems() != null) {
-                        for (Service s : svcs.getItems()) {
-                            if (s.getStatus() != null && s.getStatus().getLoadBalancer() != null
-                                    && s.getStatus().getLoadBalancer().getIngress() != null) {
-                                for (LoadBalancerIngress ing : s.getStatus().getLoadBalancer().getIngress()) {
-                                    String ip = extractPublicIpv4FromText(ing.getIp());
-                                    if (ip != null) return ip;
-                                }
-                            }
-                            if (s.getSpec() != null && s.getSpec().getExternalIPs() != null) {
-                                for (String ext : s.getSpec().getExternalIPs()) {
-                                    String ip = extractPublicIpv4FromText(ext);
-                                    if (ip != null) return ip;
-                                }
-                            }
-                        }
+        if (hasKubeconfig || agentProxyPort.isAgentConnected(cluster.getId())) {
+            try (KubernetesClient client = getClient(cluster)) {
+                for (Service service : client.services().inAnyNamespace().list().getItems()) {
+                    if (service.getSpec() == null) continue;
+                    if (service.getStatus() != null && service.getStatus().getLoadBalancer() != null
+                            && service.getStatus().getLoadBalancer().getIngress() != null) {
+                        service.getStatus().getLoadBalancer().getIngress().forEach(way -> addPublicIpv4(found, way.getIp()));
                     }
-                } catch (Exception ignored) {}
-            }
-
-            // 2. Check Node ExternalIP addresses and annotations
-            NodeList nodes = client.nodes().list();
-            if (nodes != null && nodes.getItems() != null) {
-                for (Node n : nodes.getItems()) {
-                    if (n.getStatus() != null && n.getStatus().getAddresses() != null) {
-                        for (NodeAddress addr : n.getStatus().getAddresses()) {
-                            if ("ExternalIP".equalsIgnoreCase(addr.getType())) {
-                                String ip = extractPublicIpv4FromText(addr.getAddress());
-                                if (ip != null) return ip;
-                            }
-                        }
-                    }
-                    if (n.getMetadata() != null && n.getMetadata().getAnnotations() != null) {
-                        for (String val : n.getMetadata().getAnnotations().values()) {
-                            String ip = extractPublicIpv4FromText(val);
-                            if (ip != null) return ip;
-                        }
+                    if (service.getSpec().getExternalIPs() != null) {
+                        service.getSpec().getExternalIPs().forEach(ip -> addPublicIpv4(found, ip));
                     }
                 }
+                java.util.Set<String> noted = new java.util.LinkedHashSet<>();
+                for (Node node : client.nodes().list().getItems()) {
+                    if (node.getStatus() != null && node.getStatus().getAddresses() != null) {
+                        node.getStatus().getAddresses().forEach(address -> addPublicIpv4(found, address.getAddress()));
+                    }
+                    if (node.getMetadata().getAnnotations() != null) {
+                        node.getMetadata().getAnnotations().forEach((key, value) -> {
+                            if (key.toLowerCase(java.util.Locale.ROOT).endsWith("ip")) addPublicIpv4(noted, value);
+                        });
+                    }
+                }
+                found.addAll(noted);
+            } catch (Exception ex) {
+                log.debug("Could not read the addresses of cluster '{}': {}", cluster.getName(), ex.getMessage());
             }
-        } catch (Exception ex) {
-            log.debug("Could not detect public IP for cluster '{}': {}", cluster.getName(), ex.getMessage());
         }
-        return null;
+        addPublicIpv4(found, cluster.getMetricsHost()); // the owner typed this one, for central monitoring
+        addPublicIpv4(found, cluster.getApiServerEndpoint());
+        // Last: behind a router this is where the cluster goes out, often not where visitors come in
+        addPublicIpv4(found, agentProxyPort.getAgentRemoteIp(cluster.getId()));
+        return found;
+    }
+
+    private static void addPublicIpv4(java.util.Set<String> found, String text) {
+        String ip = extractPublicIpv4FromText(text);
+        if (ip != null) found.add(ip);
     }
 
     private static String extractPublicIpv4FromText(String text) {

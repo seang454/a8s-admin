@@ -25,6 +25,14 @@ class FakeKubernetes implements AgentProxyPort {
     final Set<String> undeletable = new TreeSet<>();
     boolean online = true;
     boolean helmWorks = true;
+    /** Where the agent's connection comes from. */
+    String remoteIp;
+
+    @Override
+    public String getAgentRemoteIp(UUID clusterId) {
+        return remoteIp;
+    }
+
     /** The service address Argo CD answers on, e.g. "http:argocd-server:80". Any other one is reset. */
     String argoCd;
     /** What a proxied service answers, instead of a page. */

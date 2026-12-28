@@ -49,9 +49,7 @@ public class CloudflareDnsAdapter implements DnsProviderPort {
         int effectiveTtl = ttl > 0 ? ttl : 1; // 1 = Auto in Cloudflare
 
         if (!isConfigured()) {
-            log.warn("Cloudflare API token or zone-id not configured (set CLOUDFLARE_API_TOKEN & CLOUDFLARE_ZONE_ID). Skipping live DNS sync for {} -> {}",
-                    normalizedHost, normalizedTarget);
-            return "cf_local_" + UUID.randomUUID().toString().substring(0, 8);
+            throw new IllegalStateException("Cloudflare access is not set up. Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID.");
         }
 
         Map<String, Object> body = new LinkedHashMap<>();

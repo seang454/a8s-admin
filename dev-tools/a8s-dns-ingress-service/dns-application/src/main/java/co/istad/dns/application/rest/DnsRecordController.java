@@ -101,18 +101,22 @@ public class DnsRecordController {
             return ResponseEntity.badRequest().body(Map.of("message", "workspaceId, clusterId, clusterDomain, and targetIp are required."));
         }
         String wildcardHost = clusterDomain.startsWith("*.") ? clusterDomain : "*." + clusterDomain;
-        DnsRecordAggregate saved = createDnsRecordUseCase.createDnsRecord(
-                new CreateDnsRecordUseCase.CreateDnsRecordCommand(
-                        workspaceId,
-                        clusterId,
-                        wildcardHost,
-                        DnsRecordType.A,
-                        targetIp,
-                        1,
-                        false
-                )
-        );
-        return ResponseEntity.status(HttpStatus.CREATED).body(DnsRecordResponse.fromDomain(saved));
+        try {
+            DnsRecordAggregate saved = createDnsRecordUseCase.createDnsRecord(
+                    new CreateDnsRecordUseCase.CreateDnsRecordCommand(
+                            workspaceId,
+                            clusterId,
+                            wildcardHost,
+                            DnsRecordType.A,
+                            targetIp,
+                            1,
+                            false
+                    )
+            );
+            return ResponseEntity.status(HttpStatus.CREATED).body(DnsRecordResponse.fromDomain(saved));
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("message", ex.getMessage()));
+        }
     }
 
     @DeleteMapping("/cluster/{clusterId}")
