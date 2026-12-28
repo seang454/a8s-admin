@@ -487,7 +487,9 @@ public class MicroserviceCanvasController {
                         } catch (NumberFormatException ignored) {}
                     }
                     String depStatus = String.valueOf(dep.getOrDefault("status", ""));
-                    deploymentReady = (desiredReplicas > 0 && availableReplicas >= desiredReplicas)
+                    // One working copy serves visitors. Waiting for the others would show a live project as
+                    // pending each time it is given more copies.
+                    deploymentReady = availableReplicas > 0
                             || "Ready".equalsIgnoreCase(depStatus);
                 }
 
