@@ -2177,7 +2177,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
                 prometheus.scrape "kube_state_metrics" {
                   targets = [
-                    { "__address__" = "kube-state-metrics.a8s-system.svc.cluster.local:8080" },
+                    { "__address__" = "kube-state-metrics.a8s-system.svc:8080" },
                   ]
                   forward_to = [prometheus.relabel.cluster_tag.receiver]
                 }
@@ -2420,12 +2420,12 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
                       - job_name: 'kube-state-metrics'
                         static_configs:
-                          - targets: ['kube-state-metrics.a8s-system.svc.cluster.local:8080']
+                          - targets: ['kube-state-metrics.a8s-system.svc:8080']
 
                       - job_name: 'alloy-node-exporter'
                         metrics_path: /api/v0/component/prometheus.exporter.unix.node_metrics/metrics
                         static_configs:
-                          - targets: ['alloy-shipper.a8s-system.svc.cluster.local:12345']
+                          - targets: ['alloy-shipper.a8s-system.svc:12345']
 
                       - job_name: 'kubernetes-nodes-cadvisor'
                         scheme: https

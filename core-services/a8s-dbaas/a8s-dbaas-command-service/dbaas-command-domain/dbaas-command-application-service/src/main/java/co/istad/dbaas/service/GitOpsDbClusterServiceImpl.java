@@ -123,7 +123,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         );
 
         int port = defaultPortForEngine(engine);
-        String internalHost = clusterServiceName(engine, releaseName) + "." + normalizedNamespace + ".svc.cluster.local";
+        String internalHost = clusterServiceName(engine, releaseName) + "." + normalizedNamespace + ".svc";
 
         Map<String, Object> dbSummary = new LinkedHashMap<>();
         dbSummary.put("engine", engine);
