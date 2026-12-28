@@ -125,7 +125,7 @@ class ProjectDeleteCleanupTest {
         ResponseEntity<Map<String, Object>> many = microservices.deleteMicroserviceProject(projectId, null, admin);
 
         for (ResponseEntity<Map<String, Object>> response : List.of(single, many)) {
-            assertEquals(502, response.getStatusCode().value());
+            assertEquals(503, response.getStatusCode().value());
             assertTrue(response.getBody().get("message").toString().startsWith("The project was not deleted"));
         }
         verify(deleteProject, never()).deleteProject(any());

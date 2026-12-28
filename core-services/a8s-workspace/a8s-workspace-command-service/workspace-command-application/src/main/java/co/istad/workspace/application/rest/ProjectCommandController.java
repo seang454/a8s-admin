@@ -246,6 +246,15 @@ public class ProjectCommandController {
                             }
                         }
 
+                        // The build does not report a failure itself, so the project follows its newest one
+                        if (i == 0 && project != null && "DEPLOYING".equalsIgnoreCase(project.getStatus())
+                                && ("FAILED".equals(mappedStatus) || "CANCELED".equals(mappedStatus))) {
+                            try {
+                                updateProjectStatusUseCase.updateProjectStatus(id, "FAILED", null);
+                            } catch (Exception ignored2) {
+                            }
+                        }
+
                         Map<String, Object> rel = new LinkedHashMap<>();
                         rel.put("id", runId != null ? String.valueOf(runId) : UUID.randomUUID().toString());
                         rel.put("projectId", id.toString());
@@ -328,7 +337,8 @@ public class ProjectCommandController {
                     try {
                         cleanup = projectCleanupService.start(project, authHeader);
                     } catch (ProjectCleanupService.CleanupNotStartedException ex) {
-                        return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.<String, Object>of("message", ex.getMessage()));
+                        // Not 502: Cloudflare replaces that answer with its own page, and the message would be lost.
+                        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.<String, Object>of("message", ex.getMessage()));
                     }
                     deleteProjectUseCase.deleteProject(id);
                     if (StringUtils.hasText(projectName)) {

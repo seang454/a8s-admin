@@ -1,0 +1,153 @@
+package co.istad.workspace.application.rest;
+
+import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
+import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.workspace.domain.aggregate.ProjectAggregate;
+import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
+import co.istad.workspace.service.port.input.CreateProjectUseCase;
+import co.istad.workspace.service.port.input.GetProjectUseCase;
+import co.istad.workspace.service.port.input.GetWorkspaceUseCase;
+import co.istad.workspace.service.port.input.UpdateProjectStatusUseCase;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/** A deployment that did not start, or whose build failed, must not stay "deploying". */
+class MonolithDeployFailureTest {
+
+    private final UUID projectId = UUID.randomUUID();
+    private final UUID workspaceId = UUID.randomUUID();
+    private final UUID ownerId = UUID.randomUUID();
+    private final Authentication admin = new TestingAuthenticationToken("admin", "n/a", "ROLE_ADMIN");
+
+    private final GetProjectUseCase getProject = mock(GetProjectUseCase.class);
+    private final UpdateProjectStatusUseCase updateStatus = mock(UpdateProjectStatusUseCase.class);
+
+    private volatile int status = 202;
+    private volatile String reply = "{\"triggered\":true,\"status\":\"RUNNING\"}";
+    private HttpServer orchestrator;
+    private MonolithDeployController deploy;
+    private ProjectCommandController projects;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        orchestrator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        orchestrator.createContext("/", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            byte[] body = reply.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(status, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        orchestrator.start();
+        String url = "http://127.0.0.1:" + orchestrator.getAddress().getPort();
+
+        WorkspaceAggregate workspace = mock(WorkspaceAggregate.class);
+        when(workspace.getId()).thenReturn(workspaceId);
+        when(workspace.getNamespace()).thenReturn("ws-seang-da9e24");
+        GetWorkspaceUseCase getWorkspace = mock(GetWorkspaceUseCase.class);
+        when(getWorkspace.getWorkspaceById(workspaceId)).thenReturn(Optional.of(workspace));
+        CreateProjectUseCase createProject = mock(CreateProjectUseCase.class);
+        when(createProject.createProject(any())).thenReturn(ProjectAggregate.builder().id(projectId).name("shop").build());
+        PlanEntitlementGuard plan = mock(PlanEntitlementGuard.class);
+        when(plan.getLimit(any(), anyString(), anyInt())).thenReturn(0);
+        WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
+        when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
+
+        deploy = new MonolithDeployController(createProject, getProject, getWorkspace, null, updateStatus, plan, guard, new ObjectMapper());
+        ReflectionTestUtils.setField(deploy, "orchestratorServiceUrl", url);
+        ReflectionTestUtils.setField(deploy, "defaultPlatformDomain", "seang.shop");
+        projects = new ProjectCommandController(null, null, null, updateStatus, getProject, null, null);
+        ReflectionTestUtils.setField(projects, "orchestratorServiceUrl", url);
+    }
+
+    @AfterEach
+    void tearDown() {
+        orchestrator.stop(0);
+    }
+
+    private ResponseEntity<Map<String, Object>> deploy() {
+        return deploy.deployMonolith(new MonolithDeployController.DeployMonolithRequest(ownerId.toString(), workspaceId, "shop",
+                "https://github.com/x/shop", null, "main", null, null, 3000, UUID.randomUUID().toString(), null, null,
+                false, null, null, null, null), null, admin);
+    }
+
+    @Test
+    void aStartedDeploymentIsNotMarkedAsFailed() {
+        assertEquals(202, deploy().getStatusCode().value());
+        verify(updateStatus, never()).updateProjectStatus(any(), eq("FAILED"), any());
+    }
+
+    @Test
+    void aRefusedDeploymentIsMarkedAsFailedAndExplained() {
+        status = 500;
+        reply = "{\"message\":\"trace\"}";
+
+        ResponseEntity<Map<String, Object>> response = deploy();
+
+        assertEquals(503, response.getStatusCode().value());
+        String message = response.getBody().get("message").toString();
+        assertTrue(message.startsWith("The deployment could not be started"));
+        assertFalse(message.contains("trace"));
+        verify(updateStatus).updateProjectStatus(projectId, "FAILED", null);
+    }
+
+    @Test
+    void aDeploymentThatJenkinsDidNotTakeIsMarkedAsFailed() {
+        reply = "{\"triggered\":false,\"status\":\"FAILED\"}";
+
+        deploy();
+
+        verify(updateStatus).updateProjectStatus(projectId, "FAILED", null);
+    }
+
+    @Test
+    void aProjectFollowsItsFailedBuild() {
+        reply = "{\"runs\":[{\"pipelineId\":\"1\",\"status\":\"FAILED\"}]}";
+        when(getProject.getProjectById(projectId)).thenReturn(Optional.of(project("DEPLOYING")));
+
+        assertEquals("FAILED", projects.getProjectReleases(projectId, null).getBody().get(0).get("status"));
+
+        verify(updateStatus).updateProjectStatus(projectId, "FAILED", null);
+    }
+
+    @Test
+    void aRunningAppStaysDeployedWhenItsNextBuildFails() {
+        reply = "{\"runs\":[{\"pipelineId\":\"2\",\"status\":\"FAILED\"},{\"pipelineId\":\"1\",\"status\":\"SUCCESS\"}]}";
+        when(getProject.getProjectById(projectId)).thenReturn(Optional.of(project("DEPLOYED")));
+
+        projects.getProjectReleases(projectId, null);
+
+        verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
+    }
+
+    private ProjectAggregate project(String projectStatus) {
+        return ProjectAggregate.builder().id(projectId).workspaceId(workspaceId).userUuid(ownerId).name("shop")
+                .architectureType("MONOLITHIC").status(projectStatus).deployUrl("https://shop.example").appPort(3000).build();
+    }
+}

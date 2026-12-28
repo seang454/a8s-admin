@@ -703,7 +703,8 @@ public class MicroserviceCanvasController {
         try {
             projectCleanupService.start(project, authHeader);
         } catch (ProjectCleanupService.CleanupNotStartedException ex) {
-            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("message", ex.getMessage()));
+            // Not 502: Cloudflare replaces that answer with its own page, and the message would be lost.
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", ex.getMessage()));
         }
         deleteProjectUseCase.deleteProject(id);
 
@@ -803,10 +804,11 @@ public class MicroserviceCanvasController {
             return ResponseEntity.status(successStatus).body(response);
         } catch (Exception ex) {
             log.error("Failed to call orchestrator-service at {}: {}", url, ex.getMessage());
-            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
                     "id", project.getId().toString(),
                     "projectId", project.getId().toString(),
-                    "message", "Project saved, but triggering Jenkins via orchestrator-service failed: " + ex.getMessage()
+                    "message", "Your project was saved, but its deployment could not be started. "
+                            + "The build server may be unavailable. Please try again in a few minutes."
             ));
         }
     }

@@ -212,13 +212,28 @@ public class MonolithDeployController {
             if (orchResp.getBody() != null) {
                 response.putAll(orchResp.getBody());
             }
+            if (Boolean.FALSE.equals(response.get("triggered"))) {
+                markFailed(created.getId());
+            }
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
         } catch (Exception ex) {
             log.error("Failed to dispatch monolith deploy for project '{}': {}", projectName, ex.getMessage());
+            markFailed(created.getId());
             response.put("triggered", false);
             response.put("status", "FAILED");
-            response.put("message", "Could not start monolith deployment pipeline: " + ex.getMessage());
-            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(response);
+            response.put("message", "The deployment could not be started, so nothing was installed. "
+                    + "The build server may be unavailable. Please try again in a few minutes.");
+            // Not 502: Cloudflare replaces that answer with its own page, and the message would be lost.
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(response);
+        }
+    }
+
+    /** No build will ever report back, so without this the project would stay "deploying" for good. */
+    private void markFailed(UUID projectId) {
+        try {
+            updateProjectStatusUseCase.updateProjectStatus(projectId, "FAILED", null);
+        } catch (Exception ex) {
+            log.warn("Could not mark project {} as failed: {}", projectId, ex.getMessage());
         }
     }
 
