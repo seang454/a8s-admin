@@ -1,5 +1,7 @@
 package co.istad.orchestrator.service.port.output;
 
+import java.util.Optional;
+
 public interface JenkinsPipelinePort {
 
     record MicroservicesBuildRequest(
@@ -82,4 +84,11 @@ public interface JenkinsPipelinePort {
     JenkinsTriggerResult triggerMonolithDelete(MonolithDeleteRequest request);
 
     JenkinsLogChunk fetchProgressiveLogs(String jobName, Integer queueItemId, Integer buildNumber, long startOffset);
+
+    /**
+     * The workspace a build was started for, or empty when there is no such build or it has none.
+     *
+     * @throws RuntimeException when Jenkins does not answer, which says nothing about the build
+     */
+    Optional<String> findBuildWorkspace(String jobName, int buildNumber);
 }

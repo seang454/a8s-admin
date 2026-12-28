@@ -9,9 +9,11 @@ import org.junit.jupiter.api.Test;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** A build has only ended when Jenkins says how. Not getting an answer is no result. */
@@ -56,6 +58,34 @@ class JenkinsClientAdapterLogTest {
 
     private JenkinsLogChunk read() {
         return adapter.fetchProgressiveLogs("deploy-microservices", 7, 19, 100);
+    }
+
+    @Test
+    void theWorkspaceComesFromTheBuildOrTheOneThatStartedIt() {
+        answer("/job/deploy-service/61/", 200, """
+                {"actions":[{},{"causes":[{"upstreamProject":"deploy-microservices","upstreamBuild":19}]}]}""");
+        build = """
+                {"actions":[{"causes":[{}]},{"parameters":[{"name":"WORKSPACE_ID","value":"ws-mine"}]}]}""";
+        assertEquals(Optional.of("ws-mine"), adapter.findBuildWorkspace("deploy-microservices", 19));
+        assertEquals(Optional.of("ws-mine"), adapter.findBuildWorkspace("deploy-service", 61));
+
+        build = """
+                {"actions":[{"parameters":[{"name":"WORKSPACE_ID","value":""}]}]}""";
+        assertEquals(Optional.empty(), adapter.findBuildWorkspace("deploy-microservices", 19));
+        assertEquals(Optional.empty(), adapter.findBuildWorkspace("deploy-microservices", 404));
+
+        resultStatus = 503;
+        assertThrows(RuntimeException.class, () -> adapter.findBuildWorkspace("deploy-microservices", 19));
+    }
+
+    private void answer(String path, int status, String json) {
+        server.createContext(path, exchange -> {
+            byte[] body = json.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(status, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
     }
 
     @Test

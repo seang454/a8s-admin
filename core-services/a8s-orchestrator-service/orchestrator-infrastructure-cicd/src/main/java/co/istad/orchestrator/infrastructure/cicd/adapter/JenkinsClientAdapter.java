@@ -19,7 +19,9 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -27,6 +29,7 @@ import java.util.regex.Pattern;
 @Slf4j
 public class JenkinsClientAdapter implements JenkinsPipelinePort {
 
+    private static final int MAX_PARENT_BUILDS = 4;
     private static final Pattern QUEUE_ITEM_PATTERN = Pattern.compile("/queue/item/(\\d+)");
 
     private final JenkinsProperties properties;
@@ -299,6 +302,60 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
             log.warn("Failed fetching Jenkins progressive logs for {}/{}: {}", effectiveJob, resolvedBuild, ex.getMessage());
             return new JenkinsLogChunk(resolvedBuild, "", startOffset, true, false, "ERROR");
         }
+    }
+
+    /**
+     * Read from the build itself. Queue numbers cannot be used for this: Jenkins starts counting again after a restart.
+     */
+    @Override
+    public Optional<String> findBuildWorkspace(String jobName, int buildNumber) {
+        if (!properties.isEnabled() || !StringUtils.hasText(properties.getBaseUrl()) || !StringUtils.hasText(properties.getApiToken())) {
+            return Optional.empty();
+        }
+        String baseUrl = properties.getBaseUrl().replaceAll("/+$", "");
+        String job = jobName;
+        int build = buildNumber;
+        // A build started by another build may not carry the workspace, but the first one does.
+        for (int level = 0; level < MAX_PARENT_BUILDS; level++) {
+            Map<?, ?> body;
+            try {
+                body = restTemplate.exchange(
+                        baseUrl + "/job/{job}/{build}/api/json?tree={tree}", HttpMethod.GET,
+                        new HttpEntity<>(buildAuthHeaders()), Map.class, job, build,
+                        "actions[parameters[name,value],causes[upstreamProject,upstreamBuild]]").getBody();
+            } catch (HttpClientErrorException.NotFound ex) {
+                return Optional.empty();
+            }
+            String parentJob = null;
+            int parentBuild = 0;
+            for (Map<?, ?> action : objects(body, "actions")) {
+                for (Map<?, ?> parameter : objects(action, "parameters")) {
+                    if ("WORKSPACE_ID".equals(parameter.get("name")) && parameter.get("value") instanceof String workspace
+                            && !workspace.isBlank()) {
+                        return Optional.of(workspace.trim());
+                    }
+                }
+                for (Map<?, ?> cause : objects(action, "causes")) {
+                    if (cause.get("upstreamProject") instanceof String project && cause.get("upstreamBuild") instanceof Number number) {
+                        parentJob = project;
+                        parentBuild = number.intValue();
+                    }
+                }
+            }
+            if (parentJob == null) {
+                return Optional.empty();
+            }
+            job = parentJob;
+            build = parentBuild;
+        }
+        return Optional.empty();
+    }
+
+    private static List<Map<?, ?>> objects(Map<?, ?> parent, String key) {
+        if (parent == null || !(parent.get(key) instanceof List<?> items)) {
+            return List.of();
+        }
+        return items.stream().filter(Map.class::isInstance).<Map<?, ?>>map(item -> (Map<?, ?>) item).toList();
     }
 
     private HttpHeaders buildAuthHeaders() {

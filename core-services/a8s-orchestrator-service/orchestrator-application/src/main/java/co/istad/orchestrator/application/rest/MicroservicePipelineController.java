@@ -22,6 +22,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -30,6 +31,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 @RestController
 @RequiredArgsConstructor
@@ -38,6 +40,8 @@ public class MicroservicePipelineController {
 
     /** One every two seconds: three hours, longer than Jenkins lets a build wait and run. */
     private static final int MAX_LOG_POLLS = 5400;
+    /** The name becomes part of a Jenkins address, so it must not be able to change that address. */
+    private static final Pattern JOB_NAME = Pattern.compile("[\\w-]+");
 
     private final TriggerDeploymentPipelineUseCase triggerDeploymentPipelineUseCase;
     private final DeploymentPipelineRepositoryPort pipelineRepositoryPort;
@@ -534,17 +538,23 @@ public class MicroservicePipelineController {
             @RequestParam(value = "build", required = false) Integer build,
             @RequestParam(value = "projectId", required = false) UUID projectId,
             @RequestParam(value = "pipelineId", required = false) UUID pipelineId,
-            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
     ) {
         SseEmitter emitter = new SseEmitter(0L);
         Thread.ofVirtual().start(() -> {
             long offset = 0L;
             Integer currentBuild = build;
+            boolean ownBuild = false;
             boolean buildNumberSaved = false;
             try {
                 if (jenkinsPipelinePort == null) {
                     emitter.send(SseEmitter.event().name("error").data("Jenkins log streamer is not configured."));
                     emitter.complete();
+                    return;
+                }
+                if (!JOB_NAME.matcher(job).matches()) {
+                    refuseLog(emitter);
                     return;
                 }
 
@@ -554,6 +564,24 @@ public class MicroservicePipelineController {
                     );
                     if (chunk.buildNumber() != null) {
                         currentBuild = chunk.buildNumber();
+                        // Anyone can type a build number, so nothing of a build is sent or saved before this.
+                        if (!ownBuild) {
+                            Optional<String> workspace;
+                            try {
+                                workspace = jenkinsPipelinePort.findBuildWorkspace(job, currentBuild);
+                            } catch (Exception ex) {
+                                log.warn("Could not ask Jenkins who {}/{} belongs to: {}", job, currentBuild, ex.getMessage());
+                                emitter.send(SseEmitter.event().name("status").data(Map.of(
+                                        "status", "WAITING", "message", "Waiting for Jenkins to answer...")));
+                                Thread.sleep(2000L);
+                                continue;
+                            }
+                            if (workspace.isEmpty() || !workspaceOwnershipGuard.canAccessNamespace(workspace.get(), authentication)) {
+                                refuseLog(emitter);
+                                return;
+                            }
+                            ownBuild = true;
+                        }
                         if (!buildNumberSaved && currentBuild > 0) {
                             buildNumberSaved = true;
                             updatePipelineRunState(pipelineId, job, queueItem, currentBuild, null);
@@ -616,6 +644,12 @@ public class MicroservicePipelineController {
             }
         });
         return emitter;
+    }
+
+    private static void refuseLog(SseEmitter emitter) throws IOException {
+        emitter.send(SseEmitter.event().name("error").data(Map.of(
+                "message", "This build is not in one of your workspaces, or Jenkins no longer has it.")));
+        emitter.complete();
     }
 
     @PostMapping("/api/v1/pipelines/callback")
