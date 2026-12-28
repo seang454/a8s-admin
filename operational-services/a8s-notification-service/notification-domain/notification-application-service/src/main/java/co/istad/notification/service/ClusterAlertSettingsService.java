@@ -108,7 +108,7 @@ public class ClusterAlertSettingsService {
                 "If you received this email, real-time alerts for Agent Disconnects, Node Health, Pod CrashLoopBackOff/OOMKilled, and Metric Thresholds will deliver to this inbox.",
                 frontendBaseUrl + "/clusters"
         );
-        emailPort.sendEmail(toEmail.trim(), subject, html);
+        emailPort.deliverEmail(toEmail.trim(), subject, html);
     }
 
     public void dispatchClusterAlert(
@@ -194,6 +194,15 @@ public class ClusterAlertSettingsService {
         log.info("Dispatched {} alert email ({}) for cluster {} to {} recipient(s)", badge, alertKey, safeCluster, recipients.size());
     }
 
+    /** True when these settings already send alerts of this category to the address. */
+    boolean mails(UUID workspaceId, UUID clusterId, String category, String email) {
+        ClusterAlertSettings settings = getEffectiveSettings(workspaceId, clusterId);
+        return settings.emailEnabled()
+                && isCategoryEnabled(settings, category)
+                && settings.recipientEmails() != null
+                && settings.recipientEmails().stream().anyMatch(e -> e != null && e.trim().equalsIgnoreCase(email));
+    }
+
     private boolean isCategoryEnabled(ClusterAlertSettings settings, String category) {
         if (category == null || category.isBlank()) {
             return true;
@@ -234,7 +243,7 @@ public class ClusterAlertSettingsService {
         );
     }
 
-    private String buildAlertHtml(
+    String buildAlertHtml(
             String badge,
             String clusterName,
             String clusterMode,

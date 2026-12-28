@@ -1,0 +1,91 @@
+databaseChangeLog:
+  - changeSet:
+      id: 004-create-alert-channels-table
+      author: a8s-team
+      changes:
+        - createTable:
+            tableName: alert_channels
+            columns:
+              - column:
+                  name: id
+                  type: UUID
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: owner_id
+                  type: UUID
+                  constraints:
+                    nullable: false
+              - column:
+                  name: type
+                  type: VARCHAR(16)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: name
+                  type: VARCHAR(255)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: destination
+                  type: VARCHAR(255)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: enabled
+                  type: BOOLEAN
+                  constraints:
+                    nullable: false
+              - column:
+                  name: alert_on_disconnect
+                  type: BOOLEAN
+                  constraints:
+                    nullable: false
+              - column:
+                  name: alert_on_node_unhealthy
+                  type: BOOLEAN
+                  constraints:
+                    nullable: false
+              - column:
+                  name: alert_on_pod_crash
+                  type: BOOLEAN
+                  constraints:
+                    nullable: false
+              - column:
+                  name: alert_on_metric_threshold
+                  type: BOOLEAN
+                  constraints:
+                    nullable: false
+              - column:
+                  name: alert_on_lifecycle
+                  type: BOOLEAN
+                  constraints:
+                    nullable: false
+              - column:
+                  name: send_resolved
+                  type: BOOLEAN
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+              - column:
+                  name: updated_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+              - column:
+                  name: last_sent_at
+                  type: TIMESTAMP WITH TIME ZONE
+              - column:
+                  name: last_error
+                  type: TEXT
+        - createIndex:
+            tableName: alert_channels
+            indexName: idx_alert_channels_owner
+            columns:
+              - column:
+                  name: owner_id

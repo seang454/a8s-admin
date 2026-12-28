@@ -4,7 +4,9 @@ import co.istad.a8scommonevents.A8sEvent;
 import co.istad.a8scommonevents.A8sKafkaTopics;
 import co.istad.notification.domain.enums.NotificationTone;
 import co.istad.notification.domain.enums.NotificationType;
+import co.istad.notification.service.AlertChannelService;
 import co.istad.notification.service.ClusterAlertSettingsService;
+import co.istad.notification.service.dto.ClusterAlert;
 import co.istad.notification.service.port.input.SendNotificationUseCase;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -22,6 +24,7 @@ public class PlatformNotificationKafkaListener {
 
     private final SendNotificationUseCase sendNotificationUseCase;
     private final ClusterAlertSettingsService clusterAlertSettingsService;
+    private final AlertChannelService alertChannelService;
 
     @KafkaListener(
             topics = {
@@ -168,19 +171,8 @@ public class PlatformNotificationKafkaListener {
         String details = stringValue(payload.get("details"), "");
         String fallbackEmail = stringValue(payload.get("fallbackEmail"), "");
 
-        clusterAlertSettingsService.dispatchClusterAlert(
-                workspaceId,
-                clusterId,
-                clusterName,
-                clusterMode,
-                resolved,
-                category,
-                severity,
-                alertKey,
-                summary,
-                details,
-                fallbackEmail
-        );
+        dispatch(new ClusterAlert(workspaceId, clusterId, clusterName, clusterMode, resolved,
+                category, severity, alertKey, summary, details), fallbackEmail);
     }
 
     private void handleClusterLifecycleEvent(String eventType, UUID aggregateId, Map<?, ?> payload) {
@@ -195,7 +187,7 @@ public class PlatformNotificationKafkaListener {
         String clusterMode = "SELL".equalsIgnoreCase(planTierTag) ? "PLATFORM" : (ownershipType.isBlank() ? "BYOC" : ownershipType);
         boolean isActivated = "CLUSTER_ACTIVATED".equalsIgnoreCase(eventType);
 
-        clusterAlertSettingsService.dispatchClusterAlert(
+        dispatch(new ClusterAlert(
                 workspaceId,
                 clusterId,
                 clusterName,
@@ -207,9 +199,20 @@ public class PlatformNotificationKafkaListener {
                 isActivated ? "Cluster is now Active & Healthy" : "Cluster entered Degraded state",
                 isActivated
                         ? "Cluster '" + clusterName + "' is active and ready to serve workloads."
-                        : "Cluster '" + clusterName + "' reported a degraded status. Check the cluster logs & node health in A8S Cloud.",
-                ""
-        );
+                        : "Cluster '" + clusterName + "' reported a degraded status. Check the cluster logs & node health in A8S Cloud."
+        ), "");
+    }
+
+    /** The cluster's own email settings first, then the account's channels; neither can stop the other. */
+    private void dispatch(ClusterAlert alert, String fallbackEmail) {
+        try {
+            clusterAlertSettingsService.dispatchClusterAlert(
+                    alert.ownerId(), alert.clusterId(), alert.clusterName(), alert.clusterMode(), alert.resolved(),
+                    alert.category(), alert.severity(), alert.alertKey(), alert.summary(), alert.details(), fallbackEmail);
+        } catch (RuntimeException ex) {
+            log.error("Email alert {} failed for cluster {}", alert.alertKey(), alert.clusterId(), ex);
+        }
+        alertChannelService.dispatch(alert);
     }
 
     private UUID uuidValue(Object value) {
