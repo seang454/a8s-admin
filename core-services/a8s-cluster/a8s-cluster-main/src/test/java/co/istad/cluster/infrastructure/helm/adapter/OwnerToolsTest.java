@@ -86,6 +86,23 @@ class OwnerToolsTest {
     }
 
     @Test
+    void theWholeSetupRepairsA8sOwnMetricsServer(@org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+        String path = "/apis/apps/v1/namespaces/kube-system/deployments/metrics-server";
+        k8s.objects.remove(path);
+        workload("Deployment", "kube-system", "metrics-server", "fabric8", "registry.k8s.io/metrics-server/metrics-server:v0.7.2", "");
+        java.nio.file.Path manifest = folder.resolve("components.yaml");
+        java.nio.file.Files.writeString(manifest, """
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata: {name: metrics-server, namespace: kube-system}
+                spec: {template: {spec: {containers: [{name: metrics-server, image: m, args: [--secure-port=10250]}]}}}
+                """);
+        adapter.metricsServerManifest = manifest.toUri().toString();
+        assertThat(bootstrap()).isTrue();
+        assertThat(k8s.objects.get(path).at("/spec/template/spec/containers/0/args").toString()).contains("--kubelet-insecure-tls");
+    }
+
+    @Test
     void theSetupLogSaysWhoseToolsAreUsed() {
         assertThat(adapter.inspectCompatibility(cluster).components())
                 .filteredOn(c -> c.message().contains("The owner already runs it"))

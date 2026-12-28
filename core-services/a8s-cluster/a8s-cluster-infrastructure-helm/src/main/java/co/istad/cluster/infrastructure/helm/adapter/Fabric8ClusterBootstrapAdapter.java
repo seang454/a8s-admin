@@ -19,6 +19,7 @@ import co.istad.cluster.service.port.output.ClusterBootstrapPort;
 import io.fabric8.kubernetes.api.model.*;
 import io.fabric8.kubernetes.api.model.apps.DaemonSet;
 import io.fabric8.kubernetes.api.model.apps.DaemonSetBuilder;
+import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.apps.Deployment;
 import io.fabric8.kubernetes.api.model.apps.DeploymentBuilder;
 import io.fabric8.kubernetes.api.model.apps.StatefulSet;
@@ -3191,13 +3192,21 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
      */
     private void inspectMetricsServer(KubernetesClient client, List<ComponentInspectionResult> results) {
         try {
-            boolean hasApiService = false;
+            HasMetadata api = null;
             try {
-                hasApiService = client.apiServices().withName("v1beta1.metrics.k8s.io").get() != null;
+                api = client.apiServices().withName("v1beta1.metrics.k8s.io").get();
             } catch (Exception ignored) {
             }
             Deployment dep = client.apps().deployments().inNamespace("kube-system").withName("metrics-server").get();
-            if (hasApiService || dep != null) {
+            if (isBrokenMetricsServerOfOurs(api, dep)) {
+                results.add(new ComponentInspectionResult(
+                        "MetricsServer",
+                        ComponentState.MISSING,
+                        "kube-system/metrics-server",
+                        "Metrics Server",
+                        "Metrics Server is installed but cannot read the servers. A8S will repair it."
+                ));
+            } else if (api != null || dep != null) {
                 results.add(new ComponentInspectionResult(
                         "MetricsServer",
                         ComponentState.COMPATIBLE,
@@ -3226,27 +3235,41 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         }
     }
 
-    private void ensureMetricsServer(KubernetesClient client) {
-        final String manifestUrl = "https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml";
-        log.info("Deploying Kubernetes Metrics Server into 'kube-system' from {}...", manifestUrl);
+    /** Most clusters' servers have certificates without their IP, so Metrics Server cannot read them otherwise. */
+    private static final String SKIP_SERVER_CERTIFICATES = "--kubelet-insecure-tls";
+    String metricsServerManifest = "https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml";
+
+    /** Only A8S's own copy: an owner may have good reasons for running theirs differently. */
+    private static boolean isBrokenMetricsServerOfOurs(HasMetadata api, Deployment dep) {
+        if (dep == null) {
+            return api != null && ClusterToolCleaner.ownerOf(api) == ClusterToolCleaner.Owner.A8S;
+        }
+        if (ClusterToolCleaner.ownerOf(dep) != ClusterToolCleaner.Owner.A8S) return false;
+        Container container = firstContainer(dep);
+        return container == null || container.getArgs() == null || !container.getArgs().contains(SKIP_SERVER_CERTIFICATES);
+    }
+
+    private static Container firstContainer(Deployment dep) {
+        var pod = dep.getSpec() != null && dep.getSpec().getTemplate() != null ? dep.getSpec().getTemplate().getSpec() : null;
+        return pod == null || pod.getContainers() == null || pod.getContainers().isEmpty() ? null : pod.getContainers().get(0);
+    }
+
+    void ensureMetricsServer(KubernetesClient client) {
+        log.info("Deploying Kubernetes Metrics Server into 'kube-system' from {}...", metricsServerManifest);
         try {
-            try (InputStream manifestStream = URI.create(manifestUrl).toURL().openStream()) {
-                client.load(manifestStream).forceConflicts().serverSideApply();
+            List<HasMetadata> items;
+            try (InputStream manifestStream = URI.create(metricsServerManifest).toURL().openStream()) {
+                items = client.load(manifestStream).items();
             }
-            Deployment dep = client.apps().deployments().inNamespace("kube-system").withName("metrics-server").get();
-            if (dep != null && dep.getSpec() != null && dep.getSpec().getTemplate() != null
-                    && dep.getSpec().getTemplate().getSpec() != null
-                    && dep.getSpec().getTemplate().getSpec().getContainers() != null
-                    && !dep.getSpec().getTemplate().getSpec().getContainers().isEmpty()) {
-                Container c = dep.getSpec().getTemplate().getSpec().getContainers().get(0);
-                List<String> args = c.getArgs() != null ? new ArrayList<>(c.getArgs()) : new ArrayList<>();
-                if (!args.contains("--kubelet-insecure-tls")) {
-                    args.add("--kubelet-insecure-tls");
-                    c.setArgs(args);
-                    dep.getMetadata().setManagedFields(null);
-                    client.apps().deployments().inNamespace("kube-system").resource(dep).serverSideApply();
-                }
+            // In the manifest itself: changing it afterwards collided with Kubernetes updating the same object.
+            for (HasMetadata item : items) {
+                Container container = item instanceof Deployment dep ? firstContainer(dep) : null;
+                if (container == null) continue;
+                List<String> args = container.getArgs() != null ? new ArrayList<>(container.getArgs()) : new ArrayList<>();
+                if (!args.contains(SKIP_SERVER_CERTIFICATES)) args.add(SKIP_SERVER_CERTIFICATES);
+                container.setArgs(args);
             }
+            client.resourceList(items).forceConflicts().serverSideApply();
             log.info("Successfully deployed Kubernetes Metrics Server into 'kube-system'.");
         } catch (Exception ex) {
             log.warn("Failed to auto-install Kubernetes Metrics Server (non-fatal): {}", ex.getMessage());

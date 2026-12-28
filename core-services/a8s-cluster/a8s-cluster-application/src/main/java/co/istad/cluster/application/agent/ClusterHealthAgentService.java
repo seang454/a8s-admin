@@ -42,6 +42,8 @@ public class ClusterHealthAgentService {
             int totalDeployments,
             int readyDeployments,
             boolean metricsServerAvailable,
+            /* Present, whether it works or not: the two need different repairs. */
+            boolean metricsServerInstalled,
             List<NodeHealthMetric> nodes
     ) {}
 
@@ -50,7 +52,7 @@ public class ClusterHealthAgentService {
             return new ClusterHealthResponse(
                     false,
                     "a8s-agent is not connected for this cluster. Ensure the agent pod is running inside the cluster.",
-                    0, 0, 0, 0, 0, false, List.of()
+                    0, 0, 0, 0, 0, false, false, List.of()
             );
         }
 
@@ -198,6 +200,7 @@ public class ClusterHealthAgentService {
         // 4. Parse deployments
         int totalDeployments = 0;
         int readyDeployments = 0;
+        boolean metricsServerInstalled = metricsServerAvailable;
         if (deploymentsResp.statusCode() >= 200 && deploymentsResp.statusCode() < 300) {
             try {
                 JsonNode items = objectMapper.readTree(deploymentsResp.body()).path("items");
@@ -208,6 +211,9 @@ public class ClusterHealthAgentService {
                         int ready = dep.path("status").path("readyReplicas").asInt(0);
                         if (desired == 0 || ready >= desired) {
                             readyDeployments++;
+                        }
+                        if ("metrics-server".equals(dep.path("metadata").path("name").asText())) {
+                            metricsServerInstalled = true;
                         }
                     }
                 }
@@ -228,6 +234,7 @@ public class ClusterHealthAgentService {
                 totalDeployments,
                 readyDeployments,
                 metricsServerAvailable,
+                metricsServerInstalled,
                 nodes
         );
     }
