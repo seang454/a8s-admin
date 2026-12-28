@@ -49,3 +49,19 @@ logging:
   level:
     root: info
     co.istad: info
+
+axon:
+  axonserver:
+    enabled: false
+  serializer:
+    general: jackson
+
+monitoring:
+  prometheus-url: ${MONITORING_PROMETHEUS_URL:https://prometheus.seang.shop}
+  grafana-url: ${MONITORING_GRAFANA_URL:https://grafana.seang.shop}
+  grafana-user: ${MONITORING_GRAFANA_USER:admin}
+  grafana-password: ${MONITORING_GRAFANA_PASSWORD:}
+  alertmanager-url: ${MONITORING_ALERTMANAGER_URL:https://alertmanager.seang.shop}
+  opensearch-url: ${MONITORING_OPENSEARCH_URL:https://opensearch.seang.shop}
+  opensearch-user: ${MONITORING_OPENSEARCH_USER:admin}
+  opensearch-password: ${MONITORING_OPENSEARCH_PASSWORD:}

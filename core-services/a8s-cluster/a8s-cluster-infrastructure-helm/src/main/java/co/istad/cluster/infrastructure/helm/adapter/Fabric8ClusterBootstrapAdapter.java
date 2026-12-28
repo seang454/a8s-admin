@@ -479,6 +479,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         identityData.put("CENTRAL_KAFKA_ENDPOINT", telemetryProperties.getCentralKafkaEndpoint());
         identityData.put("CENTRAL_S3_ENDPOINT", telemetryProperties.getCentralS3Endpoint());
         identityData.put("CENTRAL_LOKI_ENDPOINT", telemetryProperties.getCentralLokiEndpoint());
+        identityData.put("CENTRAL_OTLP_ENDPOINT", telemetryProperties.getCentralOtlpEndpoint());
         identityData.put("CENTRAL_THANOS_ENDPOINT", telemetryProperties.getCentralThanosEndpoint());
 
         ConfigMap identityCm = new ConfigMapBuilder()
@@ -497,6 +498,12 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         credsData.put("S3_ACCESS_KEY", telemetryProperties.getS3AccessKey());
         credsData.put("S3_SECRET_KEY", telemetryProperties.getS3SecretKey());
         credsData.put("KAFKA_SASL_MECHANISM", telemetryProperties.getKafkaSaslMechanism());
+        if (telemetryProperties.getCfAccessClientId() != null && !telemetryProperties.getCfAccessClientId().isBlank()) {
+            credsData.put("CF_ACCESS_CLIENT_ID", telemetryProperties.getCfAccessClientId().trim());
+        }
+        if (telemetryProperties.getCfAccessClientSecret() != null && !telemetryProperties.getCfAccessClientSecret().isBlank()) {
+            credsData.put("CF_ACCESS_CLIENT_SECRET", telemetryProperties.getCfAccessClientSecret().trim());
+        }
 
         Secret credsSecret = new SecretBuilder()
                 .withNewMetadata()
@@ -2083,9 +2090,72 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                 .build();
         client.secrets().inNamespace("a8s-system").resource(thanosSecret).serverSideApply();
 
-        // 3. Grafana Alloy ConfigMap (Logs + PII Redaction + OTLP Tail Sampling + Kafka Fan-out + Metrics)
+        // 3. Grafana Alloy ConfigMap (Logs + PII Redaction + OTLP Traces -> Central OTel Gateway/Kafka + Node Exporter)
+        boolean hasCfAccess = telemetryProperties.getCfAccessClientId() != null
+                && !telemetryProperties.getCfAccessClientId().isBlank()
+                && telemetryProperties.getCfAccessClientSecret() != null
+                && !telemetryProperties.getCfAccessClientSecret().isBlank();
+        boolean hasOtlpBasicAuth = telemetryProperties.getOtlpAuthUser() != null
+                && !telemetryProperties.getOtlpAuthUser().isBlank()
+                && telemetryProperties.getOtlpAuthPassword() != null
+                && !telemetryProperties.getOtlpAuthPassword().isBlank();
+        StringBuilder headersBuilder = new StringBuilder();
+        if (hasCfAccess || hasOtlpBasicAuth) {
+            headersBuilder.append("    headers = {\n");
+            if (hasCfAccess) {
+                headersBuilder.append(String.format("      \"CF-Access-Client-Id\"     = \"%s\",\n", telemetryProperties.getCfAccessClientId().trim()));
+                headersBuilder.append(String.format("      \"CF-Access-Client-Secret\" = \"%s\",\n", telemetryProperties.getCfAccessClientSecret().trim()));
+            }
+            if (hasOtlpBasicAuth) {
+                String rawCreds = telemetryProperties.getOtlpAuthUser().trim() + ":" + telemetryProperties.getOtlpAuthPassword().trim();
+                String encoded = Base64.getEncoder().encodeToString(rawCreds.getBytes(StandardCharsets.UTF_8));
+                headersBuilder.append(String.format("      \"Authorization\"            = \"Basic %s\",\n", encoded));
+            }
+            headersBuilder.append("    }\n");
+        }
+        String cfHeadersBlock = headersBuilder.toString();
+
+        String remoteWriteBlock = (telemetryProperties.isEnableRemoteWrite()
+                && telemetryProperties.getCentralThanosEndpoint() != null
+                && !telemetryProperties.getCentralThanosEndpoint().isBlank())
+                ? String.format("""
+
+                prometheus.scrape "node_scrape" {
+                  targets    = prometheus.exporter.unix.node_metrics.targets
+                  forward_to = [prometheus.relabel.cluster_tag.receiver]
+                }
+
+                prometheus.scrape "kube_state_metrics" {
+                  targets = [
+                    { "__address__" = "kube-state-metrics.a8s-system.svc:8080" },
+                  ]
+                  forward_to = [prometheus.relabel.cluster_tag.receiver]
+                }
+
+                prometheus.relabel "cluster_tag" {
+                  rule {
+                    target_label = "cluster_id"
+                    replacement  = "%s"
+                  }
+                  rule {
+                    target_label = "cluster_name"
+                    replacement  = "%s"
+                  }
+                  forward_to = [prometheus.remote_write.central_thanos.receiver]
+                }
+
+                prometheus.remote_write "central_thanos" {
+                  endpoint {
+                    url = "%s/api/v1/receive"
+                  }
+                }
+                """,
+                cluster.getId(), cluster.getName(),
+                telemetryProperties.getCentralThanosEndpoint().replaceAll("/+$", ""))
+                : "";
+
         String alloyRiverConfig = String.format("""
-                // A8S Platform Edge Telemetry Pipeline (Architecture 1.1)
+                // A8S Platform Edge Telemetry Pipeline (Multi-Cluster Central Observability)
                 // Dynamically stamped for cluster: %s (%s)
 
                 local.file_match "pod_logs" {
@@ -2149,10 +2219,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                 loki.write "central_pipeline" {
                   endpoint {
                     url = "%s"
-                  }
+                %s  }
                 }
 
-                // OTLP Receiver for Microservices (Traces & Profiles)
+                // OTLP Receiver for Microservices & Monoliths -> Central OTel Gateway (Kafka -> Tempo/Jaeger)
                 otelcol.receiver.otlp "default" {
                   grpc {
                     endpoint = "0.0.0.0:4317"
@@ -2161,28 +2231,91 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     endpoint = "0.0.0.0:4318"
                   }
                   output {
-                    traces = []
+                    traces = [otelcol.processor.tail_sampling.default.input]
                   }
                 }
 
+                // Tail-Based Trace Sampling: keep all errors/slow traces (>500ms) + 25 percent of normal traces
+                otelcol.processor.tail_sampling "default" {
+                  decision_wait = "5s"
+                  policy {
+                    name = "errors-policy"
+                    type = "status_code"
+                    status_code { status_codes = ["ERROR"] }
+                  }
+                  policy {
+                    name = "slow-traces-policy"
+                    type = "latency"
+                    latency { threshold_ms = 500 }
+                  }
+                  policy {
+                    name = "probabilistic-policy"
+                    type = "probabilistic"
+                    probabilistic { sampling_percentage = 25 }
+                  }
+                  output {
+                    traces = [otelcol.processor.batch.default.input]
+                  }
+                }
+
+                otelcol.processor.batch "default" {
+                  output {
+                    traces = [otelcol.exporter.otlphttp.central_kafka.input]
+                  }
+                }
+
+                otelcol.exporter.otlphttp "central_kafka" {
+                  client {
+                    endpoint = "%s"
+                %s  }
+                }
+
+                // Node Exporter scraped by local Prometheus + Thanos Sidecar (uploaded to S3 thanos-metrics)
                 prometheus.exporter.unix "node_metrics" {
                   procfs_path = "/host/proc"
                   sysfs_path  = "/host/sys"
                 }
+                %s%s""",
+                cluster.getName(), cluster.getId(),
+                cluster.getId(), cluster.getName(),
+                telemetryProperties.getCentralLokiEndpoint(),
+                cfHeadersBlock,
+                telemetryProperties.getCentralOtlpEndpoint(),
+                cfHeadersBlock,
+                telemetryProperties.isEnableContinuousProfiling()
+                        && telemetryProperties.getCentralPyroscopeEndpoint() != null
+                        && !telemetryProperties.getCentralPyroscopeEndpoint().isBlank()
+                        ? String.format("""
 
-                prometheus.scrape "node_scrape" {
-                  targets    = prometheus.exporter.unix.node_metrics.targets
-                  forward_to = [prometheus.relabel.cluster_tag.receiver]
+                // Continuous CPU Profiling via eBPF -> Central Pyroscope (Real-Time)
+                discovery.kubernetes "ebpf_pods" {
+                  role = "pod"
+                  selectors {
+                    role  = "pod"
+                    field = "spec.nodeName=" + env("NODE_NAME")
+                  }
                 }
 
-                prometheus.scrape "kube_state_metrics" {
-                  targets = [
-                    { "__address__" = "kube-state-metrics.a8s-system.svc:8080" },
-                  ]
-                  forward_to = [prometheus.relabel.cluster_tag.receiver]
-                }
-
-                prometheus.relabel "cluster_tag" {
+                discovery.relabel "ebpf_pods" {
+                  targets = discovery.kubernetes.ebpf_pods.targets
+                  rule {
+                    source_labels = ["__meta_kubernetes_pod_phase"]
+                    regex         = "Running"
+                    action        = "keep"
+                  }
+                  rule {
+                    source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_container_name"]
+                    separator     = "/"
+                    target_label  = "service_name"
+                  }
+                  rule {
+                    source_labels = ["__meta_kubernetes_namespace"]
+                    target_label  = "namespace"
+                  }
+                  rule {
+                    source_labels = ["__meta_kubernetes_pod_name"]
+                    target_label  = "pod"
+                  }
                   rule {
                     target_label = "cluster_id"
                     replacement  = "%s"
@@ -2191,20 +2324,24 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     target_label = "cluster_name"
                     replacement  = "%s"
                   }
-                  forward_to = [prometheus.remote_write.central_thanos.receiver]
                 }
 
-                prometheus.remote_write "central_thanos" {
+                pyroscope.ebpf "ebpf_profiles" {
+                  targets    = discovery.relabel.ebpf_pods.output
+                  forward_to = [pyroscope.write.central_pyroscope.receiver]
+                }
+
+                pyroscope.write "central_pyroscope" {
                   endpoint {
-                    url = "%s/api/v1/receive"
-                  }
+                    url = "%s"
+                %s  }
                 }
                 """,
-                cluster.getName(), cluster.getId(),
                 cluster.getId(), cluster.getName(),
-                telemetryProperties.getCentralLokiEndpoint(),
-                cluster.getId(), cluster.getName(),
-                telemetryProperties.getCentralThanosEndpoint()
+                telemetryProperties.getCentralPyroscopeEndpoint(),
+                cfHeadersBlock)
+                        : "",
+                remoteWriteBlock
         );
 
         ConfigMap alloyConfig = new ConfigMapBuilder()
@@ -2217,12 +2354,35 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                 .build();
         client.configMaps().inNamespace("a8s-system").resource(alloyConfig).serverSideApply();
 
-        // 4. Grafana Alloy DaemonSet with host proc/sys mounts, hostPID, and OTLP ports
+        // 4. RBAC & Grafana Alloy DaemonSet with host proc/sys mounts, hostPID, eBPF profiling, and OTLP ports
+        ServiceAccount alloySa = new ServiceAccountBuilder()
+                .withNewMetadata().withName("alloy-shipper").withNamespace("a8s-system").endMetadata()
+                .build();
+        client.serviceAccounts().inNamespace("a8s-system").resource(alloySa).serverSideApply();
+
+        ClusterRole alloyCr = new ClusterRoleBuilder()
+                .withNewMetadata().withName("a8s-alloy-shipper").endMetadata()
+                .addNewRule()
+                .addToApiGroups("")
+                .addToResources("pods", "nodes", "namespaces")
+                .addToVerbs("get", "list", "watch")
+                .endRule()
+                .build();
+        client.rbac().clusterRoles().resource(alloyCr).serverSideApply();
+
+        ClusterRoleBinding alloyCrb = new ClusterRoleBindingBuilder()
+                .withNewMetadata().withName("a8s-alloy-shipper").endMetadata()
+                .withNewRoleRef().withApiGroup("rbac.authorization.k8s.io").withKind("ClusterRole").withName("a8s-alloy-shipper").endRoleRef()
+                .addNewSubject().withKind("ServiceAccount").withName("alloy-shipper").withNamespace("a8s-system").endSubject()
+                .build();
+        client.rbac().clusterRoleBindings().resource(alloyCrb).serverSideApply();
+
         Map<String, String> alloyLabels = Map.of(
                 "app.kubernetes.io/name", "alloy",
                 "app.kubernetes.io/part-of", "a8s-platform"
         );
 
+        String alloyChecksum = sha256Hex(alloyRiverConfig);
         DaemonSet alloyDaemonSet = new DaemonSetBuilder()
                 .withNewMetadata()
                 .withName("alloy-shipper")
@@ -2236,13 +2396,22 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                 .withNewTemplate()
                 .withNewMetadata()
                 .withLabels(alloyLabels)
+                .addToAnnotations("platform.devops/config-checksum", alloyChecksum)
                 .endMetadata()
                 .withNewSpec()
+                .withServiceAccountName("alloy-shipper")
                 .withHostPID(true)
                 .addNewContainer()
                 .withName("alloy")
                 .withImage("grafana/alloy:v1.0.0")
-                .withArgs("run", "/etc/alloy/config.alloy", "--storage.path=/var/lib/alloy/data", "--server.http.listen-addr=0.0.0.0:12345")
+                .withArgs("run", "/etc/alloy/config.alloy", "--storage.path=/var/lib/alloy/data", "--server.http.listen-addr=0.0.0.0:12345", "--stability.level=public-preview")
+                .addNewEnv()
+                .withName("NODE_NAME")
+                .withNewValueFrom().withNewFieldRef().withFieldPath("spec.nodeName").endFieldRef().endValueFrom()
+                .endEnv()
+                .withNewSecurityContext()
+                .withPrivileged(telemetryProperties.isEnableContinuousProfiling())
+                .endSecurityContext()
                 .addNewPort().withName("http-metrics").withContainerPort(12345).endPort()
                 .addNewPort().withName("otlp-grpc").withContainerPort(4317).endPort()
                 .addNewPort().withName("otlp-http").withContainerPort(4318).endPort()

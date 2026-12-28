@@ -78,26 +78,6 @@ management:
     health:
       show-details: always
 
-platform:
-  telemetry:
-    central-prom-remote-write-url: ${CENTRAL_PROM_REMOTE_WRITE_URL:https://otlp.seang.shop/api/v1/write}
-    enable-prom-remote-write: ${CENTRAL_ENABLE_PROM_REMOTE_WRITE:false}
-    otlp-auth-user: ${OTLP_AUTH_USER:}
-    otlp-auth-password: ${OTLP_AUTH_PASSWORD:}
-    spoke-metrics-mode: ${SPOKE_METRICS_MODE:thanos_sidecar}
-    central-prometheus-url: ${CENTRAL_PROMETHEUS_URL:https://prometheus.seang.shop}
-    central-thanos-endpoint: ${CENTRAL_THANOS_ENDPOINT:https://thanos-querier.seang.shop}
-    # Login file from Ansible. With it, A8S keeps the central list of gRPC clusters up to date.
-    # Found by itself in the home folder of whoever runs a8s-cluster
-    central-monitoring-kubeconfig-path: ${CENTRAL_MONITORING_KUBECONFIG_PATH:${user.home}/.kube/a8s-central.kubeconfig}
-    # Public IP that central monitoring connects from; shown to users who choose gRPC
-    central-egress-ip: ${CENTRAL_EGRESS_IP:}
-    # Warns owners whose gRPC port lets A8S in. Set to false if A8S and central monitoring share one public IP
-    check-open-grpc-port: ${CHECK_OPEN_GRPC_PORT:true}
-    central-query-user: ${CENTRAL_QUERY_USER:}
-    central-query-password: ${CENTRAL_QUERY_PASSWORD:}
-    thanos-grpc-port: ${THANOS_GRPC_PORT:10901}
-
 logging:
   level:
     root: info
@@ -156,3 +136,35 @@ argocd:
   gitops-repo-token: ${GITOPS_GITHUB_TOKEN:}
   gitops-repo-secret-name: ${ARGOCD_GITOPS_REPO_SECRET_NAME:github-seang454-repo-creds}
 
+platform:
+  telemetry:
+    enabled: ${PLATFORM_TELEMETRY_ENABLED:true}
+    central-s3-endpoint: ${CENTRAL_S3_ENDPOINT:https://s3.seang.shop}
+    central-s3-bucket: ${CENTRAL_S3_BUCKET:thanos-metrics}
+    central-loki-endpoint: ${CENTRAL_LOKI_ENDPOINT:https://otlp.seang.shop/loki/api/v1/push}
+    central-otlp-endpoint: ${CENTRAL_OTLP_ENDPOINT:https://otlp.seang.shop}
+    central-prom-remote-write-url: ${CENTRAL_PROM_REMOTE_WRITE_URL:https://otlp.seang.shop/api/v1/write}
+    central-pyroscope-endpoint: ${CENTRAL_PYROSCOPE_ENDPOINT:https://otlp.seang.shop}
+    enable-remote-write: ${CENTRAL_ENABLE_REMOTE_WRITE:false}
+    enable-prom-remote-write: ${CENTRAL_ENABLE_PROM_REMOTE_WRITE:false}
+    enable-continuous-profiling: ${CENTRAL_ENABLE_CONTINUOUS_PROFILING:true}
+    s3-access-key: ${CENTRAL_S3_ACCESS_KEY:}
+    s3-secret-key: ${CENTRAL_S3_SECRET_KEY:}
+    cf-access-client-id: ${CF_ACCESS_CLIENT_ID:}
+    cf-access-client-secret: ${CF_ACCESS_CLIENT_SECRET:}
+    otlp-auth-user: ${OTLP_AUTH_USER:}
+    otlp-auth-password: ${OTLP_AUTH_PASSWORD:}
+    observability-mode: ${OBSERVABILITY_MODE:dev}
+    spoke-metrics-mode: ${SPOKE_METRICS_MODE:thanos_sidecar}
+    central-prometheus-url: ${CENTRAL_PROMETHEUS_URL:https://prometheus.seang.shop}
+    central-thanos-endpoint: ${CENTRAL_THANOS_ENDPOINT:https://thanos-querier.seang.shop}
+    # Login file from Ansible. With it, A8S keeps the central list of gRPC clusters up to date.
+    # Found by itself in the home folder of whoever runs a8s-cluster
+    central-monitoring-kubeconfig-path: ${CENTRAL_MONITORING_KUBECONFIG_PATH:${user.home}/.kube/a8s-central.kubeconfig}
+    # Public IP that central monitoring connects from; shown to users who choose gRPC
+    central-egress-ip: ${CENTRAL_EGRESS_IP:}
+    # Warns owners whose gRPC port lets A8S in. Set to false if A8S and central monitoring share one public IP
+    check-open-grpc-port: ${CHECK_OPEN_GRPC_PORT:true}
+    central-query-user: ${CENTRAL_QUERY_USER:}
+    central-query-password: ${CENTRAL_QUERY_PASSWORD:}
+    thanos-grpc-port: ${THANOS_GRPC_PORT:10901}

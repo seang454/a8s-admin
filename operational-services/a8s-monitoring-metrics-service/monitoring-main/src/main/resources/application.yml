@@ -4,4 +4,6 @@ spring:
   profiles:
     active: ${SPRING_PROFILES_ACTIVE:dev}
   config:
-    import: configserver:${CONFIG_SERVER_URL:http://localhost:8888}
+    import:
+      - configserver:${CONFIG_SERVER_URL:http://localhost:8888}
+      - optional:file:${user.home}/.a8s/secrets.properties
