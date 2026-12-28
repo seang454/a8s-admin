@@ -6,6 +6,7 @@ import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.workspace.application.dto.CreateProjectRequest;
 import co.istad.workspace.application.dto.ProjectResponse;
 import co.istad.workspace.application.service.ProjectCleanupService;
+import co.istad.workspace.application.service.ProjectDeploySettingsService;
 import co.istad.workspace.application.service.ProjectNames;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.service.port.input.CreateProjectUseCase;
@@ -42,6 +43,7 @@ public class ProjectCommandController {
     private final CreateProjectUseCase createProjectUseCase;
     private final DeleteProjectUseCase deleteProjectUseCase;
     private final ProjectCleanupService projectCleanupService;
+    private final ProjectDeploySettingsService projectDeploySettingsService;
     private final UpdateProjectStatusUseCase updateProjectStatusUseCase;
     private final GetProjectUseCase getProjectUseCase;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
@@ -175,18 +177,6 @@ public class ProjectCommandController {
         return ResponseEntity.ok(responses);
     }
 
-    @GetMapping("/{id}/environment")
-    public ResponseEntity<Map<String, String>> getProjectEnvironment(@PathVariable UUID id) {
-        return ResponseEntity.ok(Map.of("PORT", "8080", "NODE_ENV", "production"));
-    }
-
-    @PutMapping("/{id}/environment")
-    public ResponseEntity<Map<String, Object>> updateProjectEnvironment(
-            @PathVariable UUID id,
-            @RequestBody(required = false) Map<String, String> envVars) {
-        return ResponseEntity.ok(Map.of("status", "UPDATED", "projectId", id));
-    }
-
     @GetMapping("/{id}/releases")
     @SuppressWarnings("unchecked")
     public ResponseEntity<List<Map<String, Object>>> getProjectReleases(
@@ -291,11 +281,6 @@ public class ProjectCommandController {
         return ResponseEntity.ok(releases);
     }
 
-    @PostMapping({"/{id}/sync", "/{id}/redeploy"})
-    public ResponseEntity<Map<String, Object>> syncOrRedeployProject(@PathVariable UUID id) {
-        return ResponseEntity.ok(Map.of("status", "TRIGGERED", "projectId", id, "buildNumber", 1));
-    }
-
     @GetMapping("/{id}/runtime-pods")
     public ResponseEntity<List<Map<String, Object>>> getRuntimePods(@PathVariable UUID id) {
         return ResponseEntity.ok(List.of(
@@ -346,6 +331,7 @@ public class ProjectCommandController {
                         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.<String, Object>of("message", ex.getMessage()));
                     }
                     deleteProjectUseCase.deleteProject(id);
+                    projectDeploySettingsService.delete(id);
                     // The reports are found by name too, so they belong to the other project as well.
                     if (StringUtils.hasText(projectName) && !cleanup.appKept()) {
                         Thread.ofVirtual().start(() -> {

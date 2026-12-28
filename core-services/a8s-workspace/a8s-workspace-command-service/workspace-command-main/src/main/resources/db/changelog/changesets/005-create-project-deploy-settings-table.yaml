@@ -1,0 +1,24 @@
+databaseChangeLog:
+  - changeSet:
+      id: 005-create-project-deploy-settings-table
+      author: a8s-platform
+      changes:
+        - createTable:
+            tableName: project_deploy_settings
+            columns:
+              - column:
+                  name: project_id
+                  type: UUID
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: encrypted_settings
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: updated_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false

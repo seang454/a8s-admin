@@ -7,3 +7,5 @@ databaseChangeLog:
       file: db/changelog/changesets/003-add-workspace-billing-lifecycle.yaml
   - include:
       file: db/changelog/changesets/004-add-workspace-billing-notified-stage.yaml
+  - include:
+      file: db/changelog/changesets/005-create-project-deploy-settings-table.yaml

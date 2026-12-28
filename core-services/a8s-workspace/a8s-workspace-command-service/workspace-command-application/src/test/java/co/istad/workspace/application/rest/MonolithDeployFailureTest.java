@@ -2,6 +2,7 @@ package co.istad.workspace.application.rest;
 
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.workspace.application.service.ProjectDeploySettingsService;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
 import co.istad.workspace.service.port.input.CreateProjectUseCase;
@@ -76,16 +77,18 @@ class MonolithDeployFailureTest {
         when(workspace.getNamespace()).thenReturn("ws-seang-da9e24");
         GetWorkspaceUseCase getWorkspace = mock(GetWorkspaceUseCase.class);
         when(getWorkspace.getWorkspaceById(workspaceId)).thenReturn(Optional.of(workspace));
-        when(createProject.createProject(any())).thenReturn(ProjectAggregate.builder().id(projectId).name("shop").build());
+        when(createProject.createProject(any())).thenReturn(ProjectAggregate.builder().id(projectId).userUuid(ownerId).name("shop").build());
         PlanEntitlementGuard plan = mock(PlanEntitlementGuard.class);
         when(plan.getLimit(any(), anyString(), anyInt())).thenReturn(0);
         WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
         when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
 
-        deploy = new MonolithDeployController(createProject, getProject, getWorkspace, null, updateStatus, plan, guard, new ObjectMapper(), repository);
-        ReflectionTestUtils.setField(deploy, "orchestratorServiceUrl", url);
-        ReflectionTestUtils.setField(deploy, "defaultPlatformDomain", "seang.shop");
-        projects = new ProjectCommandController(null, null, null, updateStatus, getProject, null, null);
+        MonolithBuildStarter starter = new MonolithBuildStarter(updateStatus, new ObjectMapper());
+        ReflectionTestUtils.setField(starter, "orchestratorServiceUrl", url);
+        ReflectionTestUtils.setField(starter, "defaultPlatformDomain", "seang.shop");
+        deploy = new MonolithDeployController(createProject, getProject, getWorkspace, null, plan, guard, repository,
+                mock(ProjectDeploySettingsService.class), starter);
+        projects = new ProjectCommandController(null, null, null, null, updateStatus, getProject, null, null);
         ReflectionTestUtils.setField(projects, "orchestratorServiceUrl", url);
     }
 

@@ -1,6 +1,7 @@
 package co.istad.workspace.application.rest;
 
 import co.istad.workspace.application.service.ProjectCleanupService;
+import co.istad.workspace.application.service.ProjectDeploySettingsService;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
 import co.istad.workspace.service.port.input.DeleteProjectUseCase;
@@ -73,7 +74,7 @@ class ProjectDeleteCleanupTest {
         ProjectCleanupService cleanup = new ProjectCleanupService(getWorkspace, getProject);
         ReflectionTestUtils.setField(cleanup, "orchestratorServiceUrl",
                 "http://127.0.0.1:" + orchestrator.getAddress().getPort());
-        projects = new ProjectCommandController(null, deleteProject, cleanup, null, getProject, null, null);
+        projects = new ProjectCommandController(null, deleteProject, cleanup, mock(ProjectDeploySettingsService.class), null, getProject, null, null);
         ReflectionTestUtils.setField(projects, "securityScannerServiceUrl", "http://127.0.0.1:1");
         microservices = new MicroserviceCanvasController(null, deleteProject, cleanup, null, getProject, getWorkspace, null, null, null);
     }
