@@ -196,6 +196,26 @@ public class AdminRuntimeSecurityController {
         }
     }
 
+    /** Removes the row from the list; uninstalling is the endpoint above. */
+    @DeleteMapping("/api/v1/admin/security/cluster-addons/{clusterId}/record")
+    public ResponseEntity<Map<String, Object>> deleteClusterSecurityRecord(
+            @PathVariable String clusterId,
+            @RequestParam(defaultValue = "false") boolean clusterGone,
+            Authentication authentication
+    ) {
+        if (authentication == null || !authentication.isAuthenticated() || !TenantSecurityUtils.isAdmin(authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        try {
+            securityPostureUseCase.deleteClusterSecurityRecord(clusterId, clusterGone);
+            return ResponseEntity.ok(Map.of("deleted", clusterId));
+        } catch (NoSuchElementException ex) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", ex.getMessage()));
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", ex.getMessage()));
+        }
+    }
+
     @PostMapping("/api/v1/admin/security/cluster-addons/{clusterId}/decline")
     public ResponseEntity<Map<String, Object>> declineClusterSecurityRequest(
             @PathVariable String clusterId,

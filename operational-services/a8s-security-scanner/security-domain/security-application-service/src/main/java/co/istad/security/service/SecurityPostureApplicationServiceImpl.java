@@ -531,6 +531,18 @@ public class SecurityPostureApplicationServiceImpl implements SecurityPostureUse
     }
 
     @Override
+    public void deleteClusterSecurityRecord(String clusterId, boolean clusterGone) {
+        Map<String, Object> existing = repositoryPort.findClusterSecurityAddonByClusterId(clusterId)
+                .orElseThrow(() -> new NoSuchElementException("Cluster security add-on record not found: " + clusterId));
+        String status = str(existing.get("status")).toUpperCase(Locale.ROOT);
+        // Otherwise the tools would stay on the cluster without anyone knowing
+        if (!clusterGone && java.util.Set.of("INSTALLING", "UNINSTALLING", "INSTALLED_HIDDEN", "ACTIVE").contains(status)) {
+            throw new IllegalStateException("The security tools may still be on this cluster. Uninstall them first.");
+        }
+        repositoryPort.deleteClusterSecurityAddon(clusterId);
+    }
+
+    @Override
     public Map<String, Object> dispatchClusterSecurityUninstall(String clusterId, String actor) {
         Map<String, Object> existing = repositoryPort.findClusterSecurityAddonByClusterId(clusterId)
                 .orElseThrow(() -> new NoSuchElementException("Cluster security add-on record not found: " + clusterId));

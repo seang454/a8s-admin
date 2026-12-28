@@ -29,4 +29,6 @@ public interface SecurityPostureRepositoryPort {
     Optional<Map<String, Object>> findClusterSecurityAddonByWorkspace(String workspaceNamespace);
 
     List<Map<String, Object>> findAllClusterSecurityAddons();
+
+    void deleteClusterSecurityAddon(String clusterId);
 }

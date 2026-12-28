@@ -32,6 +32,13 @@ public interface SecurityPostureUseCase {
 
     Map<String, Object> toggleClusterSecurityClientAccess(String clusterId, boolean enabled, String actor);
 
+    /**
+     * Forgets what is saved about a cluster; nothing on the cluster itself changes.
+     *
+     * @param clusterGone A8S no longer has this cluster, so nothing can be uninstalled there any more
+     */
+    void deleteClusterSecurityRecord(String clusterId, boolean clusterGone);
+
     Map<String, Object> dispatchClusterSecurityUninstall(String clusterId, String actor);
 
     Map<String, Object> reportAgentUninstallResult(String clusterId, boolean success, String errorMessage, java.util.List<String> logs);

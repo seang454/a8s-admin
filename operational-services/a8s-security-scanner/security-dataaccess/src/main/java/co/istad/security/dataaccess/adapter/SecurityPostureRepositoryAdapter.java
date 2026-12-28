@@ -175,6 +175,11 @@ public class SecurityPostureRepositoryAdapter implements SecurityPostureReposito
     }
 
     @Override
+    public void deleteClusterSecurityAddon(String clusterId) {
+        addonRepository.deleteById(clusterId);
+    }
+
+    @Override
     public List<Map<String, Object>> findAllClusterSecurityAddons() {
         List<Map<String, Object>> out = new ArrayList<>();
         for (ClusterSecurityAddonDocument doc : addonRepository.findAll()) {
