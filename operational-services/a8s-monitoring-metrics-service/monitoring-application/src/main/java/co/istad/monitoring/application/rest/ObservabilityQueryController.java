@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -32,9 +33,7 @@ public class ObservabilityQueryController {
 
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
-
-    @Value("${monitoring.prometheus-url:https://prometheus.seang.shop}")
-    private String prometheusBaseUrl;
+    private final MetricsOverview metricsOverview;
 
     @Value("${monitoring.grafana-url:https://grafana.seang.shop}")
     private String grafanaBaseUrl;
@@ -84,19 +83,30 @@ public class ObservabilityQueryController {
             }
             return "namespace=\"__no_workspace_access__\"";
         }
+
+        /** The same namespaces as a regular expression inside a PromQL string, or blank for all of them. */
+        String promNamespaces() {
+            boolean one = !requestedNamespace.isBlank() && isNamespaceAllowed(requestedNamespace);
+            if (admin && !one) return "";
+            String regex = one ? Pattern.quote(requestedNamespace)
+                    : !allowedNamespaces.isEmpty() ? String.join("|", allowedNamespaces.stream().map(Pattern::quote).toList())
+                    : namespaceRegex.isBlank() ? "__no_workspace_access__" : namespaceRegex;
+            return regex.replace("\\", "\\\\").replace("\"", "\\\"");
+        }
     }
 
     private final Map<String, CachedTenantScope> tenantScopeCache = new ConcurrentHashMap<>();
 
-    public ObservabilityQueryController(ObjectMapper objectMapper) {
+    public ObservabilityQueryController(ObjectMapper objectMapper, MetricsOverview metricsOverview) {
         this.objectMapper = objectMapper;
+        this.metricsOverview = metricsOverview;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
     }
 
     // =========================================================================
-    // 1. METRICS OVERVIEW (Prometheus: prometheus.seang.shop)
+    // 1. METRICS OVERVIEW (Thanos: the metrics of every cluster)
     // =========================================================================
     @GetMapping("/overview")
     public ResponseEntity<Map<String, Object>> getOverview(
@@ -108,90 +118,16 @@ public class ObservabilityQueryController {
             @RequestParam(value = "includeNamespaceDetails", required = false, defaultValue = "true") boolean includeNamespaceDetails
     ) {
         EffectiveScope scope = resolveEffectiveScope(authentication, namespace);
-        List<String> labelMatchers = new ArrayList<>();
-        String nsMatcher = scope.promNamespaceMatcher();
-        if (!nsMatcher.isBlank()) {
-            labelMatchers.add(nsMatcher);
-        }
-        if (!cluster.isBlank() && !"all".equalsIgnoreCase(cluster)) {
-            if ("default-cluster".equalsIgnoreCase(cluster)) {
-                labelMatchers.add("cluster=~\"|default-cluster\"");
-            } else {
-                labelMatchers.add("cluster=\"" + escapePromLabel(cluster) + "\"");
-            }
-        }
-        String nsFilter = String.join(",", labelMatchers);
-        String nsComma = nsFilter.isEmpty() ? "" : nsFilter + ",";
-
-        double cpuCores = queryPromScalar("sum(rate(container_cpu_usage_seconds_total{" + nsComma + "container!=\"\",container!=\"POD\"}[5m]))");
-        double memoryBytes = queryPromScalar("sum(container_memory_working_set_bytes{" + nsComma + "container!=\"\",container!=\"POD\"})");
-        double netRx = queryPromScalar("sum(rate(container_network_receive_bytes_total{" + nsFilter + "}[5m]))");
-        double netTx = queryPromScalar("sum(rate(container_network_transmit_bytes_total{" + nsFilter + "}[5m]))");
-        int runningPods = (int) Math.round(queryPromScalar("count(kube_pod_status_phase{" + nsComma + "phase=\"Running\"} == 1)"));
-        int pendingPods = (int) Math.round(queryPromScalar("count(kube_pod_status_phase{" + nsComma + "phase=\"Pending\"} == 1)"));
-        int failedPods = (int) Math.round(queryPromScalar("count(kube_pod_status_phase{" + nsComma + "phase=\"Failed\"} == 1)"));
-        int restartsLastHour = (int) Math.round(queryPromScalar("sum(increase(kube_pod_container_status_restarts_total{" + nsFilter + "}[1h]))"));
-        int totalPods = runningPods + pendingPods + failedPods;
-
-        // Latency percentiles (p50/p95/p99) from Traefik/HTTP histograms in Prometheus
-        double p50Ms = queryPromScalar("histogram_quantile(0.50, sum(rate(traefik_service_request_duration_seconds_bucket[5m])) by (le)) * 1000");
-        double p95Ms = queryPromScalar("histogram_quantile(0.95, sum(rate(traefik_service_request_duration_seconds_bucket[5m])) by (le)) * 1000");
-        double p99Ms = queryPromScalar("histogram_quantile(0.99, sum(rate(traefik_service_request_duration_seconds_bucket[5m])) by (le)) * 1000");
-        double errorRate = queryPromScalar(
-                "100 * (sum(rate(traefik_service_requests_total{code=~\"5..\"}[5m])) / clamp_min(sum(rate(traefik_service_requests_total[5m])), 1))"
-        );
-
-        Map<String, Object> nsMetrics = new LinkedHashMap<>();
-        nsMetrics.put("totalPods", totalPods);
-        nsMetrics.put("runningPods", runningPods);
-        nsMetrics.put("pendingPods", pendingPods);
-        nsMetrics.put("failedPods", failedPods);
-        nsMetrics.put("cpuCores", round4(cpuCores));
-        nsMetrics.put("memoryBytes", Math.round(memoryBytes));
-        nsMetrics.put("restartsLastHour", restartsLastHour);
-        nsMetrics.put("networkReceiveBytesPerSecond", round2(netRx));
-        nsMetrics.put("networkTransmitBytesPerSecond", round2(netTx));
-        nsMetrics.put("cpuRequestsUsed", round4(cpuCores));
-        nsMetrics.put("cpuRequestsLimit", 4.0);
-        nsMetrics.put("memoryRequestsUsed", Math.round(memoryBytes));
-        nsMetrics.put("memoryRequestsLimit", 8L * 1024 * 1024 * 1024);
-        nsMetrics.put("storageRequestsUsed", 0L);
-        nsMetrics.put("storageRequestsLimit", 15L * 1024 * 1024 * 1024);
-        nsMetrics.put("cpuLimitsUsed", round4(cpuCores));
-        nsMetrics.put("cpuLimitsLimit", 4.0);
-        nsMetrics.put("memoryLimitsUsed", Math.round(memoryBytes));
-        nsMetrics.put("memoryLimitsLimit", 8L * 1024 * 1024 * 1024);
-
-        List<Map<String, Object>> clusters = queryClustersFromProm();
-        List<Map<String, Object>> namespaceSeries = includeSeries
-                ? queryNamespaceSeriesFromProm(nsComma)
-                : List.of();
-        List<Map<String, Object>> projects = includeProjects
-                ? queryWorkloadsFromProm(nsComma)
-                : List.of();
-
-        List<Map<String, Object>> errorSparkline = queryPromRangePoints(
-                "100 * (sum(rate(traefik_service_requests_total{code=~\"5..\"}[5m])) / clamp_min(sum(rate(traefik_service_requests_total[5m])), 1))",
-                3600, 300
-        );
-
-        Map<String, Object> telemetry = new LinkedHashMap<>();
-        telemetry.put("p50LatencyMs", round2(p50Ms));
-        telemetry.put("p95LatencyMs", round2(p95Ms));
-        telemetry.put("p99LatencyMs", round2(p99Ms));
-        telemetry.put("errorRatePercent", round2(errorRate));
-        telemetry.put("uptimePercent", failedPods == 0 ? 99.98 : round2(Math.max(0.0, 100.0 * runningPods / Math.max(1, totalPods))));
-        telemetry.put("errorRateSeries", errorSparkline);
-
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("namespace", scope.admin() ? (namespace.isBlank() ? "all" : namespace) : (scope.allowedNamespaces().isEmpty() ? "isolated" : String.join(",", scope.allowedNamespaces())));
         response.put("tenantIsolated", !scope.admin());
-        response.put("generatedAt", Instant.now().toString());
-        response.put("clusters", clusters);
-        response.put("namespaceMetrics", nsMetrics);
-        response.put("namespaceSeries", namespaceSeries);
-        response.put("projects", projects);
-        response.put("telemetry", telemetry);
+        try {
+            response.putAll(metricsOverview.load(new MetricsOverview.Request(
+                    scope.promNamespaceMatcher(), scope.promNamespaces(), cluster.trim(), includeSeries, includeProjects)));
+        } catch (MetricsOverview.UnavailableException ex) {
+            // Not 502: Cloudflare replaces that answer with its own page, and the message would be lost.
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", ex.getMessage()));
+        }
         return ResponseEntity.ok(response);
     }
 
@@ -922,179 +858,6 @@ public class ObservabilityQueryController {
     // HELPER METHODS
     // =========================================================================
 
-    private double queryPromScalar(String promql) {
-        JsonNode results = queryPromVector(promql);
-        if (results == null || !results.isArray() || results.isEmpty()) return 0.0;
-        JsonNode val = results.get(0).path("value");
-        if (val.isArray() && val.size() >= 2) {
-            try {
-                double d = Double.parseDouble(val.get(1).asText("0"));
-                return Double.isFinite(d) ? d : 0.0;
-            } catch (NumberFormatException ignored) {
-                return 0.0;
-            }
-        }
-        return 0.0;
-    }
-
-    private JsonNode queryPromVector(String promql) {
-        String base = prometheusBaseUrl.replaceAll("/+$", "");
-        try {
-            String url = base + "/api/v1/query?query=" + URLEncoder.encode(promql, StandardCharsets.UTF_8);
-            HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(5))
-                    .GET()
-                    .build();
-            HttpResponse<String> res = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
-            if (res.statusCode() >= 200 && res.statusCode() < 300) {
-                JsonNode root = objectMapper.readTree(res.body());
-                return root.path("data").path("result");
-            }
-        } catch (Exception ex) {
-            log.debug("Prometheus vector query failed [{}]: {}", promql, ex.getMessage());
-        }
-        return null;
-    }
-
-    private List<Map<String, Object>> queryPromRangePoints(String promql, long rangeSeconds, long stepSeconds) {
-        String base = prometheusBaseUrl.replaceAll("/+$", "");
-        List<Map<String, Object>> points = new ArrayList<>();
-        try {
-            long end = Instant.now().getEpochSecond();
-            long start = end - rangeSeconds;
-            String url = base + "/api/v1/query_range?query=" + URLEncoder.encode(promql, StandardCharsets.UTF_8)
-                    + "&start=" + start + "&end=" + end + "&step=" + stepSeconds;
-            HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(5))
-                    .GET()
-                    .build();
-            HttpResponse<String> res = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
-            if (res.statusCode() >= 200 && res.statusCode() < 300) {
-                JsonNode results = objectMapper.readTree(res.body()).path("data").path("result");
-                if (results.isArray() && !results.isEmpty()) {
-                    JsonNode values = results.get(0).path("values");
-                    if (values.isArray()) {
-                        for (JsonNode pair : values) {
-                            if (pair.isArray() && pair.size() >= 2) {
-                                long ts = pair.get(0).asLong(0);
-                                double v = 0.0;
-                                try {
-                                    double parsed = Double.parseDouble(pair.get(1).asText("0"));
-                                    v = Double.isFinite(parsed) ? parsed : 0.0;
-                                } catch (NumberFormatException ignored) {
-                                }
-                                Map<String, Object> pt = new LinkedHashMap<>();
-                                pt.put("timestamp", Instant.ofEpochSecond(ts).toString());
-                                pt.put("value", round4(v));
-                                points.add(pt);
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (Exception ex) {
-            log.debug("Prometheus range query failed [{}]: {}", promql, ex.getMessage());
-        }
-        return points;
-    }
-
-    private List<Map<String, Object>> queryClustersFromProm() {
-        List<Map<String, Object>> clusters = new ArrayList<>();
-        JsonNode vec = queryPromVector("count by (cluster) (up == 1)");
-        if (vec != null && vec.isArray()) {
-            for (JsonNode item : vec) {
-                String clusterName = item.path("metric").path("cluster").asText("default-cluster");
-                int upTargets = 0;
-                try {
-                    upTargets = (int) Math.round(Double.parseDouble(item.path("value").get(1).asText("0")));
-                } catch (Exception ignored) {
-                }
-                Map<String, Object> c = new LinkedHashMap<>();
-                c.put("cluster", clusterName);
-                c.put("upTargets", upTargets);
-                c.put("nodes", Math.max(1, (int) Math.round(queryPromScalar("count(kube_node_info{cluster=\"" + escapePromLabel(clusterName) + "\"})"))));
-                clusters.add(c);
-            }
-        }
-        return clusters;
-    }
-
-    private List<Map<String, Object>> queryNamespaceSeriesFromProm(String nsComma) {
-        List<Map<String, Object>> series = new ArrayList<>();
-        Map<String, Object> cpuSeries = new LinkedHashMap<>();
-        cpuSeries.put("key", "cpu");
-        cpuSeries.put("label", "CPU Usage");
-        cpuSeries.put("unit", "cores");
-        cpuSeries.put("points", queryPromRangePoints(
-                "sum(rate(container_cpu_usage_seconds_total{" + nsComma + "container!=\"\",container!=\"POD\"}[5m]))",
-                3600, 300
-        ));
-        series.add(cpuSeries);
-
-        Map<String, Object> memSeries = new LinkedHashMap<>();
-        memSeries.put("key", "memory");
-        memSeries.put("label", "Memory Working Set");
-        memSeries.put("unit", "bytes");
-        memSeries.put("points", queryPromRangePoints(
-                "sum(container_memory_working_set_bytes{" + nsComma + "container!=\"\",container!=\"POD\"})",
-                3600, 300
-        ));
-        series.add(memSeries);
-        return series;
-    }
-
-    private List<Map<String, Object>> queryWorkloadsFromProm(String nsComma) {
-        List<Map<String, Object>> projects = new ArrayList<>();
-        JsonNode vec = queryPromVector(
-                "sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{" + nsComma + "container!=\"\",container!=\"POD\"}[5m]))"
-        );
-        if (vec != null && vec.isArray()) {
-            Map<String, Map<String, Object>> grouped = new LinkedHashMap<>();
-            for (JsonNode item : vec) {
-                String ns = item.path("metric").path("namespace").asText("default");
-                String pod = item.path("metric").path("pod").asText("workload");
-                double cpu = 0.0;
-                try {
-                    cpu = Double.parseDouble(item.path("value").get(1).asText("0"));
-                } catch (Exception ignored) {
-                }
-                String workload = pod.replaceAll("-[a-z0-9]{8,10}-[a-z0-9]{5}$", "");
-                String key = ns + "::" + workload;
-                double finalCpu = Double.isFinite(cpu) ? cpu : 0.0;
-                grouped.compute(key, (k, existing) -> {
-                    if (existing == null) {
-                        Map<String, Object> m = new LinkedHashMap<>();
-                        m.put("id", key);
-                        m.put("name", workload);
-                        m.put("kind", "WORKLOAD");
-                        m.put("status", "RUNNING");
-                        m.put("namespace", ns);
-                        m.put("totalPods", 1);
-                        m.put("runningPods", 1);
-                        m.put("pendingPods", 0);
-                        m.put("failedPods", 0);
-                        m.put("cpuCores", round4(finalCpu));
-                        m.put("memoryBytes", 0L);
-                        m.put("restartsLastHour", 0);
-                        return m;
-                    } else {
-                        existing.put("totalPods", ((Integer) existing.get("totalPods")) + 1);
-                        existing.put("runningPods", ((Integer) existing.get("runningPods")) + 1);
-                        existing.put("cpuCores", round4(((Double) existing.get("cpuCores")) + finalCpu));
-                        return existing;
-                    }
-                });
-            }
-            projects.addAll(grouped.values());
-            if (projects.size() > 30) {
-                projects = projects.subList(0, 30);
-            }
-        }
-        return projects;
-    }
-
     private void fetchLokiLogs(
             EffectiveScope scope, String cluster, String query, String level, String traceId,
             int limit, List<Map<String, Object>> entries, List<String> notices
@@ -1371,9 +1134,5 @@ public class ObservabilityQueryController {
 
     private double round2(double v) {
         return Math.round(v * 100.0) / 100.0;
-    }
-
-    private double round4(double v) {
-        return Math.round(v * 10000.0) / 10000.0;
     }
 }

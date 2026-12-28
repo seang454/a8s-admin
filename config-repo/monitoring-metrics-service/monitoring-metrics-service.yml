@@ -57,7 +57,8 @@ axon:
     general: jackson
 
 monitoring:
-  prometheus-url: ${MONITORING_PROMETHEUS_URL:https://prometheus.seang.shop}
+  # Thanos, read through Grafana: prometheus.seang.shop only knows the central clusters, not the customers' own
+  prometheus-url: ${MONITORING_PROMETHEUS_URL:${monitoring.grafana-url}/api/datasources/proxy/uid/thanos}
   grafana-url: ${MONITORING_GRAFANA_URL:https://grafana.seang.shop}
   grafana-user: ${MONITORING_GRAFANA_USER:admin}
   grafana-password: ${MONITORING_GRAFANA_PASSWORD:}
