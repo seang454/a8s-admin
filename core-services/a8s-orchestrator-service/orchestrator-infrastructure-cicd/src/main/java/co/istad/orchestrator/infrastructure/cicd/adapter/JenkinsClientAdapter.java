@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.util.StringUtils;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
 
 import javax.net.ssl.*;
@@ -283,15 +284,20 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
                     if (buildBody != null && buildBody.get("result") != null) {
                         result = String.valueOf(buildBody.get("result"));
                     }
-                } catch (Exception ignored) {
-                    result = "UNKNOWN";
+                } catch (Exception ex) {
+                    log.debug("Could not read the result of {}/{} yet: {}", effectiveJob, resolvedBuild, ex.getMessage());
                 }
+                // Without a result nobody knows how the build ended, so the caller has to ask again
+                moreData = result == null;
             }
 
             return new JenkinsLogChunk(resolvedBuild, text, nextOffset, moreData, false, result);
+        } catch (HttpClientErrorException.NotFound ex) {
+            return new JenkinsLogChunk(resolvedBuild, "This build no longer exists in Jenkins.\n", startOffset, false, false, "ABORTED");
         } catch (Exception ex) {
+            // Jenkins is slow, restarting or unreachable. That says nothing about the build, which may well still be running.
             log.warn("Failed fetching Jenkins progressive logs for {}/{}: {}", effectiveJob, resolvedBuild, ex.getMessage());
-            return new JenkinsLogChunk(resolvedBuild, "", startOffset, false, false, "ERROR");
+            return new JenkinsLogChunk(resolvedBuild, "", startOffset, true, false, "ERROR");
         }
     }
 

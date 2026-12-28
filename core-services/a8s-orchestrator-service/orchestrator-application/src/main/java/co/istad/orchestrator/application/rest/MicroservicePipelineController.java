@@ -36,6 +36,9 @@ import java.util.function.Supplier;
 @Slf4j
 public class MicroservicePipelineController {
 
+    /** One every two seconds: three hours, longer than Jenkins lets a build wait and run. */
+    private static final int MAX_LOG_POLLS = 5400;
+
     private final TriggerDeploymentPipelineUseCase triggerDeploymentPipelineUseCase;
     private final DeploymentPipelineRepositoryPort pipelineRepositoryPort;
     private final ProjectCleanupMonitor projectCleanupMonitor;
@@ -545,7 +548,7 @@ public class MicroservicePipelineController {
                     return;
                 }
 
-                for (int tick = 0; tick < 1800; tick++) {
+                for (int tick = 0; tick < MAX_LOG_POLLS; tick++) {
                     JenkinsPipelinePort.JenkinsLogChunk chunk = jenkinsPipelinePort.fetchProgressiveLogs(
                             job, queueItem, currentBuild, offset
                     );
@@ -581,8 +584,8 @@ public class MicroservicePipelineController {
                     }
                     offset = chunk.nextOffset();
 
-                    if (!chunk.moreData() && !chunk.queued()) {
-                        String finalResult = chunk.result() != null ? chunk.result() : "SUCCESS";
+                    if (!chunk.moreData() && !chunk.queued() && chunk.result() != null) {
+                        String finalResult = chunk.result();
                         updatePipelineRunState(pipelineId, job, queueItem, currentBuild, mapJenkinsResultToStatus(finalResult));
                         if (projectId != null) {
                             syncProjectStatusToWorkspace(
