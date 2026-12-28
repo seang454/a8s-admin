@@ -192,6 +192,25 @@ public class WorkspaceOwnershipGuard {
         return allowed;
     }
 
+    /** True only for the caller's own clusters. A shared one can be deployed to, but it is not theirs to change. */
+    public boolean ownsCluster(String clusterId, Authentication authentication) {
+        if (TenantSecurityUtils.isAdmin(authentication)) {
+            return true;
+        }
+        UUID callerUserId = TenantSecurityUtils.resolveCallerUserId(authentication);
+        String tokenValue = extractBearerToken(authentication);
+        if (clusterId == null || clusterId.isBlank() || callerUserId == null || tokenValue == null || tokenValue.isBlank()) {
+            return false;
+        }
+        String wanted = clusterId.trim().toLowerCase(Locale.ROOT);
+        for (JsonNode cluster : fetchList("/api/v1/clusters", tokenValue)) {
+            if (wanted.equals(cluster.path("id").asText()) && !"MANAGED".equalsIgnoreCase(cluster.path("ownershipType").asText())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** The namespace of one of the caller's workspaces. */
     public Optional<String> findNamespace(UUID workspaceId, Authentication authentication) {
         String tokenValue = extractBearerToken(authentication);

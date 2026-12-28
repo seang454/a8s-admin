@@ -20,6 +20,7 @@ class WorkspaceOwnershipGuardTest {
 
     private static final String MY_CLUSTER = "87c87dd4-e2c3-4ebd-8905-d9367df4c34a";
     private static final String THEIR_CLUSTER = "f9d11abb-d4d9-4d4b-b448-f95051e24352";
+    private static final String SHARED_CLUSTER = "438007b9-d7cf-498a-8d52-f4c2cd5b5ae4";
     private static final String MY_WORKSPACE_ID = "11111111-1111-4111-8111-111111111111";
 
     private HttpServer gateway;
@@ -32,7 +33,7 @@ class WorkspaceOwnershipGuardTest {
         gateway = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         gateway.createContext("/", exchange -> {
             String body = exchange.getRequestURI().getPath().equals("/api/v1/clusters")
-                    ? "[{\"id\":\"" + MY_CLUSTER + "\"}]"
+                    ? "[{\"id\":\"" + MY_CLUSTER + "\",\"ownershipType\":\"BYOC\"},{\"id\":\"" + SHARED_CLUSTER + "\",\"ownershipType\":\"MANAGED\"}]"
                     : "[{\"id\":\"" + MY_WORKSPACE_ID + "\",\"namespace\":\"ws-mine\"}]";
             byte[] response = body.getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(status, response.length);
@@ -61,6 +62,18 @@ class WorkspaceOwnershipGuardTest {
         assertFalse(guard.canUseCluster("in-cluster", user));
         assertFalse(guard.canUseCluster(null, user));
         assertTrue(guard.canUseCluster(THEIR_CLUSTER, caller("ROLE_ADMIN")));
+    }
+
+    @Test
+    void aSharedClusterCanBeUsedButIsNotOwned() {
+        assertTrue(guard.canUseCluster(SHARED_CLUSTER, user));
+        assertFalse(guard.ownsCluster(SHARED_CLUSTER, user));
+        assertTrue(guard.ownsCluster(MY_CLUSTER, user));
+        assertFalse(guard.ownsCluster(THEIR_CLUSTER, user));
+        assertFalse(guard.ownsCluster(" ", user));
+        assertTrue(guard.ownsCluster(SHARED_CLUSTER, caller("ROLE_ADMIN")));
+        status = 503;
+        assertFalse(guard.ownsCluster(MY_CLUSTER, user));
     }
 
     @Test

@@ -2,6 +2,7 @@ package co.istad.cluster.application.rest;
 
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
+import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.cluster.application.agent.AgentManifestRenderer;
 import co.istad.cluster.application.agent.AgentSessionRegistry;
 import co.istad.cluster.application.agent.AgentWebSocketHandler;
@@ -57,6 +58,7 @@ public class ClusterController {
     private final ClusterRepositoryPort clusterRepositoryPort;
     private final PlanEntitlementGuard planEntitlementGuard;
     private final ClusterMetricsStatusPort clusterMetricsStatusPort;
+    private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
 
     @Autowired(required = false)
     private ClusterBootstrapPort clusterBootstrapPort;
@@ -426,12 +428,12 @@ public class ClusterController {
         List<ClusterAggregate> candidates;
         if (clusterId != null) {
             candidates = getClusterUseCase.getClusterById(clusterId)
-                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> canReadNamespace(c, namespace, authentication))
                     .map(List::of)
                     .orElse(List.of());
         } else {
             candidates = getClusterUseCase.getAllClusters().stream()
-                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> canReadNamespace(c, namespace, authentication))
                     .filter(c -> c.getId() != null && agentSessionRegistry.isConnected(c.getId()))
                     .collect(Collectors.toList());
         }
@@ -497,12 +499,12 @@ public class ClusterController {
         List<ClusterAggregate> candidates;
         if (clusterId != null) {
             candidates = getClusterUseCase.getClusterById(clusterId)
-                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> canReadNamespace(c, namespace, authentication))
                     .map(List::of)
                     .orElse(List.of());
         } else {
             candidates = getClusterUseCase.getAllClusters().stream()
-                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> canReadNamespace(c, namespace, authentication))
                     .filter(c -> c.getId() != null && agentSessionRegistry.isConnected(c.getId()))
                     .collect(Collectors.toList());
         }
@@ -554,12 +556,12 @@ public class ClusterController {
         List<ClusterAggregate> candidates;
         if (clusterId != null) {
             candidates = getClusterUseCase.getClusterById(clusterId)
-                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> canReadNamespace(c, namespace, authentication))
                     .map(List::of)
                     .orElse(List.of());
         } else {
             candidates = getClusterUseCase.getAllClusters().stream()
-                    .filter(c -> canAccessCluster(c, authentication, false))
+                    .filter(c -> canReadNamespace(c, namespace, authentication))
                     .filter(c -> c.getId() != null && agentSessionRegistry.isConnected(c.getId()))
                     .collect(Collectors.toList());
         }
@@ -808,6 +810,16 @@ public class ClusterController {
                             || "ADMIN".equalsIgnoreCase(role)
                             || "SUPER_ADMIN".equalsIgnoreCase(role);
                 });
+    }
+
+    /**
+     * A shared cluster holds many customers, so seeing the cluster is not enough to read a namespace in it: that must
+     * belong to one of the caller's own or joined workspaces. On their own cluster everything is theirs.
+     */
+    private boolean canReadNamespace(ClusterAggregate cluster, String namespace, Authentication authentication) {
+        if (!canAccessCluster(cluster, authentication, false)) return false;
+        return !"MANAGED".equalsIgnoreCase(cluster.getOwnershipType())
+                || workspaceOwnershipGuard.canAccessNamespace(namespace.trim(), authentication);
     }
 
     private boolean canAccessCluster(ClusterAggregate cluster, Authentication authentication, boolean requireWrite) {

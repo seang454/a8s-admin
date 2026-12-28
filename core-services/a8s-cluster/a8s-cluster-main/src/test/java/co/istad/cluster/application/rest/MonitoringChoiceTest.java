@@ -59,7 +59,7 @@ class MonitoringChoiceTest {
     private final AgentSessionRegistry agents = mock(AgentSessionRegistry.class);
     private final AgentWebSocketHandler bootstrap = mock(AgentWebSocketHandler.class);
     private final ClusterRepositoryPort repository = mock(ClusterRepositoryPort.class);
-    private final ClusterController controller = new ClusterController(null, get, null, null, null, agents, bootstrap, repository, null, null);
+    private final ClusterController controller = new ClusterController(null, get, null, null, null, agents, bootstrap, repository, null, null, null);
 
     private ResponseEntity<?> change(String mode, String host, UUID caller) {
         cluster.setId(UUID.randomUUID());

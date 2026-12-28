@@ -57,6 +57,11 @@ public class ProjectSecurityReportController {
         if (!canAccessWorkspaceProduct(projectId, productName, authentication)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
+        // Every customer knows the shared clusters, and a request also replaces who the cluster's row belongs to
+        if (!workspaceOwnershipGuard.ownsCluster(str(safeBody.get("clusterId")), authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "You can request security only for your own clusters."));
+        }
         String effectiveProduct = resolveEffectiveProductName(productName, authentication);
         String wsNamespace = effectiveProduct.startsWith("Workspace - ")
                 ? effectiveProduct.substring("Workspace - ".length()).trim()
