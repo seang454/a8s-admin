@@ -8,6 +8,7 @@ import co.istad.workspace.service.port.input.CreateProjectUseCase;
 import co.istad.workspace.service.port.input.GetProjectUseCase;
 import co.istad.workspace.service.port.input.GetWorkspaceUseCase;
 import co.istad.workspace.service.port.input.UpdateProjectStatusUseCase;
+import co.istad.workspace.service.port.output.ProjectRepositoryPort;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -20,6 +21,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -46,6 +48,8 @@ class MonolithDeployFailureTest {
 
     private final GetProjectUseCase getProject = mock(GetProjectUseCase.class);
     private final UpdateProjectStatusUseCase updateStatus = mock(UpdateProjectStatusUseCase.class);
+    private final CreateProjectUseCase createProject = mock(CreateProjectUseCase.class);
+    private final ProjectRepositoryPort repository = mock(ProjectRepositoryPort.class);
 
     private volatile int status = 202;
     private volatile String reply = "{\"triggered\":true,\"status\":\"RUNNING\"}";
@@ -72,14 +76,13 @@ class MonolithDeployFailureTest {
         when(workspace.getNamespace()).thenReturn("ws-seang-da9e24");
         GetWorkspaceUseCase getWorkspace = mock(GetWorkspaceUseCase.class);
         when(getWorkspace.getWorkspaceById(workspaceId)).thenReturn(Optional.of(workspace));
-        CreateProjectUseCase createProject = mock(CreateProjectUseCase.class);
         when(createProject.createProject(any())).thenReturn(ProjectAggregate.builder().id(projectId).name("shop").build());
         PlanEntitlementGuard plan = mock(PlanEntitlementGuard.class);
         when(plan.getLimit(any(), anyString(), anyInt())).thenReturn(0);
         WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
         when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
 
-        deploy = new MonolithDeployController(createProject, getProject, getWorkspace, null, updateStatus, plan, guard, new ObjectMapper());
+        deploy = new MonolithDeployController(createProject, getProject, getWorkspace, null, updateStatus, plan, guard, new ObjectMapper(), repository);
         ReflectionTestUtils.setField(deploy, "orchestratorServiceUrl", url);
         ReflectionTestUtils.setField(deploy, "defaultPlatformDomain", "seang.shop");
         projects = new ProjectCommandController(null, null, null, updateStatus, getProject, null, null);
@@ -95,6 +98,38 @@ class MonolithDeployFailureTest {
         return deploy.deployMonolith(new MonolithDeployController.DeployMonolithRequest(ownerId.toString(), workspaceId, "shop",
                 "https://github.com/x/shop", null, "main", null, null, 3000, UUID.randomUUID().toString(), null, null,
                 false, null, null, null, null), null, admin);
+    }
+
+    private void givenExisting(String name, String repoUrl, String projectStatus) {
+        ProjectAggregate existing = ProjectAggregate.builder().id(projectId).userUuid(ownerId).name(name)
+                .architectureType("MONOLITHIC").repoUrl(repoUrl).branch("old").status(projectStatus).build();
+        when(getProject.getProjectsByWorkspaceId(workspaceId)).thenReturn(List.of(existing));
+        when(repository.save(any())).thenAnswer(call -> call.getArgument(0));
+    }
+
+    @Test
+    void anotherAppCannotTakeANameInUse() {
+        // "Shop!" is deployed as "shop" as well.
+        for (String name : List.of("shop", "Shop!")) {
+            givenExisting(name, "https://github.com/x/other", "FAILED");
+            assertEquals(409, deploy().getStatusCode().value());
+        }
+        givenExisting("shop", "https://github.com/x/shop", "DEPLOYED");
+        assertEquals(409, deploy().getStatusCode().value());
+        verify(createProject, never()).createProject(any());
+        verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
+    }
+
+    @Test
+    void tryingAgainAfterAFailedBuildContinuesWithTheSameProject() {
+        for (String projectStatus : List.of("FAILED", "DEPLOYING")) {
+            givenExisting("shop", "https://github.com/x/shop.git", projectStatus);
+            ResponseEntity<Map<String, Object>> response = deploy();
+            assertEquals(202, response.getStatusCode().value());
+            assertEquals(projectId.toString(), response.getBody().get("projectId"));
+        }
+        verify(createProject, never()).createProject(any());
+        verify(repository, org.mockito.Mockito.times(2)).save(org.mockito.ArgumentMatchers.argThat(saved -> "main".equals(saved.getBranch())));
     }
 
     @Test

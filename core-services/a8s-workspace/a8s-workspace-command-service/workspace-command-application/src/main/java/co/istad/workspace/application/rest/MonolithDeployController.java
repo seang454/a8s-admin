@@ -3,6 +3,7 @@ package co.istad.workspace.application.rest;
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.workspace.application.service.ProjectNames;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
 import co.istad.workspace.domain.enums.SubscriptionTier;
@@ -11,6 +12,7 @@ import co.istad.workspace.service.port.input.CreateWorkspaceUseCase;
 import co.istad.workspace.service.port.input.GetProjectUseCase;
 import co.istad.workspace.service.port.input.GetWorkspaceUseCase;
 import co.istad.workspace.service.port.input.UpdateProjectStatusUseCase;
+import co.istad.workspace.service.port.output.ProjectRepositoryPort;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -38,6 +40,7 @@ public class MonolithDeployController {
     private final PlanEntitlementGuard planEntitlementGuard;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final ObjectMapper objectMapper;
+    private final ProjectRepositoryPort projectRepositoryPort;
     private final RestTemplate restTemplate = new RestTemplate();
 
     @Value("${a8s.orchestrator.base-url:http://localhost:20266}")
@@ -96,9 +99,19 @@ public class MonolithDeployController {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", refusal.get()));
         }
 
+        List<ProjectAggregate> workspaceProjects = getProjectUseCase.getProjectsByWorkspaceId(workspace.getId());
+        List<ProjectAggregate> sameName = ProjectNames.sharing(workspaceProjects, projectName, null);
+        // Trying again after a failed build continues with that project instead of adding a second one.
+        ProjectAggregate retried = sameName.size() == 1 && isRetry(sameName.getFirst(), request, ownerUserUuid)
+                ? sameName.getFirst()
+                : null;
+        if (!sameName.isEmpty() && retried == null) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", ProjectNames.TAKEN));
+        }
+
         int maxProjects = planEntitlementGuard.getLimit(authentication, "maxProjects", 10);
-        if (maxProjects > 0) {
-            int currentCount = getProjectUseCase.getProjectsByWorkspaceId(workspace.getId()).size();
+        if (maxProjects > 0 && retried == null) {
+            int currentCount = workspaceProjects.size();
             if (currentCount >= maxProjects) {
                 return ResponseEntity.status(HttpStatus.PAYMENT_REQUIRED).body(Map.of(
                         "message", "Project limit reached for your plan (" + maxProjects + " projects).",
@@ -112,7 +125,9 @@ public class MonolithDeployController {
         String branch = StringUtils.hasText(request.branch()) ? request.branch().trim() : "main";
         int appPort = request.appPort() != null && request.appPort() > 0 ? request.appPort() : 3000;
 
-        ProjectAggregate created = createProjectUseCase.createProject(
+        ProjectAggregate created = retried != null
+                ? updateForRetry(retried, branch, request.framework(), appPort)
+                : createProjectUseCase.createProject(
                 new CreateProjectUseCase.CreateProjectCommand(
                         workspace.getId(),
                         ownerUserUuid,
@@ -226,6 +241,31 @@ public class MonolithDeployController {
             // Not 502: Cloudflare replaces that answer with its own page, and the message would be lost.
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(response);
         }
+    }
+
+    /** The same app of the same person, which is not running yet. */
+    private static boolean isRetry(ProjectAggregate existing, DeployMonolithRequest request, UUID ownerUserUuid) {
+        String repository = repositoryKey(request.repoUrl());
+        return "MONOLITHIC".equalsIgnoreCase(existing.getArchitectureType())
+                && ownerUserUuid.equals(existing.getUserUuid())
+                && !repository.isEmpty()
+                && repository.equals(repositoryKey(existing.getRepoUrl()))
+                && !"DEPLOYED".equalsIgnoreCase(existing.getStatus())
+                && !"RUNNING".equalsIgnoreCase(existing.getStatus());
+    }
+
+    private static String repositoryKey(String repoUrl) {
+        return repoUrl == null ? "" : repoUrl.trim().toLowerCase(Locale.ROOT).replaceAll("(\\.git)?/*$", "");
+    }
+
+    private ProjectAggregate updateForRetry(ProjectAggregate project, String branch, String framework, int appPort) {
+        project.setBranch(branch);
+        if (StringUtils.hasText(framework)) {
+            project.setFramework(framework);
+        }
+        project.setAppPort(appPort);
+        project.setUpdatedAt(java.time.Instant.now());
+        return projectRepositoryPort.save(project);
     }
 
     /** No build will ever report back, so without this the project would stay "deploying" for good. */

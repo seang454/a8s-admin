@@ -6,6 +6,7 @@ import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.workspace.application.dto.CreateProjectRequest;
 import co.istad.workspace.application.dto.ProjectResponse;
 import co.istad.workspace.application.service.ProjectCleanupService;
+import co.istad.workspace.application.service.ProjectNames;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.service.port.input.CreateProjectUseCase;
 import co.istad.workspace.service.port.input.DeleteProjectUseCase;
@@ -112,9 +113,13 @@ public class ProjectCommandController {
                     "requiredPlan", "PRO"
             ));
         }
+        List<ProjectAggregate> workspaceProjects = getProjectUseCase.getProjectsByWorkspaceId(request.workspaceId());
+        if (!ProjectNames.sharing(workspaceProjects, request.name(), null).isEmpty()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", ProjectNames.TAKEN));
+        }
         int maxProjects = planEntitlementGuard.getLimit(authentication, "maxProjects", 3);
         if (maxProjects > 0) {
-            int currentCount = getProjectUseCase.getProjectsByWorkspaceId(request.workspaceId()).size();
+            int currentCount = workspaceProjects.size();
             if (currentCount >= maxProjects) {
                 return ResponseEntity.status(HttpStatus.PAYMENT_REQUIRED).body(Map.of(
                         "message", "Project limit reached for your plan (" + maxProjects + " projects). Upgrade your workspace to create more projects.",
@@ -341,7 +346,8 @@ public class ProjectCommandController {
                         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.<String, Object>of("message", ex.getMessage()));
                     }
                     deleteProjectUseCase.deleteProject(id);
-                    if (StringUtils.hasText(projectName)) {
+                    // The reports are found by name too, so they belong to the other project as well.
+                    if (StringUtils.hasText(projectName) && !cleanup.appKept()) {
                         Thread.ofVirtual().start(() -> {
                             try {
                                 String url = securityScannerServiceUrl.replaceAll("/+$", "")
@@ -359,7 +365,8 @@ public class ProjectCommandController {
                     return ResponseEntity.ok(Map.<String, Object>of(
                             "projectId", id.toString(),
                             "deleted", true,
-                            "cleanupStarted", cleanup.started()
+                            "cleanupStarted", cleanup.started(),
+                            "appKept", cleanup.appKept()
                     ));
                 })
                 .orElse(ResponseEntity.notFound().build());

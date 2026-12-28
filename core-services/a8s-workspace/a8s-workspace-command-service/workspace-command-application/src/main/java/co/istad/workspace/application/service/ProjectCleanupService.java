@@ -1,6 +1,7 @@
 package co.istad.workspace.application.service;
 
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
+import co.istad.workspace.service.port.input.GetProjectUseCase;
 import co.istad.workspace.service.port.input.GetWorkspaceUseCase;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -27,14 +28,18 @@ import java.util.Map;
 public class ProjectCleanupService {
 
     private final GetWorkspaceUseCase getWorkspaceUseCase;
+    private final GetProjectUseCase getProjectUseCase;
 
     @Value("${orchestrator.service-url:http://localhost:20266}")
     private String orchestratorServiceUrl = "http://localhost:20266";
 
     private final RestTemplate restTemplate = createRestTemplate();
 
-    /** @param started false when this installation has no Jenkins, so there is nothing to clean up */
-    public record CleanupResult(boolean started, String message) {}
+    /**
+     * @param started false when there is nothing to clean up: this installation has no Jenkins, or the app is kept
+     * @param appKept true when another project uses the same name, so the running app is (also) that project's
+     */
+    public record CleanupResult(boolean started, boolean appKept, String message) {}
 
     public static class CleanupNotStartedException extends RuntimeException {
         public CleanupNotStartedException(Throwable cause) {
@@ -44,6 +49,12 @@ public class ProjectCleanupService {
     }
 
     public CleanupResult start(ProjectAggregate project, String authHeader) {
+        if (project.getWorkspaceId() != null && !ProjectNames.sharing(
+                getProjectUseCase.getProjectsByWorkspaceId(project.getWorkspaceId()), project.getName(), project.getId()).isEmpty()) {
+            log.warn("Kept the app of deleted project '{}' ({}): another project uses the same name", project.getName(), project.getId());
+            return new CleanupResult(false, true, "The app keeps running, because another project uses the same name.");
+        }
+
         boolean microservices = project.getArchitectureType() != null
                 && project.getArchitectureType().toUpperCase(Locale.ROOT).contains("MICROSERVICE");
 
@@ -78,7 +89,7 @@ public class ProjectCleanupService {
         } else {
             log.warn("No cleanup was started for project '{}' ({}): {}", project.getName(), project.getId(), message);
         }
-        return new CleanupResult(started, message);
+        return new CleanupResult(started, false, message);
     }
 
     private String resolveNamespace(ProjectAggregate project) {

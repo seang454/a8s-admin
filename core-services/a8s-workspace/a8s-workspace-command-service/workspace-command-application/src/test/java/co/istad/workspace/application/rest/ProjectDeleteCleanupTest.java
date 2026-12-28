@@ -70,7 +70,7 @@ class ProjectDeleteCleanupTest {
         when(getWorkspace.getWorkspaceById(workspaceId)).thenReturn(Optional.of(workspace));
         doAnswer(call -> steps.add("deleted")).when(deleteProject).deleteProject(projectId);
 
-        ProjectCleanupService cleanup = new ProjectCleanupService(getWorkspace);
+        ProjectCleanupService cleanup = new ProjectCleanupService(getWorkspace, getProject);
         ReflectionTestUtils.setField(cleanup, "orchestratorServiceUrl",
                 "http://127.0.0.1:" + orchestrator.getAddress().getPort());
         projects = new ProjectCommandController(null, deleteProject, cleanup, null, getProject, null, null);
@@ -112,6 +112,22 @@ class ProjectDeleteCleanupTest {
         assertEquals(204, microservices.deleteMicroserviceProject(projectId, null, admin).getStatusCode().value());
         assertTrue(steps.get(0).startsWith("/api/v1/pipelines/microservices/destroy "));
         assertEquals("deleted", steps.get(1));
+    }
+
+    @Test
+    void anAppThatAnotherProjectSharesIsKept() {
+        for (String architecture : List.of("MONOLITHIC", "MICROSERVICES")) {
+            givenProject(architecture);
+            ProjectAggregate deleted = getProject.getProjectById(projectId).orElseThrow();
+            when(getProject.getProjectsByWorkspaceId(workspaceId)).thenReturn(List.of(deleted,
+                    ProjectAggregate.builder().id(UUID.randomUUID()).name("Shop").build()));
+        }
+
+        ResponseEntity<Map<String, Object>> response = projects.deleteProject(projectId, null, admin);
+        microservices.deleteMicroserviceProject(projectId, null, admin);
+
+        assertEquals(true, response.getBody().get("appKept"));
+        assertEquals(List.of("deleted", "deleted"), steps);
     }
 
     @Test
