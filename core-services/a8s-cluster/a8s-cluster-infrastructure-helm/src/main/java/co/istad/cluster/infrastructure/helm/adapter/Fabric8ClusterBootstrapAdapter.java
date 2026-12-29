@@ -4670,7 +4670,8 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
     private void syncRegistryPullSecretToSpoke(KubernetesClient spokeClient, String clusterLabel) {
         if (registryUsername == null || registryUsername.isBlank() || registryPassword == null || registryPassword.isBlank()) {
-            log.debug("Skipping Harbor registry pull secret sync for '{}': HARBOR_USERNAME/HARBOR_PASSWORD not configured.", clusterLabel);
+            log.warn("Cluster '{}' gets no Harbor login, so new apps cannot download their images: "
+                    + "HARBOR_PULL_USERNAME/HARBOR_PULL_PASSWORD are not set.", clusterLabel);
             return;
         }
         String server = (registryUrl != null && !registryUrl.isBlank())

@@ -104,8 +104,10 @@ a8s:
     image: ${A8S_AGENT_IMAGE:seang454/a8s-agent:1.0.0}
   registry:
     url: ${HARBOR_REGISTRY_URL:harbor-production.seang.shop}
-    username: ${HARBOR_USERNAME:}
-    password: ${HARBOR_PASSWORD:}
+    # Copied into every client's workspace, where people can read it. So never the Harbor admin (HARBOR_USERNAME),
+    # but a robot account that can only download images.
+    username: ${HARBOR_PULL_USERNAME:}
+    password: ${HARBOR_PULL_PASSWORD:}
     secret-name: ${HARBOR_PULL_SECRET_NAME:registry-secret}
   dns:
     service-url: ${A8S_DNS_SERVICE_URL:http://localhost:20268}
