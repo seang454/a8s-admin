@@ -1,6 +1,8 @@
 package co.istad.workspace.application.rest;
 
 import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
+import co.istad.workspace.application.service.ProjectDiagnosisService;
+import co.istad.workspace.application.service.ProjectDiagnosisService.Diagnosis;
 import co.istad.workspace.application.service.ProjectRuntimeService;
 import co.istad.workspace.application.service.ProjectRuntimeService.Runtime;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
@@ -35,6 +37,7 @@ public class ProjectRuntimeController {
     private final GetProjectUseCase getProjectUseCase;
     private final GetWorkspaceUseCase getWorkspaceUseCase;
     private final ProjectRuntimeService runtimeService;
+    private final ProjectDiagnosisService diagnosisService;
 
     @GetMapping("/{id}/runtime-pods")
     public ResponseEntity<?> getRuntime(
@@ -64,6 +67,22 @@ public class ProjectRuntimeController {
                 return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", "This part of the app does not exist any more."));
             }
             return ResponseEntity.ok(runtimeService.readLog(project, namespace, podName, tailLines, authHeader));
+        });
+    }
+
+    /** What went wrong with the newest deployment, and what helps. An empty object when nothing is known to be wrong. */
+    @GetMapping("/{id}/diagnosis")
+    public ResponseEntity<?> getDiagnosis(
+            @PathVariable UUID id,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
+    ) {
+        ProjectAggregate project = getProjectUseCase.getProjectById(id).orElse(null);
+        return refuse(project, authentication).orElseGet(() -> {
+            // The services of a microservices project are built and run in another way
+            Optional<Diagnosis> diagnosis = "MONOLITHIC".equalsIgnoreCase(project.getArchitectureType())
+                    ? diagnosisService.diagnose(project, namespaceOf(project), authHeader) : Optional.empty();
+            return diagnosis.isPresent() ? ResponseEntity.ok(diagnosis.get()) : ResponseEntity.ok(Map.of());
         });
     }
 

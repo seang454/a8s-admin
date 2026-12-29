@@ -1,0 +1,902 @@
+{
+  "build": [
+    {
+      "id": "no-app-in-folder",
+      "match": [
+        "No app found (?:at the top of the repository|in the folder ).*"
+      ],
+      "title": "A8S found no app in the chosen folder.",
+      "steps": [
+        "The line below says which folder has an app, if there is one.",
+        "Deploy it again from the New project page with the same name.",
+        "Choose the folder with the app as Root Directory."
+      ],
+      "owner": "project",
+      "action": "new"
+    },
+    {
+      "id": "folder-missing",
+      "match": [
+        "ROOT_DIR '([^']*)' does not exist in repository"
+      ],
+      "title": "The folder {0} does not exist in the repository.",
+      "steps": [
+        "Deploy it again from the New project page with the same name.",
+        "Choose a folder that exists as Root Directory."
+      ],
+      "owner": "project",
+      "action": "new"
+    },
+    {
+      "id": "build-variable",
+      "match": [
+        "^ERROR:   ([A-Za-z_]\\w*)  \\(used in "
+      ],
+      "title": "The app cannot be built without the variable {0}.",
+      "steps": [
+        "Open Environment Variables and add it with its value.",
+        "If the log names more variables, add them all.",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "no-start",
+      "match": [
+        "A8S does not know how to start this app"
+      ],
+      "title": "A8S does not know how to start this app.",
+      "steps": [
+        "Node.js: add a \"start\" script to package.json.",
+        "Python: add a file named Procfile with a line such as: web: python my_app.py",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "no-index",
+      "match": [
+        "The build made no index\\.html",
+        "Static HTML entrypoint not found"
+      ],
+      "title": "There is no index.html to show.",
+      "steps": [
+        "Check that you chose the folder of the website.",
+        "Or let the build write index.html into the folder dist, build or public.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "branch",
+      "match": [
+        "Couldn't find any revision to build",
+        "Remote branch \\S+ not found",
+        "couldn't find remote ref \\S+"
+      ],
+      "title": "The branch does not exist in the repository.",
+      "steps": [
+        "Deploy it again from the New project page with the same name.",
+        "Choose a branch that exists."
+      ],
+      "owner": "project",
+      "action": "new"
+    },
+    {
+      "id": "repository",
+      "match": [
+        "Authentication failed for 'https?://(?:github|gitlab)",
+        "could not read Username for",
+        "remote: Repository not found",
+        "The project you were looking for could not be found"
+      ],
+      "title": "A8S cannot open the repository.",
+      "steps": [
+        "Check that its address is right and that it still exists.",
+        "Connect GitHub or GitLab in A8S if the repository is private.",
+        "Deploy it again from the New project page with the same name."
+      ],
+      "owner": "project",
+      "action": "new"
+    },
+    {
+      "id": "zip",
+      "match": [
+        "The uploaded ZIP file could not be downloaded"
+      ],
+      "title": "The uploaded ZIP file is not available any more.",
+      "steps": [
+        "Upload it again on the New project page with the same name."
+      ],
+      "owner": "platform",
+      "action": "new"
+    },
+    {
+      "id": "js-lock",
+      "match": [
+        "npm (?:error|ERR!) .*`npm ci` can only install packages when",
+        "The lockfile would have been modified by this install",
+        "Your lockfile needs to be updated",
+        "ERR_PNPM_OUTDATED_LOCKFILE"
+      ],
+      "title": "The lock file does not fit package.json.",
+      "steps": [
+        "Run npm install on your computer, or yarn or pnpm if the project uses that.",
+        "Add the changed lock file to your repository.",
+        "Click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "js-conflict",
+      "match": [
+        "npm (?:error|ERR!) (?:Conflicting peer dependency: .+|peer .+ from .+)",
+        "npm (?:error|ERR!) (?:code )?ERESOLVE.*"
+      ],
+      "title": "Two npm packages do not fit together.",
+      "steps": [
+        "Update the packages that the log names, so that their versions fit.",
+        "Or add a file named .npmrc with this line: legacy-peer-deps=true",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "js-package",
+      "match": [
+        "No matching version found for (\\S+?)\\.?$",
+        "npm (?:error|ERR!) 404\\s+'([^'@]+@?[^'@]*)[^']*' is not in this registry"
+      ],
+      "title": "The npm package {0} does not exist in this version.",
+      "steps": [
+        "Check its name and version in package.json.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "js-file",
+      "match": [
+        "Could not resolve \"([^\"]+)\" from \"([^\"]+)\""
+      ],
+      "title": "The file {0} is missing. It is used in {1}.",
+      "steps": [
+        "Check that the file is in your repository and not in .gitignore.",
+        "Check the name, also capital letters: for Linux, App.vue and app.vue are different files.",
+        "Files outside of the chosen folder are not there during the build.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "js-module",
+      "match": [
+        "(?:Can't resolve|Cannot find module) '([^']+)'"
+      ],
+      "title": "The package or file {0} is missing.",
+      "steps": [
+        "If it is a package, add it to package.json.",
+        "Check the name, also capital letters: for Linux, App.vue and app.vue are different files.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "typescript",
+      "match": [
+        "error TS\\d+: .+",
+        "^Type error: .+"
+      ],
+      "title": "The TypeScript code has a mistake.",
+      "steps": [
+        "Fix the line named below. The build shows the same error on your computer.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "build-memory",
+      "match": [
+        "JavaScript heap out of memory",
+        "exit code: 137",
+        "OutOfMemoryError"
+      ],
+      "title": "The build needs more memory than it gets.",
+      "steps": [
+        "Click Redeploy once: the server may have been busy.",
+        "If it fails again, make the build smaller, for example without source maps."
+      ],
+      "owner": "project",
+      "action": "redeploy"
+    },
+    {
+      "id": "python-old",
+      "match": [
+        "Failed to build installable wheels .*\\(([^)]+)\\)",
+        "Failed building wheel for (\\S+)"
+      ],
+      "title": "The Python package {0} is too old for this Python version.",
+      "steps": [
+        "Enter its newest version in requirements.txt.",
+        "Or ask for an older Python: add a file named .python-version with this line: 3.11",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "python-old-builder",
+      "match": [
+        "BackendUnavailable: Cannot import .*"
+      ],
+      "title": "A Python package is too old for this Python version.",
+      "steps": [
+        "Enter newer versions in requirements.txt, especially for numpy, pandas and similar packages.",
+        "Or ask for an older Python: add a file named .python-version with this line: 3.11",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "python-package",
+      "match": [
+        "No matching distribution found for (\\S+)"
+      ],
+      "title": "The Python package {0} does not exist in this version.",
+      "steps": [
+        "Check its name and version in requirements.txt.",
+        "Or ask for an older Python: add a file named .python-version with this line: 3.11",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "python-conflict",
+      "match": [
+        "ResolutionImpossible",
+        "Cannot install .+ because these package versions have conflicting dependencies"
+      ],
+      "title": "Two Python packages do not fit together.",
+      "steps": [
+        "Remove the exact versions of the packages that the log names, or choose versions that fit.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "java-version",
+      "match": [
+        "release version (\\d+) not supported",
+        "invalid (?:target|source) release: (\\d+)"
+      ],
+      "title": "The build does not know Java {0}.",
+      "steps": [
+        "Check java.version in pom.xml, or the toolchain in build.gradle.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "java-code",
+      "match": [
+        "\\.java:\\[\\d+,\\d+\\] .+",
+        "\\.java:\\d+: error: .+"
+      ],
+      "title": "The Java code has a mistake.",
+      "steps": [
+        "Fix the line named below. The build shows the same error on your computer.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "java-package",
+      "match": [
+        "Could not find artifact (\\S+)",
+        "Could not resolve ([\\w.-]+:[\\w.-]+:[\\w.-]+)"
+      ],
+      "title": "The Java package {0} cannot be downloaded.",
+      "steps": [
+        "Check its name and version in pom.xml or build.gradle.",
+        "A8S cannot reach packages in a private repository.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "gradlew",
+      "match": [
+        "The file gradlew is missing"
+      ],
+      "title": "The file gradlew is missing.",
+      "steps": [
+        "Create it on your computer with this command: gradle wrapper",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "php-extension",
+      "match": [
+        "requires? (?:PHP extension )?(ext-\\w+)"
+      ],
+      "title": "The PHP extension {0} is missing.",
+      "steps": [
+        "Check whether the project really needs it. A8S already has the usual ones.",
+        "If it does, use an own Dockerfile that installs it.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "php-packages",
+      "match": [
+        "Your lock file does not contain a compatible set of packages",
+        "Your requirements could not be resolved to an installable set of packages"
+      ],
+      "title": "The PHP packages do not fit together or do not fit the PHP version.",
+      "steps": [
+        "Run this command on your computer: composer update",
+        "Add the changed composer.lock to your repository.",
+        "Click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "go-main",
+      "match": [
+        "This Go project has no main package"
+      ],
+      "title": "This Go project is a library, not a program.",
+      "steps": [
+        "Check that you chose the folder of the program. It has a file with: package main",
+        "Deploy it again from the New project page with the same name."
+      ],
+      "owner": "project",
+      "action": "new"
+    },
+    {
+      "id": "go-code",
+      "match": [
+        "\\.go:\\d+:\\d+: .+"
+      ],
+      "title": "The Go code has a mistake.",
+      "steps": [
+        "Fix the line named below. The build shows the same error on your computer.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "dotnet-program",
+      "match": [
+        "no \\.NET website or program that can run on Linux"
+      ],
+      "title": "A8S found no .NET website in this project.",
+      "steps": [
+        "Desktop programs with WPF or Windows Forms only run on Windows.",
+        "If there is a website, choose its folder.",
+        "Deploy it again from the New project page with the same name."
+      ],
+      "owner": "project",
+      "action": "new"
+    },
+    {
+      "id": "dotnet-code",
+      "match": [
+        "error (?:CS|NU|MSB|NETSDK|RZ|BC|FS)\\d+: .+"
+      ],
+      "title": "The .NET project cannot be built.",
+      "steps": [
+        "Fix the line named below. The build shows the same error on your computer.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "dockerfile-file",
+      "match": [
+        "failed to calculate checksum .*\"(/[^\"]+)\": not found"
+      ],
+      "title": "The Dockerfile needs {0}, but it is not in the chosen folder.",
+      "steps": [
+        "Check the paths after COPY in your Dockerfile. They start in the folder that you chose.",
+        "Check that .dockerignore does not leave it out.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "dockerfile",
+      "match": [
+        "dockerfile parse error.*",
+        "unknown instruction: \\S+"
+      ],
+      "title": "The Dockerfile has a mistake.",
+      "steps": [
+        "Fix the line named below in your Dockerfile.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "security-gate",
+      "match": [
+        "blocked by .*security gate.*"
+      ],
+      "title": "The security scan stopped the deployment.",
+      "steps": [
+        "Update the packages that the Security Report names.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "image-gone",
+      "match": [
+        "The image of build #(\\d+) does not exist any more"
+      ],
+      "title": "The version of build #{0} does not exist any more.",
+      "steps": [
+        "Choose another version for the rollback."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "not-installed",
+      "match": [
+        "This app is not installed, so there is no version to go back from"
+      ],
+      "title": "The app is not installed, so there is nothing to roll back.",
+      "steps": [
+        "Click Redeploy to install it first."
+      ],
+      "owner": "project",
+      "action": "redeploy"
+    },
+    {
+      "id": "build-time",
+      "match": [
+        "Timeout has been exceeded",
+        "Cancelling nested steps due to timeout"
+      ],
+      "title": "The build took longer than 45 minutes, so A8S stopped it.",
+      "steps": [
+        "Click Redeploy once: the server may have been busy.",
+        "If it happens again, tell the A8S team."
+      ],
+      "owner": "unknown",
+      "action": "redeploy"
+    },
+    {
+      "id": "server-disk",
+      "match": [
+        "no space left on device"
+      ],
+      "title": "The build server has no free space.",
+      "steps": [
+        "This is not a mistake in your project.",
+        "Click Redeploy. If it happens again, tell the A8S team."
+      ],
+      "owner": "platform",
+      "action": "redeploy"
+    },
+    {
+      "id": "server-limit",
+      "match": [
+        "toomanyrequests",
+        "429 Too Many Requests"
+      ],
+      "title": "A download site refuses the build server because of too many downloads.",
+      "steps": [
+        "This is not a mistake in your project.",
+        "Wait about an hour, then click Redeploy."
+      ],
+      "owner": "platform",
+      "action": "redeploy"
+    },
+    {
+      "id": "server-registry",
+      "match": [
+        "denied: requested access to the resource is denied",
+        "Failed to update GitOps repository",
+        "unauthorized: unauthorized to access repository",
+        "REPO_URL is required"
+      ],
+      "title": "A8S could not store or install the new version.",
+      "steps": [
+        "This is not a mistake in your project.",
+        "Click Redeploy. If it happens again, tell the A8S team."
+      ],
+      "owner": "platform",
+      "action": "redeploy"
+    },
+    {
+      "id": "network",
+      "match": [
+        "Could not resolve host",
+        "Temporary failure in name resolution",
+        "\\b(?:ETIMEDOUT|ECONNRESET|EAI_AGAIN)\\b",
+        "Read timed out",
+        "TLS handshake timeout"
+      ],
+      "title": "The build server had a problem with the internet connection.",
+      "steps": [
+        "This is not a mistake in your project.",
+        "Click Redeploy. If it happens again, tell the A8S team."
+      ],
+      "owner": "platform",
+      "action": "redeploy"
+    },
+    {
+      "id": "code-check",
+      "match": [
+        "Error during SonarScanner Engine execution"
+      ],
+      "title": "The code check of A8S failed.",
+      "steps": [
+        "This is not a mistake in your project.",
+        "Click Redeploy. If it happens again, tell the A8S team."
+      ],
+      "owner": "platform",
+      "action": "redeploy",
+      "unless": "\\[build\\] Starting docker build"
+    }
+  ],
+  "app": [
+    {
+      "id": "laravel-key",
+      "match": [
+        "No application encryption key has been specified|MissingAppKeyException|APP_KEY is not set"
+      ],
+      "title": "The variable APP_KEY is missing.",
+      "steps": [
+        "Create a key on your computer with this command: php artisan key:generate --show",
+        "Add it under Environment Variables with the name APP_KEY. Copy the whole line, also base64:",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "laravel-key-wrong",
+      "match": [
+        "Unsupported cipher or incorrect key length"
+      ],
+      "title": "The value of APP_KEY is not a valid key.",
+      "steps": [
+        "Create a key on your computer with this command: php artisan key:generate --show",
+        "Replace APP_KEY under Environment Variables. Copy the whole line, also base64:",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "file-watchers",
+      "match": [
+        "inotify instances has been reached|inotify watch(?:es)? limit|ENOSPC: System limit for number of file watchers"
+      ],
+      "title": "The server has reached its limit for programs that watch files.",
+      "steps": [
+        "This is not a mistake in your project.",
+        "Click Redeploy. If it happens again, tell the A8S team."
+      ],
+      "owner": "platform",
+      "action": "redeploy"
+    },
+    {
+      "id": "django-settings",
+      "match": [
+        "A8S did not find the Django settings|settings are not configured.*DJANGO_SETTINGS_MODULE"
+      ],
+      "title": "A8S did not find the Django settings.",
+      "steps": [
+        "Add the variable DJANGO_SETTINGS_MODULE, for example with the value my_site.settings.",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "django-host",
+      "match": [
+        "Invalid HTTP_HOST header: '([^']+)'"
+      ],
+      "title": "Django refuses the address {0}.",
+      "steps": [
+        "Add the address of your app to ALLOWED_HOSTS in the Django settings.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "database-login",
+      "match": [
+        "password authentication failed for user .*",
+        "Access denied for user .*",
+        "\\b(?:WRONGPASS|NOAUTH)\\b.*",
+        "MongoServerError: Authentication failed"
+      ],
+      "title": "The database refuses the user name or the password.",
+      "steps": [
+        "Compare both with the connection details of the database.",
+        "Correct them under Environment Variables.",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "database-name",
+      "match": [
+        "database \"([^\"]+)\" does not exist",
+        "Unknown database '([^']+)'"
+      ],
+      "title": "The database {0} does not exist.",
+      "steps": [
+        "Check the name of the database under Environment Variables.",
+        "Create the database if it is missing.",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "database-table",
+      "match": [
+        "relation \"([^\"]+)\" does not exist",
+        "no such table: ([\\w.]+)",
+        "Table '([^']+)' doesn't exist"
+      ],
+      "title": "The database has no table {0}.",
+      "steps": [
+        "Create the tables. Most projects have a command for it, often called migrate.",
+        "Let the app run this command when it starts.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "database-address",
+      "match": [
+        "(?:ECONNREFUSED|ETIMEDOUT|ENOTFOUND)\\b.*:?(?:5432|3306|27017|6379|1433)\\b.*",
+        "\\b(?:port |:)(?:5432|3306|27017|6379|1433)\\b.*(?:refused|failed|timed out).*",
+        "could not connect to server.*",
+        "Can't connect to (?:local )?(?:MySQL|MariaDB) server.*",
+        "Communications link failure.*",
+        "SQLSTATE\\[(?:HY000|08006)\\] \\[(?:2002|7)\\].*",
+        "MongoServerSelectionError.*",
+        "could not translate host name .*"
+      ],
+      "title": "The app cannot reach its database.",
+      "steps": [
+        "Create a database in A8S, or use one that you already have.",
+        "Add its address, name, user and password under Environment Variables. localhost does not work here.",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "python-module",
+      "match": [
+        "ModuleNotFoundError: No module named '([^']+)'"
+      ],
+      "title": "The Python package {0} is missing.",
+      "steps": [
+        "Add it to requirements.txt. Some packages have another name there, for example opencv-python for cv2.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "python-import",
+      "match": [
+        "ImportError: cannot import name '([^']+)' from '([^']+)'"
+      ],
+      "title": "{0} does not exist in the installed version of {1}.",
+      "steps": [
+        "Enter versions in requirements.txt that fit together.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "node-module",
+      "match": [
+        "Cannot find module '([^']+)'"
+      ],
+      "title": "The package or file {0} is missing.",
+      "steps": [
+        "If it is a package, add it to package.json under dependencies, not devDependencies.",
+        "Check the name, also capital letters: for Linux, App.vue and app.vue are different files.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "spring-setting",
+      "match": [
+        "Could not resolve placeholder '([^':]+)'"
+      ],
+      "title": "The app needs the setting {0}.",
+      "steps": [
+        "Open Environment Variables and add it with its value.",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "variable",
+      "match": [
+        "KeyError: '([A-Z][A-Z0-9_]{2,})'",
+        "[Ee]nvironment variables?:? [\\\"'`]?([A-Z][A-Z0-9_]{2,})\\b",
+        "\\b([A-Z][A-Z0-9]*_[A-Z0-9_]+)[\\\"'`]? (?:environment variable )?(?:is not set|is required|must be set|is missing|is not defined|is undefined)",
+        "[Mm]issing (?:required )?(?:env|environment|config)\\w*(?: variables?)?:? [\\\"'`]?([A-Z][A-Z0-9_]{2,})\\b"
+      ],
+      "title": "The variable {0} is missing.",
+      "steps": [
+        "Open Environment Variables and add it with its value.",
+        "The README of the project often says what belongs there.",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "python-settings",
+      "match": [
+        "\\d+ validation errors? for \\w*(?:Settings|Config)\\b"
+      ],
+      "title": "The app needs settings that were not given.",
+      "steps": [
+        "The App log names them. Add them under Environment Variables.",
+        "Click Redeploy."
+      ],
+      "owner": "project",
+      "action": "environment"
+    },
+    {
+      "id": "processor",
+      "match": [
+        "exec format error"
+      ],
+      "title": "The app was built for another kind of processor.",
+      "steps": [
+        "Remove --platform from your Dockerfile, or set it to linux/amd64.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "port-in-use",
+      "match": [
+        "EADDRINUSE.*|[Aa]ddress already in use.*"
+      ],
+      "title": "Two parts of the app want the same port.",
+      "steps": [
+        "Start only one web server, on the port from the variable PORT.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "write",
+      "match": [
+        "EACCES: permission denied, \\w+ '([^']+)'",
+        "PermissionError: .*'([^']+)'",
+        "Could not create the (\\S+) folder",
+        "UnauthorizedAccessException: Access to the path '([^']+)' is denied"
+      ],
+      "title": "The app may not write to {0}.",
+      "steps": [
+        "Write files to the folder /tmp instead.",
+        "With an own Dockerfile: give the folder to the user that starts the app.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "memory",
+      "match": [
+        "java\\.lang\\.OutOfMemoryError.*",
+        "JavaScript heap out of memory",
+        "^state OOMKilled\\b.*"
+      ],
+      "title": "The app needs more memory than the 512 MB it gets.",
+      "steps": [
+        "Let it use less memory, for example with fewer workers or smaller models.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project",
+      "hide": "^state "
+    },
+    {
+      "id": "image",
+      "match": [
+        "^state (?:ImagePullBackOff|ErrImagePull|InvalidImageName)\\b.*"
+      ],
+      "title": "The cluster cannot download the new version.",
+      "steps": [
+        "This is not a mistake in your project.",
+        "Click Redeploy. If it happens again, tell the A8S team."
+      ],
+      "owner": "platform",
+      "action": "redeploy",
+      "hide": "^state "
+    },
+    {
+      "id": "container",
+      "match": [
+        "^state (?:CreateContainerConfigError|CreateContainerError|RunContainerError|ContainerCannotRun)\\b.*"
+      ],
+      "title": "The cluster cannot start the new version.",
+      "steps": [
+        "This is not a mistake in your project.",
+        "Click Redeploy. If it happens again, tell the A8S team."
+      ],
+      "owner": "unknown",
+      "action": "redeploy",
+      "hide": "^state "
+    },
+    {
+      "id": "cluster-full",
+      "match": [
+        "^state Unschedulable\\b.*"
+      ],
+      "title": "Your cluster has no free CPU or memory for the app.",
+      "steps": [
+        "Delete apps or databases that you no longer need.",
+        "Or add a server to your cluster.",
+        "Click Redeploy."
+      ],
+      "owner": "cluster",
+      "hide": "^state "
+    },
+    {
+      "id": "code",
+      "match": [
+        "^\\s*(?:SyntaxError|IndentationError|NameError|TypeError|ReferenceError|AttributeError): .+"
+      ],
+      "title": "The code of the app has a mistake.",
+      "steps": [
+        "Fix the line named below.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project",
+      "weak": true
+    },
+    {
+      "id": "home-page",
+      "match": [
+        "\"(?:GET|HEAD) /\\S* HTTP/[\\d.]+\" ((?!499)[45]\\d\\d)\\b.*kube-probe"
+      ],
+      "title": "The home page answers with error {0}, so A8S sends no visitors to it.",
+      "steps": [
+        "Open the App log and look for the first error after the start.",
+        "Often a variable or the database is missing."
+      ],
+      "owner": "project",
+      "action": "environment",
+      "evidence": "error",
+      "weak": true
+    },
+    {
+      "id": "only-inside",
+      "match": [
+        "(?:[Ll]istening|[Rr]unning|[Ss]tarted|[Ss]erving)\\b[^\\r\\n]{0,40}?(?:127\\.0\\.0\\.1|localhost):(\\d+)"
+      ],
+      "title": "The app can probably only be reached from inside, on port {0}.",
+      "steps": [
+        "Let it listen on 0.0.0.0 instead of localhost or 127.0.0.1.",
+        "Use the port from the variable PORT.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project",
+      "unless": "0\\.0\\.0\\.0|all addresses|Network:",
+      "weak": true
+    }
+  ]
+}

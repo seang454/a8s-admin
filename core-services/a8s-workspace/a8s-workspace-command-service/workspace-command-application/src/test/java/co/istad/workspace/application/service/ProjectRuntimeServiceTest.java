@@ -113,7 +113,7 @@ class ProjectRuntimeServiceTest {
         when(workspace.getNamespace()).thenReturn("ws-a");
         when(projects.getProjectById(project.getId())).thenReturn(Optional.of(project));
         when(workspaces.getWorkspaceById(project.getWorkspaceId())).thenReturn(Optional.of(workspace));
-        var controller = new ProjectRuntimeController(projects, workspaces, service);
+        var controller = new ProjectRuntimeController(projects, workspaces, service, null);
         var admin = new TestingAuthenticationToken("admin", "n/a", "ROLE_ADMIN");
         var stranger = new TestingAuthenticationToken("stranger", "n/a");
         pods = "{\"reachable\":true,\"pods\":[{\"name\":\"my-shop-1\",\"ready\":true,\"labels\":{\"platform.devops/project-name\":\"my-shop\"}},"
