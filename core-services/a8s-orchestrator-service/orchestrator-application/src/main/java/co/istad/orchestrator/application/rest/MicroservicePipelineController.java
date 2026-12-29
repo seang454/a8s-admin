@@ -57,7 +57,8 @@ public class MicroservicePipelineController {
     @Value("${a8s.internal-webhook-key:a8s-internal-webhook-dispatch-key}")
     private String internalWebhookKey;
 
-    private final RestTemplate restTemplate = new RestTemplate();
+    // The default client of RestTemplate cannot send PATCH, which reports the end of a build to the project
+    private final RestTemplate restTemplate = new RestTemplate(new org.springframework.http.client.JdkClientHttpRequestFactory());
 
     public record MicroservicesDeployRequest(
             UUID projectId,
@@ -615,7 +616,7 @@ public class MicroservicePipelineController {
                     if (!chunk.moreData() && !chunk.queued() && chunk.result() != null) {
                         String finalResult = chunk.result();
                         updatePipelineRunState(pipelineId, job, queueItem, currentBuild, mapJenkinsResultToStatus(finalResult));
-                        if (projectId != null) {
+                        if (projectId != null && !isReplaced(projectId, job, currentBuild)) {
                             syncProjectStatusToWorkspace(
                                     projectId,
                                     "SUCCESS".equalsIgnoreCase(finalResult) ? "DEPLOYED" : "FAILED",
@@ -644,6 +645,17 @@ public class MicroservicePipelineController {
             }
         });
         return emitter;
+    }
+
+    /** Whether the project has a newer build than this one, so that this one says nothing about it any more. */
+    private boolean isReplaced(UUID projectId, String job, Integer build) {
+        List<DeploymentPipelineAggregate> runs = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(projectId);
+        for (int i = 0; i < runs.size(); i++) {
+            if (build != null && build.equals(runs.get(i).getBuildNumber()) && job.equals(runs.get(i).getJenkinsJobName())) {
+                return i > 0;
+            }
+        }
+        return false;
     }
 
     private static void refuseLog(SseEmitter emitter) throws IOException {

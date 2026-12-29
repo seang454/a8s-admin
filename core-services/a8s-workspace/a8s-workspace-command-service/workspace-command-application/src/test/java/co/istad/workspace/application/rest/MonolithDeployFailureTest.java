@@ -184,6 +184,54 @@ class MonolithDeployFailureTest {
         verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
     }
 
+    private void givenDeployingSince(String projectStatus, String since) {
+        ProjectAggregate project = project(projectStatus);
+        project.setUpdatedAt(java.time.Instant.parse(since));
+        when(getProject.getProjectById(projectId)).thenReturn(Optional.of(project));
+    }
+
+    @Test
+    void anOldFailureSaysNothingAboutTheNewDeployment() {
+        givenDeployingSince("DEPLOYING", "2026-12-29T16:26:20Z");
+        reply = "{\"runs\":[{\"pipelineId\":\"8\",\"buildNumber\":8,\"status\":\"FAILED\",\"updatedAt\":\"2026-12-29T15:42:38.126122Z\"}]}";
+        projects.getProjectReleases(projectId, null);
+        verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
+
+        reply = "{\"runs\":[{\"pipelineId\":\"9\",\"buildNumber\":9,\"status\":\"FAILED\",\"updatedAt\":\"2026-12-29T16:30:00Z\"}]}";
+        projects.getProjectReleases(projectId, null);
+        verify(updateStatus).updateProjectStatus(projectId, "FAILED", null);
+    }
+
+    @Test
+    void aFailedProjectIsDeployingAgainWhileItsNewestBuildRuns() {
+        givenDeployingSince("FAILED", "2026-12-29T16:26:24Z");
+        reply = "{\"runs\":[{\"pipelineId\":\"9\",\"buildNumber\":9,\"status\":\"RUNNING\"},{\"pipelineId\":\"8\",\"status\":\"FAILED\"}]}";
+
+        List<Map<String, Object>> builds = projects.getProjectReleases(projectId, null).getBody();
+
+        verify(updateStatus).updateProjectStatus(projectId, "DEPLOYING", null);
+        assertEquals(List.of("BUILDING", "FAILED"), builds.stream().map(build -> build.get("status")).toList());
+    }
+
+    @Test
+    void aReportedFailureLeavesARunningAppAlone() {
+        when(getProject.getProjectById(projectId)).thenReturn(Optional.of(project("DEPLOYED")));
+        assertEquals("DEPLOYED", projects.updateProjectStatus(projectId, Map.of("status", "FAILED"), admin).getBody().get("status"));
+        verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
+
+        when(getProject.getProjectById(projectId)).thenReturn(Optional.of(project("DEPLOYING")));
+        projects.updateProjectStatus(projectId, Map.of("status", "FAILED"), admin);
+        verify(updateStatus).updateProjectStatus(projectId, "FAILED", null);
+    }
+
+    @Test
+    void aBuildThatJenkinsNeverTookKeepsTheProjectFailed() {
+        givenDeployingSince("FAILED", "2026-12-29T16:26:24Z");
+        reply = "{\"runs\":[{\"pipelineId\":\"9\",\"status\":\"PENDING\"}]}";
+        projects.getProjectReleases(projectId, null);
+        verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
+    }
+
     private ProjectAggregate project(String projectStatus) {
         return ProjectAggregate.builder().id(projectId).workspaceId(workspaceId).userUuid(ownerId).name("shop")
                 .architectureType("MONOLITHIC").status(projectStatus).deployUrl("https://shop.example").appPort(3000).build();

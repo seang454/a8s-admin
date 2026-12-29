@@ -102,6 +102,43 @@ class JenkinsLogStreamTest {
         verify(jenkins, times(2)).fetchProgressiveLogs("deploy-microservices", null, 19, 0);
     }
 
+    private static DeploymentPipelineAggregate build(Integer number) {
+        DeploymentPipelineAggregate run = new DeploymentPipelineAggregate();
+        run.setJenkinsJobName("deploy-microservices");
+        run.setBuildNumber(number);
+        return run;
+    }
+
+    @Test
+    void theLogOfAnOldBuildDoesNotChangeTheProject() throws Exception {
+        List<String> changes = new CopyOnWriteArrayList<>();
+        com.sun.net.httpserver.HttpServer workspace =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        workspace.createContext("/", exchange -> {
+            changes.add(new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        workspace.start();
+        try {
+            ReflectionTestUtils.setField(controller, "workspaceServiceUrl", "http://127.0.0.1:" + workspace.getAddress().getPort());
+            when(jenkins.fetchProgressiveLogs(any(), any(), any(), anyLong()))
+                    .thenReturn(new JenkinsLogChunk(19, "", 0, false, false, "FAILURE"));
+            UUID project = UUID.randomUUID();
+
+            when(runs.findAllByProjectIdOrderByCreatedAtDesc(project)).thenReturn(List.of(build(null), build(19)));
+            awaitEnd(controller.streamJenkinsLogs("deploy-microservices", null, 19, project, null, null, user));
+            assertEquals(List.of(), changes);
+
+            when(runs.findAllByProjectIdOrderByCreatedAtDesc(project)).thenReturn(List.of(build(19), build(18)));
+            awaitEnd(controller.streamJenkinsLogs("deploy-microservices", null, 19, project, null, null, user));
+            assertEquals(1, changes.size());
+            assertTrue(changes.getFirst().contains("FAILED"));
+        } finally {
+            workspace.stop(0);
+        }
+    }
+
     @Test
     void savesOnlyTheRealResult() {
         DeploymentPipelineAggregate run = new DeploymentPipelineAggregate();

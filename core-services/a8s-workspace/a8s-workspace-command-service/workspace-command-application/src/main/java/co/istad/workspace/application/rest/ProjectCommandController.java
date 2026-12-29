@@ -212,7 +212,12 @@ public class ProjectCommandController {
                         Object buildNumObj = run.get("buildNumber");
                         Object queueItemObj = run.get("queueItemId");
                         String rawStatus = run.get("status") != null ? String.valueOf(run.get("status")) : "PENDING";
-                        String mappedStatus = "SUCCESS".equalsIgnoreCase(rawStatus) ? "DEPLOYED" : rawStatus.toUpperCase();
+                        String mappedStatus = switch (rawStatus.toUpperCase()) {
+                            case "SUCCESS" -> "DEPLOYED";
+                            // Of an app "running" means that it is ready, and this one is still being built
+                            case "RUNNING" -> "BUILDING";
+                            default -> rawStatus.toUpperCase();
+                        };
                         String created = run.get("createdAt") != null ? String.valueOf(run.get("createdAt")) : Instant.now().toString();
                         String updated = run.get("updatedAt") != null ? String.valueOf(run.get("updatedAt")) : created;
                         String runBranch = run.get("branch") != null && StringUtils.hasText(String.valueOf(run.get("branch")))
@@ -242,10 +247,12 @@ public class ProjectCommandController {
                         }
 
                         // The build does not report a failure itself, so the project follows its newest one
-                        if (i == 0 && project != null && "DEPLOYING".equalsIgnoreCase(project.getStatus())
-                                && ("FAILED".equals(mappedStatus) || "CANCELED".equals(mappedStatus))) {
+                        String followed = i == 0 && project != null
+                                ? statusFromNewestBuild(project, mappedStatus, updated, buildNumObj != null || queueItemObj != null)
+                                : null;
+                        if (followed != null) {
                             try {
-                                updateProjectStatusUseCase.updateProjectStatus(id, "FAILED", null);
+                                updateProjectStatusUseCase.updateProjectStatus(id, followed, null);
                             } catch (Exception ignored2) {
                             }
                         }
@@ -281,6 +288,29 @@ public class ProjectCommandController {
         return ResponseEntity.ok(releases);
     }
 
+    /**
+     * What the newest build says about a project that is not live; null when nothing changes.
+     *
+     * @param inJenkins whether Jenkins took the build, so that it will end some day
+     */
+    private static String statusFromNewestBuild(ProjectAggregate project, String buildStatus, String buildUpdatedAt, boolean inJenkins) {
+        boolean failed = "FAILED".equals(buildStatus) || "CANCELED".equals(buildStatus);
+        if (failed && "DEPLOYING".equalsIgnoreCase(project.getStatus())) {
+            // Right after a redeploy the new build is not listed yet, and the newest one is still the old failure
+            return endedBefore(buildUpdatedAt, project.getUpdatedAt()) ? null : "FAILED";
+        }
+        boolean active = "BUILDING".equals(buildStatus) || "PENDING".equals(buildStatus);
+        return active && inJenkins && "FAILED".equalsIgnoreCase(project.getStatus()) ? "DEPLOYING" : null;
+    }
+
+    private static boolean endedBefore(String buildUpdatedAt, Instant deployingSince) {
+        try {
+            return deployingSince != null && Instant.parse(buildUpdatedAt).isBefore(deployingSince);
+        } catch (java.time.format.DateTimeParseException ex) {
+            return false;
+        }
+    }
+
     @GetMapping("/{id}/runtime-pods")
     public ResponseEntity<List<Map<String, Object>>> getRuntimePods(@PathVariable UUID id) {
         return ResponseEntity.ok(List.of(
@@ -301,6 +331,13 @@ public class ProjectCommandController {
                     }
                     String status = body != null && body.get("status") != null ? body.get("status").trim().toUpperCase() : "FAILED";
                     String deployUrl = body != null ? body.get("deployUrl") : null;
+                    if ("FAILED".equals(status) && MonolithBuildStarter.isLive(project)) {
+                        // Only its next version failed to build; the app itself still runs
+                        return ResponseEntity.ok(Map.<String, Object>of(
+                                "projectId", id.toString(),
+                                "status", project.getStatus()
+                        ));
+                    }
                     updateProjectStatusUseCase.updateProjectStatus(id, status, deployUrl);
                     return ResponseEntity.ok(Map.<String, Object>of(
                             "projectId", id.toString(),
