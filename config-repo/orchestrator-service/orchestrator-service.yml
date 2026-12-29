@@ -78,6 +78,10 @@ axon:
     events: jackson
     messages: jackson
 
+# The same as for workspace-command: links to uploaded projects start with it
+a8s:
+  public-base-url: ${A8S_PUBLIC_BASE_URL:https://app.seang.shop}
+
 argocd:
   enabled: ${ARGOCD_ENABLED:true}
   server-url: ${ARGOCD_SERVER_URL:https://argocd-production.seang.shop}

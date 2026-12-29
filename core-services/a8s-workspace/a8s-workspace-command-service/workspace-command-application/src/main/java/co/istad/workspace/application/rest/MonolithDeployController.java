@@ -6,6 +6,7 @@ import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.workspace.application.service.ProjectDeploySettings;
 import co.istad.workspace.application.service.ProjectDeploySettingsService;
 import co.istad.workspace.application.service.ProjectNames;
+import co.istad.workspace.application.service.ProjectSourceArchives;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
 import co.istad.workspace.domain.enums.SubscriptionTier;
@@ -21,6 +22,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.util.*;
 
@@ -39,6 +41,7 @@ public class MonolithDeployController {
     private final ProjectRepositoryPort projectRepositoryPort;
     private final ProjectDeploySettingsService settingsService;
     private final MonolithBuildStarter buildStarter;
+    private final ProjectSourceArchives archives;
 
     public record DeployMonolithRequest(
             String userId,
@@ -70,6 +73,33 @@ public class MonolithDeployController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
+        return deploy(request, null, null, authHeader, authentication);
+    }
+
+    /** The same for people without a Git repository. Uploading again under the same name deploys the new version. */
+    @PostMapping(value = "/deploy-zip", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<Map<String, Object>> deployZip(
+            @RequestPart("request") DeployMonolithRequest request,
+            @RequestPart("zipFile") MultipartFile zipFile,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
+    ) {
+        try (ProjectSourceArchives.Upload upload = archives.check(zipFile.getInputStream())) {
+            return deploy(request, upload, zipFile.getOriginalFilename(), authHeader, authentication);
+        } catch (ProjectSourceArchives.UnusableArchiveException ex) {
+            return ResponseEntity.badRequest().body(Map.of("message", ex.getMessage()));
+        } catch (java.io.IOException | java.io.UncheckedIOException ex) {
+            log.error("The ZIP file of {} could not be stored", request.projectName(), ex);
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "The ZIP file could not be stored. Please try again in a few minutes."));
+        }
+    }
+
+    /** @param upload the source instead of a repository, or null */
+    private ResponseEntity<Map<String, Object>> deploy(
+            DeployMonolithRequest request, ProjectSourceArchives.Upload upload, String fileName,
+            String authHeader, Authentication authentication
+    ) {
         UUID callerUserId = TenantSecurityUtils.resolveCallerUserId(authentication);
         UUID ownerUserUuid = callerUserId != null ? callerUserId : tryParseUuid(request.userId());
         if (ownerUserUuid == null) {
@@ -77,7 +107,8 @@ public class MonolithDeployController {
                     .body(Map.of("message", "Authenticated user identity is required."));
         }
 
-        if (StringUtils.hasText(request.repoUrl()) && !isAllowedRepository(request.repoUrl().trim())) {
+        String repoUrl = upload == null && StringUtils.hasText(request.repoUrl()) ? request.repoUrl().trim() : "";
+        if (upload == null && !isAllowedRepository(repoUrl)) {
             return ResponseEntity.badRequest().body(Map.of(
                     "message", "Only repositories on " + String.join(" and ", allowedGitHosts) + " can be deployed."));
         }
@@ -99,7 +130,9 @@ public class MonolithDeployController {
         List<ProjectAggregate> workspaceProjects = getProjectUseCase.getProjectsByWorkspaceId(workspace.getId());
         List<ProjectAggregate> sameName = ProjectNames.sharing(workspaceProjects, projectName, null);
         // Trying again after a failed build continues with that project instead of adding a second one.
-        ProjectAggregate retried = sameName.size() == 1 && isRetry(sameName.getFirst(), request, ownerUserUuid)
+        ProjectAggregate retried = sameName.size() == 1 && (upload != null
+                ? isUploadedProject(sameName.getFirst(), ownerUserUuid)
+                : isRetry(sameName.getFirst(), request, ownerUserUuid))
                 ? sameName.getFirst()
                 : null;
         if (!sameName.isEmpty() && retried == null) {
@@ -117,13 +150,13 @@ public class MonolithDeployController {
             }
         }
 
-        String repoUrl = StringUtils.hasText(request.repoUrl()) ? request.repoUrl().trim() : "";
-        String repoProvider = repoUrl.toLowerCase(Locale.ROOT).contains("gitlab") ? "GITLAB" : "GITHUB";
-        String branch = StringUtils.hasText(request.branch()) ? request.branch().trim() : "main";
+        String repoProvider = upload != null ? "ZIP" : repoUrl.toLowerCase(Locale.ROOT).contains("gitlab") ? "GITLAB" : "GITHUB";
+        String repoFullName = upload != null ? shortFileName(fileName) : request.repoFullName();
+        String branch = upload != null ? "zip" : StringUtils.hasText(request.branch()) ? request.branch().trim() : "main";
         int appPort = request.appPort() != null && request.appPort() > 0 ? request.appPort() : 3000;
 
         ProjectAggregate created = retried != null
-                ? updateForRetry(retried, branch, request.framework(), appPort)
+                ? updateForRetry(retried, repoFullName, branch, request.framework(), appPort)
                 : createProjectUseCase.createProject(
                 new CreateProjectUseCase.CreateProjectCommand(
                         workspace.getId(),
@@ -131,7 +164,7 @@ public class MonolithDeployController {
                         projectName,
                         "MONOLITHIC",
                         repoUrl,
-                        request.repoFullName(),
+                        repoFullName,
                         repoProvider,
                         branch,
                         request.framework(),
@@ -139,6 +172,14 @@ public class MonolithDeployController {
                         Boolean.TRUE.equals(request.autoDeployEnabled())
                 )
         );
+
+        if (upload != null) {
+            try {
+                archives.keep(created.getId(), upload);
+            } catch (java.io.IOException ex) {
+                throw new java.io.UncheckedIOException(ex);
+            }
+        }
 
         // Settings entered on the project's page earlier still count. The ones in this request win.
         ProjectDeploySettings settings = new ProjectDeploySettings(
@@ -187,12 +228,29 @@ public class MonolithDeployController {
                 && !MonolithBuildStarter.isLive(existing);
     }
 
+    /** An app of the same person that was uploaded before. Unlike with Git, uploading is the only way to change it. */
+    private static boolean isUploadedProject(ProjectAggregate existing, UUID ownerUserUuid) {
+        return "MONOLITHIC".equalsIgnoreCase(existing.getArchitectureType())
+                && ownerUserUuid.equals(existing.getUserUuid())
+                && !StringUtils.hasText(existing.getRepoUrl());
+    }
+
+    private static String shortFileName(String fileName) {
+        String name = fileName == null ? "" : fileName.replaceAll(".*[/\\\\]", "").replaceAll("[\\p{Cntrl}]", "").trim();
+        return name.isEmpty() ? "project.zip" : name.length() > 120 ? name.substring(name.length() - 120) : name;
+    }
+
     private static String repositoryKey(String repoUrl) {
         return repoUrl == null ? "" : repoUrl.trim().toLowerCase(Locale.ROOT).replaceAll("(\\.git)?/*$", "");
     }
 
-    private ProjectAggregate updateForRetry(ProjectAggregate project, String branch, String framework, int appPort) {
+    private ProjectAggregate updateForRetry(
+            ProjectAggregate project, String repoFullName, String branch, String framework, int appPort
+    ) {
         project.setBranch(branch);
+        if (!StringUtils.hasText(project.getRepoUrl())) {
+            project.setRepoFullName(repoFullName);
+        }
         if (StringUtils.hasText(framework)) {
             project.setFramework(framework);
         }

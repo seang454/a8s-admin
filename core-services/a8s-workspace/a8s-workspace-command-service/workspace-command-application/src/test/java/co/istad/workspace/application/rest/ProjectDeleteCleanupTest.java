@@ -74,7 +74,8 @@ class ProjectDeleteCleanupTest {
         ProjectCleanupService cleanup = new ProjectCleanupService(getWorkspace, getProject);
         ReflectionTestUtils.setField(cleanup, "orchestratorServiceUrl",
                 "http://127.0.0.1:" + orchestrator.getAddress().getPort());
-        projects = new ProjectCommandController(null, deleteProject, cleanup, mock(ProjectDeploySettingsService.class), null, getProject, null, null);
+        projects = new ProjectCommandController(null, deleteProject, cleanup, mock(ProjectDeploySettingsService.class), null, getProject, null, null,
+                mock(co.istad.workspace.application.service.ProjectSourceArchives.class));
         ReflectionTestUtils.setField(projects, "securityScannerServiceUrl", "http://127.0.0.1:1");
         microservices = new MicroserviceCanvasController(null, deleteProject, cleanup, null, getProject, getWorkspace, null, null, null);
     }

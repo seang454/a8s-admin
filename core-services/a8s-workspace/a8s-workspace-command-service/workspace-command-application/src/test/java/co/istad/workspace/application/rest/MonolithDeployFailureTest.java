@@ -52,6 +52,10 @@ class MonolithDeployFailureTest {
     private final CreateProjectUseCase createProject = mock(CreateProjectUseCase.class);
     private final ProjectRepositoryPort repository = mock(ProjectRepositoryPort.class);
 
+    @org.junit.jupiter.api.io.TempDir
+    java.nio.file.Path home;
+    private co.istad.workspace.application.service.ProjectSourceArchives archives;
+    private volatile String sent = "";
     private volatile int status = 202;
     private volatile String reply = "{\"triggered\":true,\"status\":\"RUNNING\"}";
     private HttpServer orchestrator;
@@ -60,9 +64,11 @@ class MonolithDeployFailureTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        archives = new co.istad.workspace.application.service.ProjectSourceArchives(home.resolve("sources"), "https://a8s.test",
+                new co.istad.workspace.application.service.SettingsEncryptor("", home.resolve("key")));
         orchestrator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         orchestrator.createContext("/", exchange -> {
-            exchange.getRequestBody().readAllBytes();
+            sent = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             byte[] body = reply.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(status, body.length);
@@ -77,18 +83,19 @@ class MonolithDeployFailureTest {
         when(workspace.getNamespace()).thenReturn("ws-seang-da9e24");
         GetWorkspaceUseCase getWorkspace = mock(GetWorkspaceUseCase.class);
         when(getWorkspace.getWorkspaceById(workspaceId)).thenReturn(Optional.of(workspace));
-        when(createProject.createProject(any())).thenReturn(ProjectAggregate.builder().id(projectId).userUuid(ownerId).name("shop").build());
+        when(createProject.createProject(any())).thenAnswer(call -> ProjectAggregate.builder().id(projectId).userUuid(ownerId)
+                .name("shop").repoUrl(call.<CreateProjectUseCase.CreateProjectCommand>getArgument(0).repoUrl()).build());
         PlanEntitlementGuard plan = mock(PlanEntitlementGuard.class);
         when(plan.getLimit(any(), anyString(), anyInt())).thenReturn(0);
         WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
         when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
 
-        MonolithBuildStarter starter = new MonolithBuildStarter(updateStatus, new ObjectMapper());
+        MonolithBuildStarter starter = new MonolithBuildStarter(updateStatus, new ObjectMapper(), archives);
         ReflectionTestUtils.setField(starter, "orchestratorServiceUrl", url);
         ReflectionTestUtils.setField(starter, "defaultPlatformDomain", "seang.shop");
         deploy = new MonolithDeployController(createProject, getProject, getWorkspace, null, plan, guard, repository,
-                mock(ProjectDeploySettingsService.class), starter);
-        projects = new ProjectCommandController(null, null, null, null, updateStatus, getProject, null, null);
+                mock(ProjectDeploySettingsService.class), starter, archives);
+        projects = new ProjectCommandController(null, null, null, null, updateStatus, getProject, null, null, archives);
         ReflectionTestUtils.setField(projects, "orchestratorServiceUrl", url);
     }
 
@@ -142,13 +149,85 @@ class MonolithDeployFailureTest {
     @Test
     void jenkinsOnlyOpensRepositoriesOfAllowedSites() {
         for (String repoUrl : List.of("http://10.0.0.5/x/shop", "https://10.0.0.5/x/shop", "http://github.com/x/shop", "https://github.com:8443/x/shop",
-                "https://github.com@evil.test/x/shop", "https://github.com.evil.test/x/shop", "file:///etc", "--upload-pack=touch", "git@github.com:x/shop.git")) {
+                "https://github.com@evil.test/x/shop", "https://github.com.evil.test/x/shop", "file:///etc", "--upload-pack=touch", "", "zip+https://evil.test/x", "git@github.com:x/shop.git")) {
             assertEquals(400, deploy(repoUrl).getStatusCode().value(), repoUrl);
         }
         verify(createProject, never()).createProject(any());
         for (String repoUrl : List.of("https://github.com/x/shop", "https://GitLab.com/x/y/shop.git")) {
             assertEquals(202, deploy(repoUrl).getStatusCode().value(), repoUrl);
         }
+    }
+
+    private ResponseEntity<Map<String, Object>> upload(String... files) throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(bytes)) {
+            for (String file : files) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(file));
+                zip.write(1);
+            }
+        }
+        // The address in the request must not count, or it would get around the check of the sites
+        return deploy.deployZip(new MonolithDeployController.DeployMonolithRequest(ownerId.toString(), workspaceId, "shop",
+                "http://10.0.0.5/x", null, "main", "web", null, 3000, UUID.randomUUID().toString(), null, null,
+                false, null, null, null, null),
+                new org.springframework.mock.web.MockMultipartFile("zipFile", "C:\\code\\shop.zip", "application/zip", bytes.toByteArray()), null, admin);
+    }
+
+    @Test
+    void anUploadedProjectIsBuiltFromItsFile() throws Exception {
+        assertEquals(202, upload("shop/package.json").getStatusCode().value());
+
+        var command = org.mockito.ArgumentCaptor.forClass(CreateProjectUseCase.CreateProjectCommand.class);
+        verify(createProject).createProject(command.capture());
+        assertEquals("", command.getValue().repoUrl());
+        assertEquals("ZIP", command.getValue().repoProvider());
+        assertEquals("shop.zip", command.getValue().repoFullName());
+        String source = new ObjectMapper().readTree(sent).get("repoUrl").asText();
+        assertTrue(source.startsWith("zip+https://a8s.test/api/v1/project-sources/"), source);
+        assertTrue(archives.find(source.substring(source.lastIndexOf('/') + 1)).isPresent());
+        assertEquals("web", new ObjectMapper().readTree(sent).get("rootDirectory").asText());
+    }
+
+    @Test
+    void theFormOfTheWebsiteIsUnderstood() throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(bytes)) {
+            zip.putNextEntry(new java.util.zip.ZipEntry("index.html"));
+        }
+        // A browser gives the part with the settings a file name as well
+        var request = new org.springframework.mock.web.MockMultipartFile("request", "blob", "application/json", ("""
+                {"userId":"%s","workspaceId":"%s","projectName":"shop","sourceType":"ZIP_FILE","rootDirectory":"web",
+                 "targetClusterId":"%s","envVars":[{"name":"A","value":"1","secret":false}],"architectureType":"monolithic"}
+                """.formatted(ownerId, workspaceId, UUID.randomUUID())).getBytes(StandardCharsets.UTF_8));
+        var file = new org.springframework.mock.web.MockMultipartFile("zipFile", "shop.zip", "application/octet-stream", bytes.toByteArray());
+
+        org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(deploy).build()
+                .perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .multipart("/api/v1/projects/monolithic/deploy-zip").file(request).file(file).principal(admin))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isAccepted());
+
+        assertEquals("web", new ObjectMapper().readTree(sent).get("rootDirectory").asText());
+        assertTrue(new ObjectMapper().readTree(sent).get("envJson").asText().contains("\"A\""));
+    }
+
+    @Test
+    void uploadingAgainUpdatesTheSameApp() throws Exception {
+        givenExisting("shop", "", "DEPLOYED");
+        assertEquals(202, upload("package.json").getStatusCode().value());
+        assertTrue(archives.exists(projectId));
+        // Not for an app that comes from Git
+        givenExisting("shop", "https://github.com/x/shop", "FAILED");
+        assertEquals(409, upload("package.json").getStatusCode().value());
+        verify(createProject, never()).createProject(any());
+    }
+
+    @Test
+    void aBadFileLeavesNothingBehind() throws Exception {
+        ResponseEntity<Map<String, Object>> response = upload("../evil.sh");
+        assertEquals(400, response.getStatusCode().value());
+        assertTrue(response.getBody().get("message").toString().contains("outside of the project"));
+        verify(createProject, never()).createProject(any());
+        assertEquals("", sent);
     }
 
     @Test

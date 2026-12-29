@@ -57,6 +57,12 @@ public class MicroservicePipelineController {
     @Value("${a8s.internal-webhook-key:a8s-internal-webhook-dispatch-key}")
     private String internalWebhookKey;
 
+    @Value("${a8s.git.allowed-hosts:github.com,gitlab.com}")
+    private List<String> allowedGitHosts = List.of("github.com", "gitlab.com");
+
+    @Value("${a8s.public-base-url:http://localhost:9999}")
+    private String publicBaseUrl = "http://localhost:9999";
+
     // The default client of RestTemplate cannot send PATCH, which reports the end of a build to the project
     private final RestTemplate restTemplate = new RestTemplate(new org.springframework.http.client.JdkClientHttpRequestFactory());
 
@@ -103,6 +109,10 @@ public class MicroservicePipelineController {
                 refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
         if (refusal.isPresent()) {
             return refusal.get();
+        }
+        if (!isAllowedSource(request.repoUrl())) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "message", "Only repositories on " + String.join(" and ", allowedGitHosts) + " can be deployed."));
         }
 
         UUID resolvedProjectId = request.projectId() != null ? request.projectId() : UUID.randomUUID();
@@ -275,6 +285,24 @@ public class MicroservicePipelineController {
                 : (clusterId != null ? clusterId.toString() : null);
         return workspaceOwnershipGuard.findDeploymentRefusal(workspace, requested, authentication)
                 .map(reason -> ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", reason)));
+    }
+
+    /** Checked here as well, because this address can be called without going through the project service. */
+    private boolean isAllowedSource(String source) {
+        if (source == null) {
+            return false;
+        }
+        if (source.startsWith("zip+")) {
+            String links = "zip+" + publicBaseUrl.replaceAll("/+$", "") + "/api/v1/project-sources/";
+            return source.startsWith(links) && source.substring(links.length()).matches("[A-Za-z0-9_-]+");
+        }
+        try {
+            java.net.URI uri = new java.net.URI(source.trim());
+            return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null && uri.getPort() == -1
+                    && allowedGitHosts.stream().anyMatch(host -> host.trim().equalsIgnoreCase(uri.getHost()));
+        } catch (java.net.URISyntaxException ex) {
+            return false;
+        }
     }
 
     /** Falls back to the cluster of the project's most recent deployment. */

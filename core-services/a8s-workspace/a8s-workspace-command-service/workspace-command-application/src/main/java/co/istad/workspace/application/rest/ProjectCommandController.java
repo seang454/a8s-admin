@@ -7,6 +7,7 @@ import co.istad.workspace.application.dto.CreateProjectRequest;
 import co.istad.workspace.application.dto.ProjectResponse;
 import co.istad.workspace.application.service.ProjectCleanupService;
 import co.istad.workspace.application.service.ProjectDeploySettingsService;
+import co.istad.workspace.application.service.ProjectSourceArchives;
 import co.istad.workspace.application.service.ProjectNames;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.service.port.input.CreateProjectUseCase;
@@ -48,6 +49,7 @@ public class ProjectCommandController {
     private final GetProjectUseCase getProjectUseCase;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final PlanEntitlementGuard planEntitlementGuard;
+    private final ProjectSourceArchives archives;
     private final RestTemplate restTemplate = new RestTemplate();
 
     @Value("${a8s.orchestrator.base-url:http://localhost:20266}")
@@ -369,6 +371,7 @@ public class ProjectCommandController {
                     }
                     deleteProjectUseCase.deleteProject(id);
                     projectDeploySettingsService.delete(id);
+                    archives.delete(id);
                     // The reports are found by name too, so they belong to the other project as well.
                     if (StringUtils.hasText(projectName) && !cleanup.appKept()) {
                         Thread.ofVirtual().start(() -> {

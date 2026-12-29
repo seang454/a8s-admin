@@ -5,6 +5,7 @@ import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.workspace.application.service.ProjectDeploySettings;
 import co.istad.workspace.application.service.ProjectDeploySettings.EnvVar;
 import co.istad.workspace.application.service.ProjectDeploySettingsService;
+import co.istad.workspace.application.service.ProjectSourceArchives;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
 import co.istad.workspace.service.port.input.GetProjectUseCase;
@@ -47,6 +48,7 @@ public class ProjectSettingsController {
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final ProjectDeploySettingsService settingsService;
     private final MonolithBuildStarter buildStarter;
+    private final ProjectSourceArchives archives;
     private final RestTemplate restTemplate = new RestTemplate();
 
     @Value("${a8s.orchestrator.base-url:http://localhost:20266}")
@@ -106,8 +108,8 @@ public class ProjectSettingsController {
         if (refusal.isPresent()) {
             return refusal.get();
         }
-        if (!StringUtils.hasText(project.getRepoUrl())) {
-            return answer(HttpStatus.CONFLICT, "This project has no Git repository to build from. Deploy it from the New project page.");
+        if (!StringUtils.hasText(project.getRepoUrl()) && !archives.exists(id)) {
+            return answer(HttpStatus.CONFLICT, "This project has no Git repository or ZIP file to build from. Deploy it from the New project page.");
         }
         WorkspaceAggregate workspace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId()).orElse(null);
         if (workspace == null) {

@@ -1,6 +1,7 @@
 package co.istad.workspace.application.rest;
 
 import co.istad.workspace.application.service.ProjectDeploySettings;
+import co.istad.workspace.application.service.ProjectSourceArchives;
 import co.istad.workspace.domain.aggregate.ProjectAggregate;
 import co.istad.workspace.domain.aggregate.WorkspaceAggregate;
 import co.istad.workspace.service.port.input.UpdateProjectStatusUseCase;
@@ -31,6 +32,7 @@ class MonolithBuildStarter {
 
     private final UpdateProjectStatusUseCase updateProjectStatusUseCase;
     private final ObjectMapper objectMapper;
+    private final ProjectSourceArchives archives;
     private final RestTemplate restTemplate = new RestTemplate();
 
     @Value("${a8s.orchestrator.base-url:http://localhost:20266}")
@@ -104,7 +106,11 @@ class MonolithBuildStarter {
             orchestratorBody.put("userId", project.getUserUuid().toString());
             orchestratorBody.put("workspaceId", workspaceNs);
             orchestratorBody.put("projectName", projectName);
-            orchestratorBody.put("repoUrl", project.getRepoUrl());
+            // "zip+" tells the pipeline to download a file instead of cloning a repository
+            orchestratorBody.put("repoUrl", StringUtils.hasText(project.getRepoUrl())
+                    ? project.getRepoUrl()
+                    : "zip+" + archives.createDownloadUrl(project.getId()).orElseThrow(
+                            () -> new IllegalStateException("The ZIP file of this project is missing.")));
             orchestratorBody.put("branch", project.getBranch());
             orchestratorBody.put("rootDirectory", StringUtils.hasText(settings.rootDirectory()) ? settings.rootDirectory().trim() : ".");
             orchestratorBody.put("appPort", project.getAppPort());

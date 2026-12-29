@@ -9,6 +9,11 @@ spring:
   threads:
     virtual:
       enabled: true
+  # An uploaded project may have 25 MB. A larger one is refused with an explanation, up to this size.
+  servlet:
+    multipart:
+      max-file-size: 60MB
+      max-request-size: 61MB
 
   # Command Store Datasource (PostgreSQL Event & Aggregate Store)
   datasource:
@@ -85,6 +90,10 @@ eureka:
 
 orchestrator:
   service-url: ${ORCHESTRATOR_SERVICE_URL:http://localhost:20266}
+
+# Where Jenkins reaches this platform, to download uploaded projects
+a8s:
+  public-base-url: ${A8S_PUBLIC_BASE_URL:https://app.seang.shop}
 
 platform:
   default-domain: ${PLATFORM_DOMAIN:seang.shop}

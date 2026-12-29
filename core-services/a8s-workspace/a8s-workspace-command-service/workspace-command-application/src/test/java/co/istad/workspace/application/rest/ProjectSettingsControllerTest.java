@@ -72,6 +72,8 @@ class ProjectSettingsControllerTest {
     private HttpServer orchestrator;
     private ProjectDeploySettingsService settings;
     private MonolithBuildStarter starter;
+    private final co.istad.workspace.application.service.ProjectSourceArchives archives =
+            mock(co.istad.workspace.application.service.ProjectSourceArchives.class);
     private ProjectSettingsController page;
     private WorkspaceAggregate workspace;
     private GetWorkspaceUseCase getWorkspace;
@@ -102,10 +104,10 @@ class ProjectSettingsControllerTest {
         when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
 
         settings = service(home.resolve(".a8s/key"));
-        starter = new MonolithBuildStarter(updateStatus, json);
+        starter = new MonolithBuildStarter(updateStatus, json, archives);
         ReflectionTestUtils.setField(starter, "orchestratorServiceUrl", url);
         ReflectionTestUtils.setField(starter, "defaultPlatformDomain", "seang.shop");
-        page = new ProjectSettingsController(getProject, getWorkspace, guard, settings, starter);
+        page = new ProjectSettingsController(getProject, getWorkspace, guard, settings, starter, archives);
         ReflectionTestUtils.setField(page, "orchestratorServiceUrl", url);
         givenProject("FAILED");
     }
@@ -227,7 +229,7 @@ class ProjectSettingsControllerTest {
         ProjectRepositoryPort repository = mock(ProjectRepositoryPort.class);
         when(repository.save(any())).thenAnswer(call -> call.getArgument(0));
         var form = new MonolithDeployController(mock(CreateProjectUseCase.class), getProject, getWorkspace, null,
-                mock(PlanEntitlementGuard.class), guard, repository, settings, starter);
+                mock(PlanEntitlementGuard.class), guard, repository, settings, starter, archives);
 
         form.deployMonolith(new MonolithDeployController.DeployMonolithRequest(ownerId.toString(), workspaceId, "shop",
                 "https://github.com/x/shop", null, "main", "apps/web", null, 3000, CLUSTER, null, null, false,

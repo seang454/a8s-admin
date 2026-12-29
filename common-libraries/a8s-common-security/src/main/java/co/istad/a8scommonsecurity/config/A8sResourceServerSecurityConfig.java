@@ -68,6 +68,7 @@ public class A8sResourceServerSecurityConfig {
                                 "/webjars/**",
                                 "/favicon.ico",
                                 "/api/v1/webhooks/git/**",
+                                "/api/v1/project-sources/**",
                                 "/api/v1/pipelines/microservices/webhook-deploy"
                         ).permitAll()
                         .requestMatchers("/actuator/**").hasAnyRole("ADMIN", "SUPER_ADMIN")

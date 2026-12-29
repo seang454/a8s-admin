@@ -183,6 +183,13 @@ spring:
                 - Path=/api/v1/webhooks/git/**
                 - Method=POST
 
+            # a8s-workspace - Uploaded projects: Jenkins downloads them with a short-lived link (Port 20261)
+            - id: a8s-project-sources-route
+              uri: lb://workspace-command
+              predicates:
+                - Path=/api/v1/project-sources/**
+                - Method=GET
+
             # a8s-workspace - CQRS Command (POST, PUT, DELETE, PATCH -> Port 20261)
             - id: a8s-workspace-command-route
               uri: lb://workspace-command
