@@ -183,9 +183,16 @@ public class ProjectCommandController {
     @SuppressWarnings("unchecked")
     public ResponseEntity<List<Map<String, Object>>> getProjectReleases(
             @PathVariable UUID id,
-            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
     ) {
         ProjectAggregate project = getProjectUseCase.getProjectById(id).orElse(null);
+        if (project == null) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!TenantSecurityUtils.canAccessOwner(project.getUserUuid(), authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         String appName = project != null && StringUtils.hasText(project.getName()) ? project.getName() : "monolith-app";
         String defaultBranch = project != null && StringUtils.hasText(project.getBranch()) ? project.getBranch() : "main";
         String framework = project != null ? project.getFramework() : null;

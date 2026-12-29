@@ -47,6 +47,7 @@ class MicroservicePipelineControllerAccessTest {
 
     @Test
     void aRefusedCallerCannotDeployOrDestroyAnything() {
+        when(guard.canAccessProject(any(), any())).thenReturn(true);
         when(guard.findDeploymentRefusal("ws-theirs", clusterId.toString(), user)).thenReturn(Optional.of("No access."));
 
         for (ResponseEntity<Map<String, Object>> response : List.of(
@@ -60,6 +61,7 @@ class MicroservicePipelineControllerAccessTest {
 
     @Test
     void anAllowedCallerCanDestroy() {
+        when(guard.canAccessProject(monolith.projectId(), user)).thenReturn(true);
         when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
         when(jenkins.triggerMonolithDelete(any())).thenReturn(
                 new JenkinsPipelinePort.JenkinsTriggerResult(true, "monolith-deploy-pipeline", null, 1, "queued"));

@@ -281,7 +281,7 @@ class MonolithDeployFailureTest {
         reply = "{\"runs\":[{\"pipelineId\":\"1\",\"status\":\"FAILED\"}]}";
         when(getProject.getProjectById(projectId)).thenReturn(Optional.of(project("DEPLOYING")));
 
-        assertEquals("FAILED", projects.getProjectReleases(projectId, null).getBody().get(0).get("status"));
+        assertEquals("FAILED", projects.getProjectReleases(projectId, null, admin).getBody().get(0).get("status"));
 
         verify(updateStatus).updateProjectStatus(projectId, "FAILED", null);
     }
@@ -291,8 +291,22 @@ class MonolithDeployFailureTest {
         reply = "{\"runs\":[{\"pipelineId\":\"2\",\"status\":\"FAILED\"},{\"pipelineId\":\"1\",\"status\":\"SUCCESS\"}]}";
         when(getProject.getProjectById(projectId)).thenReturn(Optional.of(project("DEPLOYED")));
 
-        projects.getProjectReleases(projectId, null);
+        projects.getProjectReleases(projectId, null, admin);
 
+        verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
+    }
+
+    @Test
+    void nobodyElseSeesTheReleases() {
+        reply = "{\"runs\":[{\"pipelineId\":\"1\",\"status\":\"SUCCESS\"}]}";
+        when(getProject.getProjectById(projectId)).thenReturn(Optional.of(project("FAILED")));
+
+        ResponseEntity<List<Map<String, Object>>> stranger = projects.getProjectReleases(projectId, null,
+                new org.springframework.security.authentication.TestingAuthenticationToken("stranger", "n/a"));
+
+        assertEquals(403, stranger.getStatusCode().value());
+        assertEquals(404, projects.getProjectReleases(UUID.randomUUID(), null, admin).getStatusCode().value());
+        // Reading also corrects the status of the project, which a stranger must not start either
         verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
     }
 
@@ -306,11 +320,11 @@ class MonolithDeployFailureTest {
     void anOldFailureSaysNothingAboutTheNewDeployment() {
         givenDeployingSince("DEPLOYING", "2026-12-29T16:26:20Z");
         reply = "{\"runs\":[{\"pipelineId\":\"8\",\"buildNumber\":8,\"status\":\"FAILED\",\"updatedAt\":\"2026-12-29T15:42:38.126122Z\"}]}";
-        projects.getProjectReleases(projectId, null);
+        projects.getProjectReleases(projectId, null, admin);
         verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
 
         reply = "{\"runs\":[{\"pipelineId\":\"9\",\"buildNumber\":9,\"status\":\"FAILED\",\"updatedAt\":\"2026-12-29T16:30:00Z\"}]}";
-        projects.getProjectReleases(projectId, null);
+        projects.getProjectReleases(projectId, null, admin);
         verify(updateStatus).updateProjectStatus(projectId, "FAILED", null);
     }
 
@@ -319,7 +333,7 @@ class MonolithDeployFailureTest {
         givenDeployingSince("FAILED", "2026-12-29T16:26:24Z");
         reply = "{\"runs\":[{\"pipelineId\":\"9\",\"buildNumber\":9,\"status\":\"RUNNING\"},{\"pipelineId\":\"8\",\"status\":\"FAILED\"}]}";
 
-        List<Map<String, Object>> builds = projects.getProjectReleases(projectId, null).getBody();
+        List<Map<String, Object>> builds = projects.getProjectReleases(projectId, null, admin).getBody();
 
         verify(updateStatus).updateProjectStatus(projectId, "DEPLOYING", null);
         assertEquals(List.of("BUILDING", "FAILED"), builds.stream().map(build -> build.get("status")).toList());
@@ -340,7 +354,7 @@ class MonolithDeployFailureTest {
     void aBuildThatJenkinsNeverTookKeepsTheProjectFailed() {
         givenDeployingSince("FAILED", "2026-12-29T16:26:24Z");
         reply = "{\"runs\":[{\"pipelineId\":\"9\",\"status\":\"PENDING\"}]}";
-        projects.getProjectReleases(projectId, null);
+        projects.getProjectReleases(projectId, null, admin);
         verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
     }
 

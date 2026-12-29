@@ -45,6 +45,7 @@ class MonolithRollbackTest {
         ReflectionTestUtils.setField(controller, "jenkinsPipelinePort", jenkins);
         when(repository.findAllByProjectIdOrderByCreatedAtDesc(projectId)).thenReturn(runs);
         when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
+        when(guard.canAccessProject(projectId, user)).thenReturn(true);
         when(pipelines.triggerPipeline(any())).thenAnswer(call -> DeploymentPipelineAggregate.triggerPipeline(projectId, clusterId, "x", "main"));
         when(jenkins.triggerMonolithRollback(any())).thenReturn(
                 new JenkinsPipelinePort.JenkinsTriggerResult(true, "monolith-deploy-pipeline", null, 7, "queued"));
@@ -135,7 +136,7 @@ class MonolithRollbackTest {
         run(31, PipelineStatus.SUCCESS, "12");
         run(12, PipelineStatus.SUCCESS, null);
 
-        var shown = (List<Map<String, Object>>) controller.getProjectDeployments(projectId).getBody().get("runs");
+        var shown = (List<Map<String, Object>>) controller.getProjectDeployments(projectId, user).getBody().get("runs");
         assertEquals(12, shown.getFirst().get("rollbackTo"));
         assertNull(shown.getLast().get("rollbackTo"));
     }

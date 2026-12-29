@@ -143,6 +143,8 @@ class JenkinsLogStreamTest {
     void savesOnlyTheRealResult() {
         DeploymentPipelineAggregate run = new DeploymentPipelineAggregate();
         UUID id = UUID.randomUUID();
+        run.setProjectId(UUID.randomUUID());
+        when(guard.canAccessProject(run.getProjectId(), user)).thenReturn(true);
         when(runs.findById(id)).thenReturn(Optional.of(run));
         List<String> saved = new CopyOnWriteArrayList<>();
         when(runs.save(any())).thenAnswer(call -> {

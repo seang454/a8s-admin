@@ -40,6 +40,7 @@ public class MicroservicePipelineController {
 
     /** One every two seconds: three hours, longer than Jenkins lets a build wait and run. */
     private static final int MAX_LOG_POLLS = 5400;
+    private static final int MAX_LOG_CHARS = 2_000_000;
     /** The name becomes part of a Jenkins address, so it must not be able to change that address. */
     private static final Pattern JOB_NAME = Pattern.compile("[\\w-]+");
 
@@ -110,7 +111,7 @@ public class MicroservicePipelineController {
             Authentication authentication
     ) {
         Optional<ResponseEntity<Map<String, Object>>> refusal =
-                refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
+                refuse(request.projectId(), request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
         if (refusal.isPresent()) {
             return refusal.get();
         }
@@ -227,7 +228,7 @@ public class MicroservicePipelineController {
             Authentication authentication
     ) {
         Optional<ResponseEntity<Map<String, Object>>> refusal =
-                refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
+                refuse(request.projectId(), request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
         if (refusal.isPresent()) {
             return refusal.get();
         }
@@ -262,7 +263,7 @@ public class MicroservicePipelineController {
             Authentication authentication
     ) {
         Optional<ResponseEntity<Map<String, Object>>> refusal =
-                refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
+                refuse(request.projectId(), request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
         if (refusal.isPresent()) {
             return refusal.get();
         }
@@ -295,6 +296,9 @@ public class MicroservicePipelineController {
             @RequestBody MonolithRollbackRequest request,
             Authentication authentication
     ) {
+        if (request.projectId() != null && !workspaceOwnershipGuard.canAccessProject(request.projectId(), authentication)) {
+            return noAccessToProject();
+        }
         List<DeploymentPipelineAggregate> runs = request.projectId() == null
                 ? List.of()
                 : pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(request.projectId());
@@ -313,7 +317,7 @@ public class MicroservicePipelineController {
         UUID clusterId = runs.getFirst().getClusterId();
         String targetCluster = DEFAULT_CLUSTER.equals(clusterId) ? "" : "cluster-" + clusterId;
         Optional<ResponseEntity<Map<String, Object>>> refusal =
-                refuse(request.workspaceId(), targetCluster, null, authentication);
+                refuse(null, request.workspaceId(), targetCluster, null, authentication);
         if (refusal.isPresent()) {
             return refusal.get();
         }
@@ -372,13 +376,21 @@ public class MicroservicePipelineController {
 
     /** This API is reachable through the gateway, so it cannot rely on the workspace service's own checks. */
     private Optional<ResponseEntity<Map<String, Object>>> refuse(
-            String workspace, String targetCluster, UUID clusterId, Authentication authentication
+            UUID projectId, String workspace, String targetCluster, UUID clusterId, Authentication authentication
     ) {
+        // Without this, a deployment into the caller's own workspace could be recorded for somebody else's project
+        if (projectId != null && !workspaceOwnershipGuard.canAccessProject(projectId, authentication)) {
+            return Optional.of(noAccessToProject());
+        }
         String requested = targetCluster != null && !targetCluster.isBlank()
                 ? targetCluster
                 : (clusterId != null ? clusterId.toString() : null);
         return workspaceOwnershipGuard.findDeploymentRefusal(workspace, requested, authentication)
                 .map(reason -> ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", reason)));
+    }
+
+    private static ResponseEntity<Map<String, Object>> noAccessToProject() {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "You do not have access to this project."));
     }
 
     /** Checked here as well, because this address can be called without going through the project service. */
@@ -464,7 +476,7 @@ public class MicroservicePipelineController {
             Authentication authentication
     ) {
         Optional<ResponseEntity<Map<String, Object>>> refusal =
-                refuse(request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
+                refuse(request.projectId(), request.workspaceId(), request.targetCluster(), request.clusterId(), authentication);
         if (refusal.isPresent()) {
             return refusal.get();
         }
@@ -564,7 +576,10 @@ public class MicroservicePipelineController {
     }
 
     @GetMapping("/api/v1/pipelines/project/{projectId}")
-    public ResponseEntity<Map<String, Object>> getProjectDeployments(@PathVariable UUID projectId) {
+    public ResponseEntity<Map<String, Object>> getProjectDeployments(@PathVariable UUID projectId, Authentication authentication) {
+        if (!workspaceOwnershipGuard.canAccessProject(projectId, authentication)) {
+            return noAccessToProject();
+        }
         List<DeploymentPipelineAggregate> runs = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(projectId);
         int refreshed = 0;
         java.time.Instant staleCutoff = java.time.Instant.now().minus(java.time.Duration.ofMinutes(15));
@@ -655,6 +670,24 @@ public class MicroservicePipelineController {
         ));
     }
 
+    /** The log of a build that has ended, in one piece. The text is empty when Jenkins does not have it. */
+    @GetMapping("/api/v1/pipelines/{pipelineId}/log")
+    public ResponseEntity<Map<String, Object>> getBuildLog(@PathVariable UUID pipelineId, Authentication authentication) {
+        DeploymentPipelineAggregate run = pipelineRepositoryPort.findById(pipelineId)
+                .filter(found -> workspaceOwnershipGuard.canAccessProject(found.getProjectId(), authentication)).orElse(null);
+        if (run == null) {
+            return ResponseEntity.notFound().build();
+        }
+        String text = "";
+        if (jenkinsPipelinePort != null && run.getBuildNumber() != null && run.getJenkinsJobName() != null) {
+            JenkinsPipelinePort.JenkinsLogChunk log =
+                    jenkinsPipelinePort.fetchProgressiveLogs(run.getJenkinsJobName(), null, run.getBuildNumber(), 0L);
+            text = log.moreData() || log.text() == null ? "" : log.text();
+        }
+        // The reason of a failure is at the end
+        return ResponseEntity.ok(Map.of("text", text.length() > MAX_LOG_CHARS ? text.substring(text.length() - MAX_LOG_CHARS) : text));
+    }
+
     @GetMapping(value = "/api/v1/jenkins/logs/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamJenkinsLogs(
             @RequestParam(value = "job", required = false, defaultValue = "deploy-microservices") String job,
@@ -708,7 +741,7 @@ public class MicroservicePipelineController {
                         }
                         if (!buildNumberSaved && currentBuild > 0) {
                             buildNumberSaved = true;
-                            updatePipelineRunState(pipelineId, job, queueItem, currentBuild, null);
+                            updatePipelineRunState(pipelineId, job, queueItem, currentBuild, null, authentication);
                         }
                     }
                     if (chunk.text() != null && !chunk.text().isEmpty()) {
@@ -738,7 +771,7 @@ public class MicroservicePipelineController {
 
                     if (!chunk.moreData() && !chunk.queued() && chunk.result() != null) {
                         String finalResult = chunk.result();
-                        updatePipelineRunState(pipelineId, job, queueItem, currentBuild, mapJenkinsResultToStatus(finalResult));
+                        updatePipelineRunState(pipelineId, job, queueItem, currentBuild, mapJenkinsResultToStatus(finalResult), authentication);
                         if (projectId != null && !isReplaced(projectId, job, currentBuild)) {
                             syncProjectStatusToWorkspace(
                                     projectId,
@@ -827,8 +860,10 @@ public class MicroservicePipelineController {
     }
 
     @DeleteMapping("/api/v1/pipelines/{pipelineId}")
-    public ResponseEntity<Void> deletePipelineRun(@PathVariable UUID pipelineId) {
-        if (pipelineRepositoryPort.findById(pipelineId).isEmpty()) {
+    public ResponseEntity<Void> deletePipelineRun(@PathVariable UUID pipelineId, Authentication authentication) {
+        // The same answer for somebody else's run as for none, so nobody can find out which ones exist
+        if (pipelineRepositoryPort.findById(pipelineId)
+                .filter(run -> workspaceOwnershipGuard.canAccessProject(run.getProjectId(), authentication)).isEmpty()) {
             return ResponseEntity.notFound().build();
         }
         pipelineRepositoryPort.deleteById(pipelineId);
@@ -836,7 +871,10 @@ public class MicroservicePipelineController {
     }
 
     @DeleteMapping("/api/v1/pipelines/project/{projectId}/failed")
-    public ResponseEntity<Map<String, Object>> clearFailedPipelineRuns(@PathVariable UUID projectId) {
+    public ResponseEntity<Map<String, Object>> clearFailedPipelineRuns(@PathVariable UUID projectId, Authentication authentication) {
+        if (!workspaceOwnershipGuard.canAccessProject(projectId, authentication)) {
+            return noAccessToProject();
+        }
         List<DeploymentPipelineAggregate> runs = pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(projectId);
         int deleted = 0;
         for (DeploymentPipelineAggregate run : runs) {
@@ -853,7 +891,8 @@ public class MicroservicePipelineController {
             String jobName,
             Integer queueItemId,
             Integer buildNumber,
-            PipelineStatus terminalStatus
+            PipelineStatus terminalStatus,
+            Authentication authentication
     ) {
         try {
             Optional<DeploymentPipelineAggregate> opt = Optional.empty();
@@ -866,7 +905,8 @@ public class MicroservicePipelineController {
                         queueItemId
                 );
             }
-            if (opt.isEmpty()) {
+            // The caller names the run, so owning the build whose log is shown says nothing about it
+            if (opt.isEmpty() || !workspaceOwnershipGuard.canAccessProject(opt.get().getProjectId(), authentication)) {
                 return;
             }
             DeploymentPipelineAggregate run = opt.get();

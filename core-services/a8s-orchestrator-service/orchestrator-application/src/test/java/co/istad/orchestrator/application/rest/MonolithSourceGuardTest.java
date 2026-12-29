@@ -31,6 +31,7 @@ class MonolithSourceGuardTest {
         when(trigger.triggerPipeline(any())).thenReturn(DeploymentPipelineAggregate.triggerPipeline(UUID.randomUUID(), UUID.randomUUID(), "x", "main"));
         WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
         when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
+        when(guard.canAccessProject(any(), any())).thenReturn(true);
         var controller = new MicroservicePipelineController(trigger, mock(DeploymentPipelineRepositoryPort.class), mock(ProjectCleanupMonitor.class), guard);
         ReflectionTestUtils.setField(controller, "publicBaseUrl", "https://a8s.test/");
 
