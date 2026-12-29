@@ -149,10 +149,19 @@ class ClusterBridge {
      * that is down it could not go away, and nobody could turn the bridge on again until that machine is back.
      */
     void remove(KubernetesClient client) {
-        if (!isInstalled(client)) return;
+        if (isInstalled(client)) removeParts(client);
+    }
+
+    static void removeParts(KubernetesClient client) {
         client.apps().daemonSets().inNamespace(NAMESPACE).withName("machine-names").delete();
         client.apps().deployments().inNamespace(NAMESPACE).withName("bridge").delete();
         client.services().inNamespace(NAMESPACE).withName("bridge").delete();
+        // On a machine that is down a pod never starts, and Kubernetes waits for that machine to confirm its end.
+        // Pods that do run must end by themselves, because that takes the name out of /etc/hosts.
+        var pods = client.pods().inNamespace(NAMESPACE);
+        pods.list().getItems().stream()
+                .filter(pod -> pod.getStatus() != null && "Pending".equals(pod.getStatus().getPhase()))
+                .forEach(pod -> pods.withName(pod.getMetadata().getName()).withGracePeriod(0).delete());
     }
 
     private static boolean isInstalled(KubernetesClient client) {

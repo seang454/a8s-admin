@@ -107,6 +107,16 @@ class ClusterBridgeTest {
     }
 
     @Test
+    void aMachineThatIsDownDoesNotBlockTheRemoval() {
+        bridge.install(client);
+        k8s.add("/api/v1/namespaces/a8s-bridge/pods/never-started", "Pod", "someone", "{\"status\":{\"phase\":\"Pending\"}}");
+        k8s.add("/api/v1/namespaces/a8s-bridge/pods/running", "Pod", "someone", "{\"status\":{\"phase\":\"Running\"}}");
+        bridge.remove(client);
+        assertThat(k8s.has("/pods/never-started")).isFalse();
+        assertThat(k8s.has("/pods/running")).isTrue(); // it still has to clean up /etc/hosts
+    }
+
+    @Test
     void waitsForAnOldBridgeThatIsStillBeingRemoved() {
         k8s.add("/api/v1/namespaces/a8s-bridge", "Namespace", "fabric8", "{\"metadata\":{\"deletionTimestamp\":\"2026-12-29T14:00:00Z\"}}");
         assertThatThrownBy(() -> bridge.install(client)).hasMessageContaining("still being removed");

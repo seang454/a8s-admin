@@ -566,6 +566,7 @@ class ClusterToolCleaner {
 
         var argocd = client.apps().deployments().inNamespace("argocd");
         run.delete("Argo CD agent", argocd.withName("argocd-agent"));
+        ClusterBridge.removeParts(client);
         run.delete("bridge to Argo CD and Harbor", client.namespaces().withName(ClusterBridge.NAMESPACE));
         client.secrets().inNamespace("argocd").withName("argocd-agent-client-tls").delete();
         client.secrets().inNamespace("argocd").withName("argocd-agent-credentials").delete();
