@@ -13,6 +13,8 @@ import io.fabric8.kubernetes.client.KubernetesClientBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.ParameterizedTest;
 
 import java.time.Duration;
 import java.util.List;
@@ -274,6 +276,51 @@ class ClusterRemovalTest {
         assertThat(plan.canRemove()).isFalse();
         assertThat(plan.reachable()).isTrue();
         assertThat(k8s.writes).isEmpty();
+    }
+
+    private void machine(String name, String ready) {
+        k8s.add("/api/v1/nodes/" + name, "Node", "someone",
+                "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"" + ready + "\"}]}}");
+    }
+
+    /** A pod that Kubernetes keeps until its machine confirms the end. */
+    private void endingPod(String namespace, String name, String machine) {
+        k8s.add("/api/v1/namespaces/" + namespace + "/pods/" + name, "Pod", "someone",
+                "{\"metadata\":{\"deletionTimestamp\":\"2026-12-29T15:00:00Z\",\"finalizers\":[\"waits-for-its-machine\"]},"
+                        + "\"spec\":{\"nodeName\":\"" + machine + "\"}}");
+    }
+
+    @Test
+    void aMachineThatIsDownDoesNotHoldUpTheRemoval() {
+        cleaner.recordBeforeInstall(client);
+        installTools();
+        machine("master01", "Unknown");
+        machine("master02", "True");
+        k8s.namespace("my-app");
+        endingPod("databases", "redis-operator-1", "master01");
+        endingPod("my-app", "not-a8s", "master01");
+
+        assertThat(cleaner.plan(client, cluster).toKeep()).anySatisfy(item -> {
+            assertThat(item.name()).isEqualTo("master01");
+            assertThat(item.reason()).startsWith("This machine is down");
+        });
+        ClusterCleanupResult result = clean();
+
+        assertThat(result.leftovers()).isEmpty();
+        assertThat(k8s.has("/namespaces/databases")).isFalse();
+        assertThat(k8s.has("/pods/not-a8s")).isTrue(); // somebody else's pod is not A8S's to decide about
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"True", "False"})
+    void aMachineThatStillReportsMayFinishItsPodsItself(String ready) {
+        cleaner.recordBeforeInstall(client);
+        installTools();
+        machine("master02", ready);
+        endingPod("databases", "redis-operator-1", "master02");
+
+        assertThat(clean().leftovers()).contains("namespace databases");
+        assertThat(k8s.has("/pods/redis-operator-1")).isTrue();
     }
 
     @Test

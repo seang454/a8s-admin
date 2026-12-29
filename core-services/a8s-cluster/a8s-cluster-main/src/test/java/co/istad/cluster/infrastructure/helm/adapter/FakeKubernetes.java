@@ -166,9 +166,17 @@ class FakeKubernetes implements AgentProxyPort {
         if (undeletable.stream().anyMatch(path::endsWith)) return new K8sApiResponse(200, found.toString());
         if (path.startsWith("/api/v1/namespaces/") && path.split("/").length == 5 && objects.entrySet().stream().anyMatch(e ->
                 e.getKey().contains("/namespaces/" + path.split("/")[4] + "/") && !e.getValue().at("/metadata/finalizers").isEmpty())) {
+            found.withObjectProperty("metadata").put("deletionTimestamp", "2026-12-29T15:00:00Z");
             return new K8sApiResponse(200, found.toString()); // stays "Terminating"
         }
         objects.remove(path);
+        // A namespace that was waiting for this object can go now.
+        for (String waiting : List.copyOf(objects.keySet())) {
+            if (waiting.startsWith("/api/v1/namespaces/") && waiting.split("/").length == 5 && !waiting.equals(path)
+                    && path.startsWith(waiting + "/") && objects.get(waiting).at("/metadata").has("deletionTimestamp")) {
+                delete(waiting);
+            }
+        }
         if (path.startsWith("/api/v1/namespaces/") && path.split("/").length == 5) {
             objects.keySet().removeIf(other -> other.contains("/namespaces/" + path.split("/")[4] + "/"));
         }

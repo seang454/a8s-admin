@@ -14,6 +14,7 @@ import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.ManagedFieldsEntry;
 import io.fabric8.kubernetes.api.model.Namespace;
 import io.fabric8.kubernetes.api.model.NamespaceBuilder;
+import io.fabric8.kubernetes.api.model.Node;
 import io.fabric8.kubernetes.api.model.OwnerReferenceBuilder;
 import io.fabric8.kubernetes.api.model.PersistentVolume;
 import io.fabric8.kubernetes.api.model.PersistentVolumeClaim;
@@ -288,6 +289,8 @@ class ClusterToolCleaner {
             remove.add(new ToolItem("workspaces", "Empty workspace namespaces", shorten(emptyWorkspaces)));
         }
         remove.add(new ToolItem(CORE.key(), CORE.name(), null));
+        downMachines(client).forEach(machine -> keep.add(new ToolItem("machine/" + machine, machine,
+                "This machine is down, so A8S removes its tools without waiting for it. A line with # a8s-bridge can stay in its /etc/hosts.")));
 
         List<String> warnings = new ArrayList<>();
         List<String> sites = sitesBehindTraefik(client);
@@ -297,6 +300,20 @@ class ClusterToolCleaner {
         String message = running.isEmpty() ? null
                 : "Projects or databases are still on this cluster. Delete them first, then remove the cluster.";
         return new ClusterRemovalPlan(running.isEmpty(), true, message, running, remove, confirm, keep, warnings);
+    }
+
+    /**
+     * Machines that stopped reporting. One that still reports but is not ready is not down: it can finish its pods.
+     */
+    private static Set<String> downMachines(KubernetesClient client) {
+        Set<String> down = new LinkedHashSet<>();
+        for (Node node : client.nodes().list().getItems()) {
+            if (node.getStatus() != null && node.getStatus().getConditions() != null && node.getStatus().getConditions().stream()
+                    .anyMatch(c -> "Ready".equals(c.getType()) && "Unknown".equals(c.getStatus()))) {
+                down.add(node.getMetadata().getName());
+            }
+        }
+        return down;
     }
 
     private List<RunningItem> contentsOf(KubernetesClient client, String namespace) {
@@ -534,6 +551,7 @@ class ClusterToolCleaner {
         if (leftovers.isEmpty()) {
             try {
                 emit.accept("Removing the A8S agent...");
+                run.letGoOfDownMachines(); // afterwards nobody could
                 removeAgent(client);
             } catch (Exception ex) {
                 leftovers.add("A8S agent (" + ex.getMessage() + ")");
@@ -558,7 +576,7 @@ class ClusterToolCleaner {
         var claims = client.persistentVolumeClaims().inNamespace(A8S_NAMESPACE);
         claims.list().getItems().forEach(c ->
                 run.delete("volume " + c.getMetadata().getName(), claims.withName(c.getMetadata().getName())));
-        waitFor(() -> client.persistentVolumes().list().getItems().stream()
+        run.waitUntil(() -> client.persistentVolumes().list().getItems().stream()
                 .noneMatch(pv -> claimOf(pv).startsWith(A8S_NAMESPACE + "/")));
 
         run.deleteIfOurs("ingress class traefik", client.network().v1().ingressClasses().withName("traefik"), false);
@@ -709,7 +727,8 @@ class ClusterToolCleaner {
             apps.deployments().inNamespace(tool.namespace()).list().getItems().forEach(d -> run.delete(
                     "deployment " + d.getMetadata().getName(),
                     apps.deployments().inNamespace(tool.namespace()).withName(d.getMetadata().getName())));
-            waitFor(() -> client.pods().inNamespace(tool.namespace()).list().getItems().isEmpty());
+            run.namespaces.add(tool.namespace());
+            run.waitUntil(() -> client.pods().inNamespace(tool.namespace()).list().getItems().isEmpty());
             removeWebhooks(run, "longhorn-webhook-"); // they may have been put back meanwhile
             for (ResourceDefinitionContext type : types) {
                 client.genericKubernetesResources(type).inNamespace(tool.namespace()).list().getItems().stream()
@@ -904,10 +923,39 @@ class ClusterToolCleaner {
         private final Map<String, Resource<?>> deleted = new LinkedHashMap<>();
         private final Map<String, String> failed = new LinkedHashMap<>();
 
+        /** Machines that cannot confirm that a pod has ended, and the namespaces whose pods must go. */
+        private final Set<String> down;
+        private final Set<String> namespaces = new LinkedHashSet<>(List.of(A8S_NAMESPACE, ClusterBridge.NAMESPACE));
+
         private Run(KubernetesClient client, Map<String, String> record, Consumer<String> emit) {
             this.client = client;
             this.record = record;
             this.emit = emit;
+            this.down = downMachines(client);
+        }
+
+        private void waitUntil(Supplier<Boolean> done) {
+            waitFor(() -> {
+                letGoOfDownMachines();
+                return done.get();
+            });
+        }
+
+        /**
+         * Kubernetes keeps a deleted pod until its machine confirms that it ended. A machine that is down never does,
+         * and that would hold up the whole namespace. Pods on machines that are up always end by themselves.
+         */
+        private void letGoOfDownMachines() {
+            if (down.isEmpty()) return;
+            Set<String> going = new LinkedHashSet<>(namespaces);
+            client.namespaces().list().getItems().stream().filter(ns -> ns.getMetadata().getDeletionTimestamp() != null)
+                    .forEach(ns -> going.add(ns.getMetadata().getName()));
+            client.pods().inAnyNamespace().list().getItems().stream()
+                    .filter(pod -> pod.getMetadata().getDeletionTimestamp() != null)
+                    .filter(pod -> pod.getSpec() != null && down.contains(pod.getSpec().getNodeName()))
+                    .filter(pod -> going.contains(pod.getMetadata().getNamespace()))
+                    .forEach(pod -> client.pods().inNamespace(pod.getMetadata().getNamespace())
+                            .withName(pod.getMetadata().getName()).withGracePeriod(0).delete());
         }
 
         private void step(String name, Runnable action) {
@@ -941,7 +989,7 @@ class ClusterToolCleaner {
         }
 
         private void waitUntilGone() {
-            waitFor(() -> deleted.values().stream().allMatch(resource -> resource.get() == null));
+            waitUntil(() -> deleted.values().stream().allMatch(resource -> resource.get() == null));
         }
 
         private List<String> leftovers() {
