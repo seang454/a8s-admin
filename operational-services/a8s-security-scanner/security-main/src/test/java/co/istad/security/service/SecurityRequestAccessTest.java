@@ -38,6 +38,27 @@ class SecurityRequestAccessTest {
     }
 
     @Test
+    void aRepeatedRequestIsAnsweredWithTheReason() {
+        when(guard.ownsCluster("mine", user)).thenReturn(true);
+        when(security.requestClusterSecurityAddon(any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("Security is already requested for this cluster."));
+        assertThat(request("mine")).isEqualTo(409);
+    }
+
+    @Test
+    void onlyTheStateOfAnOwnClusterIsShown() {
+        var controller = mock(ProjectSecurityReportController.class, CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(controller, "securityPostureUseCase", security);
+        ReflectionTestUtils.setField(controller, "workspaceOwnershipGuard", guard);
+        when(guard.canAccessProject(project, user)).thenReturn(true);
+        when(guard.ownsCluster("mine", user)).thenReturn(true);
+        controller.getWorkspacePosture(project, "", "", "mine", user);
+        verify(security).getWorkspacePosture(any(), any(), eq("mine"));
+        controller.getWorkspacePosture(project, "", "", "somebody-elses", user);
+        verify(security).getWorkspacePosture(any(), any(), eq(""));
+    }
+
+    @Test
     void onlyOwnClustersCanBeRequested() {
         when(guard.ownsCluster("mine", user)).thenReturn(true);
         assertThat(request("shared")).isEqualTo(403);

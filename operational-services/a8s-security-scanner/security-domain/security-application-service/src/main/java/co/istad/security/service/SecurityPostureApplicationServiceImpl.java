@@ -25,6 +25,9 @@ public class SecurityPostureApplicationServiceImpl implements SecurityPostureUse
 
     private static final Logger log = LoggerFactory.getLogger(SecurityPostureApplicationServiceImpl.class);
 
+    /** So a no is not followed by the same request a minute later. */
+    private static final Duration WAIT_AFTER_DECLINE = Duration.ofHours(24);
+
     private final ImageSignaturePort imageSignaturePort;
     private final SecurityPostureRepositoryPort repositoryPort;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -43,9 +46,12 @@ public class SecurityPostureApplicationServiceImpl implements SecurityPostureUse
     private long alertCooldownSeconds;
 
     @Override
-    public Map<String, Object> getWorkspacePosture(String workspaceNamespace, String projectName) {
+    public Map<String, Object> getWorkspacePosture(String workspaceNamespace, String projectName, String clusterId) {
         Map<String, Object> signedImages = imageSignaturePort.getWorkspaceSignedImages(workspaceNamespace, projectName);
-        Optional<Map<String, Object>> addonOpt = repositoryPort.findClusterSecurityAddonByWorkspace(workspaceNamespace);
+        // By cluster, like the admin page: a cluster an admin set up without a request belongs to no workspace here.
+        Optional<Map<String, Object>> addonOpt = clusterId != null && !clusterId.isBlank()
+                ? repositoryPort.findClusterSecurityAddonByClusterId(clusterId.trim())
+                : repositoryPort.findClusterSecurityAddonByWorkspace(workspaceNamespace);
 
         String addonStatus = addonOpt.map(m -> str(m.get("status"))).filter(s -> !s.isBlank()).orElse("NOT_INSTALLED");
         boolean clientVisible = addonOpt.map(m -> Boolean.TRUE.equals(m.get("clientVisible"))).orElse(false);
@@ -60,6 +66,7 @@ public class SecurityPostureApplicationServiceImpl implements SecurityPostureUse
         addonState.put("declinedReason", addonOpt.map(m -> str(m.get("declinedReason"))).orElse(""));
         addonState.put("declinedBy", addonOpt.map(m -> str(m.get("declinedBy"))).orElse(""));
         addonState.put("declinedAt", addonOpt.map(m -> str(m.get("declinedAt"))).orElse(""));
+        addonState.put("requestAgainAt", addonOpt.map(SecurityPostureApplicationServiceImpl::requestAgainAt).map(Instant::toString).orElse(""));
 
         Optional<Map<String, Object>> policyOpt = clientVisible
                 ? repositoryPort.findPolicyComplianceByNamespace(workspaceNamespace)
@@ -361,24 +368,41 @@ public class SecurityPostureApplicationServiceImpl implements SecurityPostureUse
         record.put("clusterType", firstNonBlank(clusterType, str(record.get("clusterType")), "IMPORTED"));
         record.put("workspaceNamespace", firstNonBlank(workspaceNamespace, str(record.get("workspaceNamespace")), ""));
 
-        String currentStatus = str(record.get("status"));
-        if (currentStatus.isBlank()
-                || "NOT_INSTALLED".equalsIgnoreCase(currentStatus)
-                || "FAILED".equalsIgnoreCase(currentStatus)
-                || "DECLINED".equalsIgnoreCase(currentStatus)) {
-            record.put("status", "REQUESTED");
-            record.put("clientVisible", false);
-            record.put("lastError", "");
-            record.put("declinedReason", "");
-            record.put("declinedBy", "");
-            record.put("declinedAt", "");
+        switch (str(record.get("status")).toUpperCase(Locale.ROOT)) {
+            case "", "NOT_INSTALLED", "FAILED" -> { }
+            case "DECLINED" -> {
+                if (requestAgainAt(record) != null) {
+                    throw new IllegalStateException("This request was declined. You can ask again 24 hours after that.");
+                }
+            }
+            case "REQUESTED" -> throw new IllegalStateException("Security is already requested for this cluster. An admin will look at it.");
+            case "UNINSTALLING" -> throw new IllegalStateException("Security is being removed from this cluster. Try again when that is done.");
+            default -> throw new IllegalStateException("Security is already set up for this cluster.");
         }
+        record.put("status", "REQUESTED");
+        record.put("clientVisible", false);
+        record.put("lastError", "");
+        record.put("declinedReason", "");
+        record.put("declinedBy", "");
+        record.put("declinedAt", "");
         record.put("requestedBy", firstNonBlank(actor, "user"));
         record.put("requestedByUserId", firstNonBlank(requesterUserId, str(record.get("requestedByUserId")), ""));
         record.put("requestedByEmail", firstNonBlank(requesterEmail, str(record.get("requestedByEmail")), ""));
         record.put("requestedAt", now);
         record.put("updatedAt", now);
         return repositoryPort.saveClusterSecurityAddon(record);
+    }
+
+    /** When a declined request may be repeated; null when it may be now. */
+    private static Instant requestAgainAt(Map<String, Object> record) {
+        Object declinedAt = record.get("declinedAt");
+        if (!"DECLINED".equalsIgnoreCase(String.valueOf(record.get("status"))) || declinedAt == null) return null;
+        try {
+            Instant again = Instant.parse(declinedAt.toString()).plus(WAIT_AFTER_DECLINE);
+            return again.isAfter(Instant.now()) ? again : null;
+        } catch (java.time.format.DateTimeParseException ex) {
+            return null;
+        }
     }
 
     @Override

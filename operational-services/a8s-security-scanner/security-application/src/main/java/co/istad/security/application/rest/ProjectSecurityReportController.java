@@ -33,6 +33,7 @@ public class ProjectSecurityReportController {
             @PathVariable UUID projectId,
             @RequestParam(required = false, defaultValue = "") String productName,
             @RequestParam(required = false, defaultValue = "") String fallbackProjectName,
+            @RequestParam(required = false, defaultValue = "") String clusterId,
             Authentication authentication
     ) {
         if (!canAccessWorkspaceProduct(projectId, productName, authentication)) {
@@ -43,7 +44,9 @@ public class ProjectSecurityReportController {
                 ? effectiveProduct.substring("Workspace - ".length()).trim()
                 : effectiveProduct;
         String effectiveProject = resolveEffectiveFallback(productName, fallbackProjectName);
-        return ResponseEntity.ok(securityPostureUseCase.getWorkspacePosture(wsNamespace, effectiveProject));
+        // The state of somebody else's cluster is not theirs to see
+        String ownCluster = workspaceOwnershipGuard.ownsCluster(clusterId, authentication) ? clusterId : "";
+        return ResponseEntity.ok(securityPostureUseCase.getWorkspacePosture(wsNamespace, effectiveProject, ownCluster));
     }
 
     @PostMapping("/request-addon")
@@ -75,15 +78,19 @@ public class ProjectSecurityReportController {
                 requesterEmail = email.trim();
             }
         }
-        return ResponseEntity.status(HttpStatus.CREATED).body(securityPostureUseCase.requestClusterSecurityAddon(
-                wsNamespace,
-                str(safeBody.get("clusterId")),
-                str(safeBody.get("clusterName")),
-                str(safeBody.get("clusterType")),
-                resolveActor(authentication),
-                requesterUserId,
-                requesterEmail
-        ));
+        try {
+            return ResponseEntity.status(HttpStatus.CREATED).body(securityPostureUseCase.requestClusterSecurityAddon(
+                    wsNamespace,
+                    str(safeBody.get("clusterId")),
+                    str(safeBody.get("clusterName")),
+                    str(safeBody.get("clusterType")),
+                    resolveActor(authentication),
+                    requesterUserId,
+                    requesterEmail
+            ));
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", ex.getMessage()));
+        }
     }
 
     @GetMapping("/overview")

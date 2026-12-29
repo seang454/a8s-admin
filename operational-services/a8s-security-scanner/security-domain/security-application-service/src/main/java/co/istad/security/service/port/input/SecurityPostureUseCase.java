@@ -8,7 +8,8 @@ import java.util.Map;
  */
 public interface SecurityPostureUseCase {
 
-    Map<String, Object> getWorkspacePosture(String workspaceNamespace, String projectName);
+    /** @param clusterId the caller's own cluster to look at; blank for whatever belongs to the workspace */
+    Map<String, Object> getWorkspacePosture(String workspaceNamespace, String projectName, String clusterId);
 
     Map<String, Object> ingestRuntimeAlert(Map<String, Object> payload);
 
