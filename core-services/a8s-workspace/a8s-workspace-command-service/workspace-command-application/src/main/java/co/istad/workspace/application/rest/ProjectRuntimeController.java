@@ -70,10 +70,15 @@ public class ProjectRuntimeController {
         });
     }
 
-    /** What went wrong with the newest deployment, and what helps. An empty object when nothing is known to be wrong. */
+    /**
+     * What went wrong with a deployment, and what helps. An empty object when nothing is known to be wrong.
+     *
+     * @param deployment the id of an earlier one; the newest when it is not given
+     */
     @GetMapping("/{id}/diagnosis")
     public ResponseEntity<?> getDiagnosis(
             @PathVariable UUID id,
+            @RequestParam(required = false) UUID deployment,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
@@ -81,7 +86,7 @@ public class ProjectRuntimeController {
         return refuse(project, authentication).orElseGet(() -> {
             // The services of a microservices project are built and run in another way
             Optional<Diagnosis> diagnosis = "MONOLITHIC".equalsIgnoreCase(project.getArchitectureType())
-                    ? diagnosisService.diagnose(project, namespaceOf(project), authHeader) : Optional.empty();
+                    ? diagnosisService.diagnose(project, namespaceOf(project), deployment, authHeader) : Optional.empty();
             return diagnosis.isPresent() ? ResponseEntity.ok(diagnosis.get()) : ResponseEntity.ok(Map.of());
         });
     }

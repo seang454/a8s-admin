@@ -81,7 +81,7 @@ class ProjectDiagnosisServiceTest {
     }
 
     private Optional<Diagnosis> diagnose() {
-        return service.diagnose(project, "ws-seang", "Bearer me");
+        return service.diagnose(project, "ws-seang", null, "Bearer me");
     }
 
     @Test
@@ -134,6 +134,25 @@ class ProjectDiagnosisServiceTest {
 
         appIs(State.STARTING, "", null, pod("new", false, 20));
         assertTrue(diagnose().isEmpty());
+    }
+
+    @Test
+    void anEarlierBuildIsExplainedWithoutTheAppOfToday() {
+        UUID failed = UUID.randomUUID();
+        UUID good = UUID.randomUUID();
+        run = "{\"pipelineId\":\"r9\",\"status\":\"SUCCESS\",\"buildNumber\":9},{\"pipelineId\":\"" + failed
+                + "\",\"status\":\"FAILED\",\"buildNumber\":8},{\"pipelineId\":\"" + good + "\",\"status\":\"SUCCESS\",\"buildNumber\":7}";
+        log = "15:42:31.886 ERROR Error during SonarScanner Engine execution";
+        appIs(State.CRASHING, "CrashLoopBackOff", 1, pod("new", false, 20), pod("old", true, 9_000));
+
+        Diagnosis found = service.diagnose(project, "ws-seang", failed, "Bearer me").orElseThrow();
+
+        assertEquals(8, found.buildNumber());
+        assertEquals("code-check", found.problem().id());
+        assertFalse(found.stillOnline());
+        assertEquals("/api/v1/pipelines/" + failed + "/log Bearer me", asked.getLast());
+        assertTrue(service.diagnose(project, "ws-seang", good, "Bearer me").isEmpty());
+        assertTrue(service.diagnose(project, "ws-seang", UUID.randomUUID(), "Bearer me").isEmpty());
     }
 
     @Test

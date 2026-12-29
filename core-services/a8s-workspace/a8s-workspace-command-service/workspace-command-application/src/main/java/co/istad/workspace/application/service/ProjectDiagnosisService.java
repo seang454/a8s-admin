@@ -19,11 +19,13 @@ import org.springframework.web.client.RestTemplate;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 
-/** Says what went wrong with the newest deployment of a single-app project, from the logs of its build and of the app. */
+/** Says what went wrong with a deployment of a single-app project, from the logs of its build and of the app. */
 @Service
 @RequiredArgsConstructor
 @Slf4j
@@ -54,22 +56,34 @@ public class ProjectDiagnosisService {
         return new RestTemplate(factory);
     }
 
-    /** Empty while nothing is wrong, while a build runs, and when nobody could be asked. */
-    public Optional<Diagnosis> diagnose(ProjectAggregate project, String namespace, String authHeader) {
-        Map<?, ?> newest = findNewestRun(project, authHeader);
-        if (newest == null) {
+    /**
+     * Empty while nothing is wrong, while a build runs, and when nobody could be asked.
+     *
+     * @param deployment the one to look at; null for the newest. Of an earlier one only the build can be explained,
+     *                   because the app that runs now is not its own.
+     */
+    public Optional<Diagnosis> diagnose(ProjectAggregate project, String namespace, UUID deployment, String authHeader) {
+        List<Map<?, ?>> runs = findRuns(project, authHeader);
+        if (runs.isEmpty()) {
             return Optional.empty();
         }
-        Integer build = newest.get("buildNumber") instanceof Number number ? number.intValue() : null;
-        return switch (String.valueOf(newest.get("status"))) {
-            case "FAILED" -> diagnoseBuild(project, namespace, build, String.valueOf(newest.get("pipelineId")), authHeader);
-            case "SUCCESS" -> diagnoseApp(project, namespace, build, authHeader);
+        Map<?, ?> run = deployment == null ? runs.getFirst() : runs.stream()
+                .filter(entry -> deployment.toString().equals(String.valueOf(entry.get("pipelineId")))).findFirst().orElse(null);
+        if (run == null) {
+            return Optional.empty();
+        }
+        boolean newest = run == runs.getFirst();
+        Integer build = run.get("buildNumber") instanceof Number number ? number.intValue() : null;
+        return switch (String.valueOf(run.get("status"))) {
+            case "FAILED" -> diagnoseBuild(project, newest ? namespace : null, build, String.valueOf(run.get("pipelineId")), authHeader);
+            case "SUCCESS" -> newest ? diagnoseApp(project, namespace, build, authHeader) : Optional.empty();
             default -> Optional.empty();
         };
     }
 
+    /** @param namespace null when it does not matter whether an app is online */
     private Optional<Diagnosis> diagnoseBuild(ProjectAggregate project, String namespace, Integer build, String pipelineId, String authHeader) {
-        boolean online = runtimeService.read(project, namespace, authHeader).pods().stream().anyMatch(Pod::ready);
+        boolean online = namespace != null && runtimeService.read(project, namespace, authHeader).pods().stream().anyMatch(Pod::ready);
         if (build == null) {
             return Optional.of(new Diagnosis("build", null, online, new Problem("not-started", "The build server did not start this deployment.",
                     List.of(), List.of("This is not a mistake in your project.", "Click Redeploy. If it happens again, tell the A8S team."),
@@ -120,10 +134,18 @@ public class ProjectDiagnosisService {
                 .toList();
     }
 
-    private Map<?, ?> findNewestRun(ProjectAggregate project, String authHeader) {
+    /** The newest one is the first. */
+    private List<Map<?, ?>> findRuns(ProjectAggregate project, String authHeader) {
         Map<?, ?> history = get("/api/v1/pipelines/project/" + project.getId(), authHeader);
-        return history != null && history.get("runs") instanceof List<?> runs && !runs.isEmpty() && runs.getFirst() instanceof Map<?, ?> newest
-                ? newest : null;
+        List<Map<?, ?>> found = new ArrayList<>();
+        if (history != null && history.get("runs") instanceof List<?> runs) {
+            runs.forEach(run -> {
+                if (run instanceof Map<?, ?> entry) {
+                    found.add(entry);
+                }
+            });
+        }
+        return found;
     }
 
     private String readBuildLog(String pipelineId, String authHeader) {
