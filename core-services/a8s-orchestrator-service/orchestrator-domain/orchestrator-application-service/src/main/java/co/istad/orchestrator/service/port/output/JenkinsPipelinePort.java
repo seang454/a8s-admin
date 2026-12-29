@@ -76,12 +76,25 @@ public interface JenkinsPipelinePort {
             String targetCluster
     ) {}
 
+    /** @param buildNumber the build whose image goes online again */
+    record MonolithRollbackRequest(
+            String userId,
+            String workspaceId,
+            String projectName,
+            String gitopsBranch,
+            String targetCluster,
+            int buildNumber
+    ) {}
+
     JenkinsTriggerResult triggerMicroservicesBuild(MicroservicesBuildRequest request);
 
     JenkinsTriggerResult triggerMonolithBuild(MonolithBuildRequest request);
 
     /** Removes a single-app project from GitOps and deletes its images from the registry. */
     JenkinsTriggerResult triggerMonolithDelete(MonolithDeleteRequest request);
+
+    /** Puts the image of an earlier build online again, without building anything. */
+    JenkinsTriggerResult triggerMonolithRollback(MonolithRollbackRequest request);
 
     JenkinsLogChunk fetchProgressiveLogs(String jobName, Integer queueItemId, Integer buildNumber, long startOffset);
 

@@ -213,6 +213,7 @@ public class ProjectCommandController {
                         Object runId = run.get("pipelineId") != null ? run.get("pipelineId") : run.get("id");
                         Object buildNumObj = run.get("buildNumber");
                         Object queueItemObj = run.get("queueItemId");
+                        Object rollbackTo = run.get("rollbackTo");
                         String rawStatus = run.get("status") != null ? String.valueOf(run.get("status")) : "PENDING";
                         String mappedStatus = switch (rawStatus.toUpperCase()) {
                             case "SUCCESS" -> "DEPLOYED";
@@ -264,14 +265,16 @@ public class ProjectCommandController {
                         rel.put("projectId", id.toString());
                         rel.put("appName", appName);
                         rel.put("versionNumber", versionNum);
-                        rel.put("versionName", buildNumObj != null ? "Build #" + buildNumObj : "v" + versionNum);
+                        rel.put("versionName", rollbackTo != null ? "Back to build #" + rollbackTo
+                                : buildNumObj != null ? "Build #" + buildNumObj : "v" + versionNum);
+                        if (rollbackTo != null) rel.put("rollbackTo", rollbackTo);
                         rel.put("branch", runBranch);
                         if (framework != null) rel.put("framework", framework);
                         if (appPort != null) rel.put("appPort", appPort);
                         if (deployUrl != null) rel.put("url", deployUrl);
                         if (repoUrl != null) rel.put("repoUrl", repoUrl);
                         if (repoFullName != null) rel.put("repoFullName", repoFullName);
-                        rel.put("triggerType", "MANUAL");
+                        rel.put("triggerType", rollbackTo != null ? "ROLLBACK" : "MANUAL");
                         rel.put("status", mappedStatus);
                         if (buildNumObj != null) rel.put("buildNumber", buildNumObj);
                         if (queueItemObj != null) rel.put("queueItemId", String.valueOf(queueItemObj));

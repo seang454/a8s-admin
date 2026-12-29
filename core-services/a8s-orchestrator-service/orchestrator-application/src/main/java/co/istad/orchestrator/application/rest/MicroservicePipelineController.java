@@ -66,6 +66,10 @@ public class MicroservicePipelineController {
     // The default client of RestTemplate cannot send PATCH, which reports the end of a build to the project
     private final RestTemplate restTemplate = new RestTemplate(new org.springframework.http.client.JdkClientHttpRequestFactory());
 
+    private static final String MONOLITH_JOB = "monolith-deploy-pipeline";
+    /** What is recorded for the platform's own cluster. */
+    private static final UUID DEFAULT_CLUSTER = UUID.nameUUIDFromBytes("a8s-default-cluster".getBytes());
+
     public record MicroservicesDeployRequest(
             UUID projectId,
             UUID clusterId,
@@ -274,6 +278,96 @@ public class MicroservicePipelineController {
                                 resolvedTargetCluster
                         )
                 ));
+    }
+
+    /** @param pipelineId the earlier deployment to go back to */
+    public record MonolithRollbackRequest(
+            UUID projectId,
+            UUID pipelineId,
+            String userId,
+            String workspaceId,
+            String projectName
+    ) {}
+
+    /** Puts an earlier version online again. Its image still exists, so this takes seconds instead of a new build. */
+    @PostMapping("/api/v1/pipelines/monolithic/rollback")
+    public ResponseEntity<Map<String, Object>> rollbackMonolith(
+            @RequestBody MonolithRollbackRequest request,
+            Authentication authentication
+    ) {
+        List<DeploymentPipelineAggregate> runs = request.projectId() == null
+                ? List.of()
+                : pipelineRepositoryPort.findAllByProjectIdOrderByCreatedAtDesc(request.projectId());
+        DeploymentPipelineAggregate earlier = runs.stream()
+                .filter(run -> run.getId().equals(request.pipelineId()))
+                .findFirst().orElse(null);
+        if (earlier == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", "This version does not exist any more."));
+        }
+        Integer build = onlineBuild(earlier);
+        if (earlier.getStatus() != PipelineStatus.SUCCESS || build == null || !MONOLITH_JOB.equals(earlier.getJenkinsJobName())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("message", "Only a version that was deployed successfully can be put online again."));
+        }
+        // The app stays on the cluster where it is now, also when this version was once installed on another one
+        UUID clusterId = runs.getFirst().getClusterId();
+        String targetCluster = DEFAULT_CLUSTER.equals(clusterId) ? "" : "cluster-" + clusterId;
+        Optional<ResponseEntity<Map<String, Object>>> refusal =
+                refuse(request.workspaceId(), targetCluster, null, authentication);
+        if (refusal.isPresent()) {
+            return refusal.get();
+        }
+        if (runs.stream().filter(run -> run.getStatus() == PipelineStatus.SUCCESS).findFirst()
+                .map(run -> build.equals(onlineBuild(run))).orElse(false)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", "This version is already online."));
+        }
+        if (jenkinsPipelinePort == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", "Jenkins is not configured."));
+        }
+
+        JenkinsPipelinePort.JenkinsTriggerResult result;
+        try {
+            result = jenkinsPipelinePort.triggerMonolithRollback(new JenkinsPipelinePort.MonolithRollbackRequest(
+                    request.userId(), request.workspaceId(), request.projectName(), "main", targetCluster, build));
+        } catch (Exception ex) {
+            log.error("Could not start the rollback of project '{}': {}", request.projectName(), ex.getMessage());
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "The rollback could not be started. Please try again in a few minutes."));
+        }
+        if (!result.triggered()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", result.message()));
+        }
+
+        DeploymentPipelineAggregate rollback = triggerDeploymentPipelineUseCase.triggerPipeline(
+                new TriggerDeploymentPipelineUseCase.TriggerPipelineCommand(
+                        request.projectId(), clusterId, earlier.getPipelineName(), earlier.getGitCommitHash()));
+        rollback.setContainerImageTag(String.valueOf(build));
+        rollback.setJenkinsJobName(result.jobName());
+        rollback.setQueueItemId(result.queueItemId());
+        rollback.setStatus(PipelineStatus.RUNNING);
+        pipelineRepositoryPort.save(rollback);
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("triggered", true);
+        body.put("pipelineId", rollback.getId());
+        body.put("projectId", request.projectId());
+        body.put("rollbackTo", build);
+        body.put("jenkinsJobName", result.jobName());
+        body.put("queueItemId", result.queueItemId());
+        body.put("status", rollback.getStatus().name());
+        body.put("message", result.message());
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(body);
+    }
+
+    /** The build whose image a run put online: of a rollback this is an earlier build, because it makes no image itself. */
+    private static Integer onlineBuild(DeploymentPipelineAggregate run) {
+        Integer earlier = rollbackTo(run);
+        return earlier != null ? earlier : run.getBuildNumber();
+    }
+
+    private static Integer rollbackTo(DeploymentPipelineAggregate run) {
+        String tag = run.getContainerImageTag();
+        return tag != null && tag.matches("\\d{1,9}") ? Integer.valueOf(tag) : null;
     }
 
     /** This API is reachable through the gateway, so it cannot rely on the workspace service's own checks. */
@@ -539,6 +633,7 @@ public class MicroservicePipelineController {
             item.put("jenkinsJobName", run.getJenkinsJobName() != null ? run.getJenkinsJobName() : "deploy-microservices");
             item.put("queueItemId", run.getQueueItemId());
             item.put("buildNumber", run.getBuildNumber());
+            item.put("rollbackTo", rollbackTo(run));
             item.put("branch", run.getGitCommitHash());
             item.put("status", st.name());
             item.put("errorMessage", run.getErrorMessage());

@@ -69,6 +69,8 @@ class ProjectSettingsControllerTest {
 
     private volatile String runs = "[{\"status\":\"SUCCESS\",\"clusterId\":\"" + CLUSTER + "\"}]";
     private volatile JsonNode build;
+    private volatile JsonNode rollback;
+    private volatile int rollbackStatus = 202;
     private HttpServer orchestrator;
     private ProjectDeploySettingsService settings;
     private MonolithBuildStarter starter;
@@ -86,6 +88,15 @@ class ProjectSettingsControllerTest {
             boolean deploy = exchange.getRequestURI().getPath().endsWith("/monolithic/deploy");
             if (deploy) {
                 build = json.readTree(request);
+            }
+            if (exchange.getRequestURI().getPath().endsWith("/monolithic/rollback")) {
+                rollback = json.readTree(request);
+                byte[] answer = "{\"message\":\"from the orchestrator\",\"queueItemId\":8}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(rollbackStatus, answer.length);
+                exchange.getResponseBody().write(answer);
+                exchange.close();
+                return;
             }
             byte[] body = (deploy ? "{\"triggered\":true,\"queueItemId\":7}" : "{\"runs\":" + runs + "}").getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
@@ -219,6 +230,41 @@ class ProjectSettingsControllerTest {
         orchestrator.stop(0);
         assertEquals(503, page.redeploy(projectId, null, admin).getStatusCode().value());
         assertNull(build);
+    }
+
+    @Test
+    void rollbackSendsWhatTheProjectSaysAndNotWhatTheCallerSays() {
+        givenProject("DEPLOYED");
+        UUID release = UUID.randomUUID();
+
+        ResponseEntity<Map<String, Object>> response = page.rollback(projectId, release, null, admin);
+
+        assertEquals(202, response.getStatusCode().value());
+        assertEquals(8, response.getBody().get("queueItemId"));
+        assertEquals(release.toString(), rollback.get("pipelineId").asText());
+        assertEquals(projectId.toString(), rollback.get("projectId").asText());
+        assertEquals(ownerId.toString(), rollback.get("userId").asText());
+        assertEquals("ws-seang", rollback.get("workspaceId").asText());
+        assertEquals("shop", rollback.get("projectName").asText());
+        verify(updateStatus, never()).updateProjectStatus(any(), any(), any());
+    }
+
+    @Test
+    void aRefusedRollbackKeepsItsReason() {
+        rollbackStatus = 409;
+        ResponseEntity<Map<String, Object>> refused = page.rollback(projectId, UUID.randomUUID(), null, admin);
+        assertEquals(409, refused.getStatusCode().value());
+        assertEquals("from the orchestrator", refused.getBody().get("message"));
+        rollbackStatus = 500;
+        assertEquals(503, page.rollback(projectId, UUID.randomUUID(), null, admin).getStatusCode().value());
+    }
+
+    @Test
+    void noRollbackByStrangersOrDuringABuild() {
+        assertEquals(403, page.rollback(projectId, UUID.randomUUID(), null, stranger).getStatusCode().value());
+        runs = "[{\"status\":\"RUNNING\",\"clusterId\":\"" + CLUSTER + "\"}]";
+        assertEquals(409, page.rollback(projectId, UUID.randomUUID(), null, admin).getStatusCode().value());
+        assertNull(rollback);
     }
 
     @Test

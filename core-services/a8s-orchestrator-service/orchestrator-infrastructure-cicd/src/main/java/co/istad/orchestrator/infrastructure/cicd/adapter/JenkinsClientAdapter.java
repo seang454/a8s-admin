@@ -180,6 +180,17 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
 
     @Override
     public JenkinsTriggerResult triggerMonolithDelete(MonolithDeleteRequest request) {
+        return changeMonolith("delete", null, request);
+    }
+
+    @Override
+    public JenkinsTriggerResult triggerMonolithRollback(MonolithRollbackRequest request) {
+        return changeMonolith("rollback", String.valueOf(request.buildNumber()), new MonolithDeleteRequest(
+                request.userId(), request.workspaceId(), request.projectName(), request.gitopsBranch(), request.targetCluster()));
+    }
+
+    /** The operations that need no source code. */
+    private JenkinsTriggerResult changeMonolith(String operation, String imageTag, MonolithDeleteRequest request) {
         String jobName = "monolith-deploy-pipeline";
         if (!properties.isEnabled()) {
             return new JenkinsTriggerResult(false, jobName, null, null, "Jenkins integration is disabled.");
@@ -195,7 +206,10 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
         applyCsrfCrumbIfAvailable(baseUrl, headers);
 
         MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
-        form.add("OPERATION", "delete");
+        form.add("OPERATION", operation);
+        if (imageTag != null) {
+            form.add("IMAGE_TAG", imageTag);
+        }
         form.add("USER_ID", safe(request.userId()));
         form.add("WORKSPACE_ID", safe(request.workspaceId()));
         form.add("PROJECT_NAME", safe(request.projectName()));
@@ -204,7 +218,7 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
         form.add("ENABLE_GITOPS_UPDATE", "true");
 
         try {
-            log.info("Triggering Jenkins job '{}' to delete project '{}'", jobName, request.projectName());
+            log.info("Triggering Jenkins job '{}' to {} project '{}'", jobName, operation, request.projectName());
             ResponseEntity<String> response = restTemplate.exchange(
                     baseUrl + "/job/" + jobName + "/buildWithParameters",
                     HttpMethod.POST,
@@ -213,9 +227,9 @@ public class JenkinsClientAdapter implements JenkinsPipelinePort {
             );
             URI location = response.getHeaders().getLocation();
             String queueUrl = location != null ? location.toString() : null;
-            return new JenkinsTriggerResult(true, jobName, queueUrl, extractQueueItemId(queueUrl), "Jenkins cleanup queued.");
+            return new JenkinsTriggerResult(true, jobName, queueUrl, extractQueueItemId(queueUrl), "Jenkins " + ("delete".equals(operation) ? "cleanup" : operation) + " queued.");
         } catch (Exception ex) {
-            log.error("Failed to trigger Jenkins job '{}' to delete project '{}': {}", jobName, request.projectName(), ex.getMessage());
+            log.error("Failed to trigger Jenkins job '{}' to {} project '{}': {}", jobName, operation, request.projectName(), ex.getMessage());
             throw new IllegalStateException("Failed to trigger Jenkins job '" + jobName + "': " + ex.getMessage(), ex);
         }
     }

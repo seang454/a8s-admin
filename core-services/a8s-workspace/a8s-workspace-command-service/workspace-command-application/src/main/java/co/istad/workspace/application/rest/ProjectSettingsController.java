@@ -143,6 +143,59 @@ public class ProjectSettingsController {
         return buildStarter.start(project, workspace, settings, authHeader);
     }
 
+    /** @param releaseId the earlier deployment that goes online again, with the settings the app has now */
+    @PostMapping("/{id}/releases/{releaseId}/rollback")
+    @SuppressWarnings("unchecked")
+    public ResponseEntity<Map<String, Object>> rollback(
+            @PathVariable UUID id,
+            @PathVariable UUID releaseId,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
+    ) {
+        ProjectAggregate project = getProjectUseCase.getProjectById(id).orElse(null);
+        Optional<ResponseEntity<Map<String, Object>>> refusal = refuse(project, authentication);
+        if (refusal.isPresent()) {
+            return refusal.get();
+        }
+        WorkspaceAggregate workspace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId()).orElse(null);
+        if (workspace == null) {
+            return answer(HttpStatus.CONFLICT, "Workspace not found.");
+        }
+        try {
+            // A build that ends later would put its own version online again
+            if (findLastDeployment(id, authHeader).active()) {
+                return answer(HttpStatus.CONFLICT, "This project is already being deployed. Wait until that has finished.");
+            }
+            HttpHeaders headers = new HttpHeaders();
+            if (StringUtils.hasText(authHeader)) {
+                headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+            }
+            Map<String, Object> request = Map.of(
+                    "projectId", id,
+                    "pipelineId", releaseId,
+                    "userId", project.getUserUuid().toString(),
+                    "workspaceId", MonolithBuildStarter.namespaceOf(workspace),
+                    "projectName", project.getName());
+            ResponseEntity<Map> started = restTemplate.exchange(
+                    orchestratorServiceUrl.replaceAll("/+$", "") + "/api/v1/pipelines/monolithic/rollback",
+                    HttpMethod.POST, new HttpEntity<>(request, headers), Map.class);
+            return ResponseEntity.status(started.getStatusCode()).body(started.getBody());
+        } catch (org.springframework.web.client.HttpClientErrorException ex) {
+            Map<String, Object> reason = null;
+            try {
+                reason = ex.getResponseBodyAs(Map.class);
+            } catch (RuntimeException unreadable) {
+                log.debug("The refused rollback of project {} has no readable reason", id);
+            }
+            return reason != null && reason.get("message") != null
+                    ? ResponseEntity.status(ex.getStatusCode()).body(reason)
+                    : answer(HttpStatus.CONFLICT, "This version cannot be put online again.");
+        } catch (Exception ex) {
+            log.error("Could not start the rollback of project {}: {}", id, ex.getMessage());
+            return answer(HttpStatus.SERVICE_UNAVAILABLE, "The rollback could not be started. Please try again in a few minutes.");
+        }
+    }
+
     private LastDeployment findLastDeployment(UUID projectId, String authHeader) {
         HttpHeaders headers = new HttpHeaders();
         if (StringUtils.hasText(authHeader)) {
