@@ -98,8 +98,12 @@ class MonolithDeployFailureTest {
     }
 
     private ResponseEntity<Map<String, Object>> deploy() {
+        return deploy("https://github.com/x/shop");
+    }
+
+    private ResponseEntity<Map<String, Object>> deploy(String repoUrl) {
         return deploy.deployMonolith(new MonolithDeployController.DeployMonolithRequest(ownerId.toString(), workspaceId, "shop",
-                "https://github.com/x/shop", null, "main", null, null, 3000, UUID.randomUUID().toString(), null, null,
+                repoUrl, null, "main", null, null, 3000, UUID.randomUUID().toString(), null, null,
                 false, null, null, null, null), null, admin);
     }
 
@@ -133,6 +137,18 @@ class MonolithDeployFailureTest {
         }
         verify(createProject, never()).createProject(any());
         verify(repository, org.mockito.Mockito.times(2)).save(org.mockito.ArgumentMatchers.argThat(saved -> "main".equals(saved.getBranch())));
+    }
+
+    @Test
+    void jenkinsOnlyOpensRepositoriesOfAllowedSites() {
+        for (String repoUrl : List.of("http://10.0.0.5/x/shop", "https://10.0.0.5/x/shop", "http://github.com/x/shop", "https://github.com:8443/x/shop",
+                "https://github.com@evil.test/x/shop", "https://github.com.evil.test/x/shop", "file:///etc", "--upload-pack=touch", "git@github.com:x/shop.git")) {
+            assertEquals(400, deploy(repoUrl).getStatusCode().value(), repoUrl);
+        }
+        verify(createProject, never()).createProject(any());
+        for (String repoUrl : List.of("https://github.com/x/shop", "https://GitLab.com/x/y/shop.git")) {
+            assertEquals(202, deploy(repoUrl).getStatusCode().value(), repoUrl);
+        }
     }
 
     @Test

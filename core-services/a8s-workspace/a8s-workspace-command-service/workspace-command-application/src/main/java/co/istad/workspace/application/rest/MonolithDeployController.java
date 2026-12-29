@@ -60,6 +60,10 @@ public class MonolithDeployController {
             Boolean uploadDefectDojo
     ) {}
 
+    /** The sites Jenkins may download projects from. An own GitLab server is added here. */
+    @org.springframework.beans.factory.annotation.Value("${a8s.git.allowed-hosts:github.com,gitlab.com}")
+    private List<String> allowedGitHosts = List.of("github.com", "gitlab.com");
+
     @PostMapping("/deploy")
     public ResponseEntity<Map<String, Object>> deployMonolith(
             @RequestBody DeployMonolithRequest request,
@@ -71,6 +75,11 @@ public class MonolithDeployController {
         if (ownerUserUuid == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Authenticated user identity is required."));
+        }
+
+        if (StringUtils.hasText(request.repoUrl()) && !isAllowedRepository(request.repoUrl().trim())) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "message", "Only repositories on " + String.join(" and ", allowedGitHosts) + " can be deployed."));
         }
 
         String projectName = StringUtils.hasText(request.projectName())
@@ -145,6 +154,17 @@ public class MonolithDeployController {
             log.error("The settings of project {} could not be kept for later deployments", created.getId(), ex);
         }
         return buildStarter.start(created, workspace, settings, authHeader);
+    }
+
+    /** Anyone can send any address, and Jenkins would open it from inside the platform's own network. */
+    private boolean isAllowedRepository(String repoUrl) {
+        try {
+            java.net.URI uri = new java.net.URI(repoUrl);
+            return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null && uri.getPort() == -1
+                    && allowedGitHosts.stream().anyMatch(host -> host.trim().equalsIgnoreCase(uri.getHost()));
+        } catch (java.net.URISyntaxException ex) {
+            return false;
+        }
     }
 
     private static List<ProjectDeploySettings.EnvVar> readEnvVars(List<Map<String, Object>> envVars) {
