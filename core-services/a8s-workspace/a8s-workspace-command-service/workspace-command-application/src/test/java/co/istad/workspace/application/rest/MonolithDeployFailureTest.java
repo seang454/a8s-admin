@@ -109,7 +109,11 @@ class MonolithDeployFailureTest {
     }
 
     private ResponseEntity<Map<String, Object>> deploy(String repoUrl) {
-        return deploy.deployMonolith(new MonolithDeployController.DeployMonolithRequest(ownerId.toString(), workspaceId, "shop",
+        return deploy(repoUrl, "shop");
+    }
+
+    private ResponseEntity<Map<String, Object>> deploy(String repoUrl, String name) {
+        return deploy.deployMonolith(new MonolithDeployController.DeployMonolithRequest(ownerId.toString(), workspaceId, name,
                 repoUrl, null, "main", null, null, 3000, UUID.randomUUID().toString(), null, null,
                 false, null, null, null, null), null, admin);
     }
@@ -228,6 +232,19 @@ class MonolithDeployFailureTest {
         assertTrue(response.getBody().get("message").toString().contains("outside of the project"));
         verify(createProject, never()).createProject(any());
         assertEquals("", sent);
+    }
+
+    @Test
+    void newProjectsNeedANameForTheirAddress() {
+        for (String name : List.of("Python Flask", "Shop", "a-name-that-is-longer-than-thirty-two")) {
+            ResponseEntity<Map<String, Object>> response = deploy("https://github.com/x/shop", name);
+            assertEquals(400, response.getStatusCode().value());
+            assertTrue(response.getBody().get("message").toString().contains("1 to 32"));
+        }
+        verify(createProject, never()).createProject(any());
+        // An older project with such a name can still be deployed again
+        givenExisting("Python Flask", "https://github.com/x/shop", "FAILED");
+        assertEquals(202, deploy("https://github.com/x/shop", "Python Flask").getStatusCode().value());
     }
 
     @Test

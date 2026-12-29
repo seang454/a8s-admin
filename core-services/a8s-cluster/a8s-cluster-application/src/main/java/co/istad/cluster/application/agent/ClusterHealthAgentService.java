@@ -862,6 +862,35 @@ public class ClusterHealthAgentService {
         return new WorkloadStatusCount("Replica Sets", items.size(), healthy, pending, 0);
     }
 
+    /** Why a pod does not work, when Kubernetes knows it: "Running" is also said of an app that keeps crashing. */
+    static void putPodProblem(Map<String, Object> row, JsonNode status) {
+        for (JsonNode container : status.path("containerStatuses")) {
+            if (container.path("ready").asBoolean(false)) {
+                continue;
+            }
+            JsonNode ended = container.path("state").path("terminated");
+            if (ended.isMissingNode()) {
+                ended = container.path("lastState").path("terminated");
+            }
+            String waiting = container.path("state").path("waiting").path("reason").asText("");
+            // "Back-off" only says that it is tried again; that it ran out of memory is the reason
+            String reason = "OOMKilled".equals(ended.path("reason").asText("")) || waiting.isEmpty()
+                    ? ended.path("reason").asText("") : waiting;
+            if (!reason.isEmpty()) {
+                row.put("reason", reason);
+                if (!ended.isMissingNode()) {
+                    row.put("exitCode", ended.path("exitCode").asInt(0));
+                }
+                return;
+            }
+        }
+        for (JsonNode condition : status.path("conditions")) {
+            if ("PodScheduled".equals(condition.path("type").asText()) && "False".equals(condition.path("status").asText())) {
+                row.put("reason", condition.path("reason").asText(""));
+            }
+        }
+    }
+
     private Map<String, Object> normalizeResourceItem(String kind, JsonNode item, Map<String, double[]> podMetricsMap) {
         Map<String, Object> row = new java.util.LinkedHashMap<>();
         JsonNode metadata = item.path("metadata");
@@ -888,9 +917,12 @@ public class ClusterHealthAgentService {
             case "pods" -> {
                 String phase = status.path("phase").asText("Unknown");
                 int restarts = 0;
+                boolean ready = !status.path("containerStatuses").isEmpty() && metadata.path("deletionTimestamp").isMissingNode();
                 for (JsonNode cs : status.path("containerStatuses")) {
                     restarts += cs.path("restartCount").asInt(0);
+                    ready &= cs.path("ready").asBoolean(false);
                 }
+                putPodProblem(row, status);
                 List<String> containers = new ArrayList<>();
                 for (JsonNode c : spec.path("containers")) {
                     containers.add(c.path("name").asText(""));
@@ -899,6 +931,7 @@ public class ClusterHealthAgentService {
                 row.put("nodeName", spec.path("nodeName").asText("—"));
                 row.put("status", phase);
                 row.put("restarts", restarts);
+                row.put("ready", ready);
                 row.put("cpuUsageCores", usage[0]);
                 row.put("memoryUsageBytes", Math.round(usage[1]));
                 row.put("containers", containers);

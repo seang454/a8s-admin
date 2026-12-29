@@ -313,13 +313,6 @@ public class ProjectCommandController {
         }
     }
 
-    @GetMapping("/{id}/runtime-pods")
-    public ResponseEntity<List<Map<String, Object>>> getRuntimePods(@PathVariable UUID id) {
-        return ResponseEntity.ok(List.of(
-                Map.of("name", "pod-" + id.toString().substring(0, 8), "status", "Running", "ready", true)
-        ));
-    }
-
     @PatchMapping("/{id}/status")
     public ResponseEntity<Map<String, Object>> updateProjectStatus(
             @PathVariable UUID id,

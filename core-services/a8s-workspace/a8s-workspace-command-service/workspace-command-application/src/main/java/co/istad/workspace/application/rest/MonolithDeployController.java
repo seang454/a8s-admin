@@ -138,6 +138,9 @@ public class MonolithDeployController {
         if (!sameName.isEmpty() && retried == null) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", ProjectNames.TAKEN));
         }
+        if (retried == null && !ProjectNames.isValid(projectName)) {
+            return ResponseEntity.badRequest().body(Map.of("message", ProjectNames.INVALID));
+        }
 
         int maxProjects = planEntitlementGuard.getLimit(authentication, "maxProjects", 10);
         if (maxProjects > 0 && retried == null) {
