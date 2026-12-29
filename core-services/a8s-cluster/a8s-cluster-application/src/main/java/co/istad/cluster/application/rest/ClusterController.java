@@ -695,8 +695,13 @@ public class ClusterController {
         return ResponseEntity.noContent().build();
     }
 
+    /** @param bridge whether to go through the bridge: AUTO, ON or OFF; without it the saved choice stays */
     @PostMapping("/{id}/argocd-agent/connect")
-    public ResponseEntity<?> connectArgoCdAgent(@PathVariable UUID id, Authentication authentication) {
+    public ResponseEntity<?> connectArgoCdAgent(@PathVariable UUID id, @RequestParam(required = false) String bridge,
+                                                Authentication authentication) {
+        if (bridge != null && !java.util.Set.of("AUTO", "ON", "OFF").contains(bridge)) {
+            return ResponseEntity.badRequest().body(java.util.Map.of("message", "Choose AUTO, ON or OFF for the bridge."));
+        }
         if (clusterBootstrapPort == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(java.util.Map.of("message", "Cluster bootstrap adapter is not configured."));
@@ -705,6 +710,9 @@ public class ClusterController {
                 .map(cluster -> {
                     if (!canAccessCluster(cluster, authentication, true)) {
                         return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+                    }
+                    if (bridge != null) {
+                        cluster.setBridgeMode(bridge);
                     }
                     cluster.setArgocdAgentStatus("CONNECTING");
                     clusterRepositoryPort.save(cluster);
@@ -731,7 +739,7 @@ public class ClusterController {
                     ArgoCdAgentStatusInfo accepted = new ArgoCdAgentStatusInfo(
                             cluster.getId(), true, true, false, "CONNECTING",
                             null, "managed",
-                            "Connecting Argo CD Agent to Central Hub in background. Status will update to CONNECTED shortly."
+                            "Connecting to Argo CD. This can take a minute."
                     );
                     return ResponseEntity.ok((Object) accepted);
                 })

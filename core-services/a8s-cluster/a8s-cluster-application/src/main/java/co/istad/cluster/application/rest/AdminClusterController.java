@@ -596,14 +596,21 @@ public class AdminClusterController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
+    /** @param bridge whether to go through the bridge: AUTO, ON or OFF; without it the saved choice stays */
     @PostMapping("/{id}/argocd-agent/connect")
-    public ResponseEntity<?> connectArgoCdAgent(@PathVariable UUID id) {
+    public ResponseEntity<?> connectArgoCdAgent(@PathVariable UUID id, @RequestParam(required = false) String bridge) {
+        if (bridge != null && !java.util.Set.of("AUTO", "ON", "OFF").contains(bridge)) {
+            return ResponseEntity.badRequest().body(java.util.Map.of("message", "Choose AUTO, ON or OFF for the bridge."));
+        }
         if (clusterBootstrapPort == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("message", "Cluster bootstrap adapter is not configured."));
         }
         return getClusterUseCase.getClusterById(id)
                 .map(cluster -> {
+                    if (bridge != null) {
+                        cluster.setBridgeMode(bridge);
+                    }
                     cluster.setArgocdAgentStatus("CONNECTING");
                     clusterRepositoryPort.save(cluster);
                     agentSessionRegistry.appendLog(cluster.getId(), "Connecting Argo CD Agent to Central Hub in background...");
@@ -629,7 +636,7 @@ public class AdminClusterController {
                     ArgoCdAgentStatusInfo accepted = new ArgoCdAgentStatusInfo(
                             cluster.getId(), true, true, false, "CONNECTING",
                             null, "managed",
-                            "Connecting Argo CD Agent to Central Hub in background. Status will update to CONNECTED shortly."
+                            "Connecting to Argo CD. This can take a minute."
                     );
                     return ResponseEntity.ok((Object) accepted);
                 })

@@ -109,6 +109,13 @@ a8s:
     username: ${HARBOR_PULL_USERNAME:}
     password: ${HARBOR_PULL_PASSWORD:}
     secret-name: ${HARBOR_PULL_SECRET_NAME:registry-secret}
+  # The way through Cloudflare for clusters that cannot reach Argo CD and Harbor directly. The tunnel itself runs
+  # beside central Argo CD; without these two names A8S never uses it.
+  bridge:
+    argocd-host: ${A8S_BRIDGE_ARGOCD_HOST:argocd-bridge.seang.shop}
+    harbor-host: ${A8S_BRIDGE_HARBOR_HOST:harbor-bridge.seang.shop}
+    image: ${A8S_BRIDGE_IMAGE:cloudflare/cloudflared:2026.12.2}
+    helper-image: ${A8S_BRIDGE_HELPER_IMAGE:busybox:1.37}
   dns:
     service-url: ${A8S_DNS_SERVICE_URL:http://localhost:20268}
     platform-domain: ${A8S_PLATFORM_DOMAIN:seang.shop}

@@ -45,6 +45,9 @@ public class ClusterJpaEntity {
     @Column(name = "storage_provider", length = 50)
     private String storageProvider;
 
+    @Column(name = "bridge_mode", length = 8)
+    private String bridgeMode;
+
     @Column(name = "spoke_metrics_mode", length = 32)
     private String spokeMetricsMode;
 

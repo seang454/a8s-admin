@@ -64,6 +64,8 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
     private static final long REQUIRED_CPU_MILLIS = 2000;
     private static final long REQUIRED_MEM_MIB = 4096;
+    private static final int AGENT_HEALTH_PORT = 8001;
+    private static final String AGENT_RESTARTED_AT = "a8s.istad.co/restarted-at";
 
     private final PlatformTelemetryProperties telemetryProperties;
     private final AgentProxyPort agentProxyPort;
@@ -77,14 +79,26 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
     @org.springframework.beans.factory.annotation.Value("${a8s.registry.url:${HARBOR_REGISTRY_URL:harbor-production.seang.shop}}")
     private String registryUrl;
 
-    @org.springframework.beans.factory.annotation.Value("${a8s.registry.username:${HARBOR_USERNAME:}}")
+    @org.springframework.beans.factory.annotation.Value("${a8s.registry.username:${HARBOR_PULL_USERNAME:}}")
     private String registryUsername;
 
-    @org.springframework.beans.factory.annotation.Value("${a8s.registry.password:${HARBOR_PASSWORD:}}")
+    @org.springframework.beans.factory.annotation.Value("${a8s.registry.password:${HARBOR_PULL_PASSWORD:}}")
     private String registryPassword;
 
     @org.springframework.beans.factory.annotation.Value("${a8s.registry.secret-name:${HARBOR_PULL_SECRET_NAME:registry-secret}}")
     private String registrySecretName;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.bridge.argocd-host:}")
+    private String bridgeArgoCdHost;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.bridge.harbor-host:}")
+    private String bridgeHarborHost;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.bridge.image:cloudflare/cloudflared:2026.12.2}")
+    private String bridgeImage;
+
+    @org.springframework.beans.factory.annotation.Value("${a8s.bridge.helper-image:busybox:1.37}")
+    private String bridgeHelperImage;
 
     @org.springframework.beans.factory.annotation.Value("${argocd.gitops-repo-token:${GITOPS_GITHUB_TOKEN:}}")
     private String gitopsRepoTokenFallback;
@@ -3576,6 +3590,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                 client.secrets().inNamespace("argocd").resource(credsSecret).forceConflicts().serverSideApply();
             }
 
+            // The direct way, or the bridge when this cluster cannot reach Argo CD or Harbor
+            ClusterBridge bridge = clusterBridge(principalHost, principalPort);
+            String bridgeIp = bridge.isNeeded(client, ClusterBridge.choice(cluster.getBridgeMode())) ? bridge.install(client) : null;
+
             // 4. argocd-agent Deployment (spoke dialing outbound to central principal)
             List<String> args = new ArrayList<>();
             args.add("agent");
@@ -3591,6 +3609,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             if (argoCdProperties.isAgentInsecureTls()) {
                 args.add("--insecure-tls");
             }
+            args.add("--healthz-port=" + AGENT_HEALTH_PORT);
             args.add("--log-level=info");
 
             Map<String, String> labels = Map.of(
@@ -3602,7 +3621,12 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .withName("argocd-agent")
                     .withImage(argoCdProperties.getAgentImage())
                     .withArgs(args)
-                    .addNewEnv().withName("ARGOCD_AGENT_CLUSTER_NAME").withValue(agentIdentity).endEnv();
+                    .addNewEnv().withName("ARGOCD_AGENT_CLUSTER_NAME").withValue(agentIdentity).endEnv()
+                    // The agent answers this only while it is connected to the principal, so "ready" means connected.
+                    .withNewReadinessProbe()
+                    .withNewHttpGet().withPath("/healthz").withNewPort(AGENT_HEALTH_PORT).endHttpGet()
+                    .withPeriodSeconds(5).withTimeoutSeconds(3).withFailureThreshold(3)
+                    .endReadinessProbe();
 
             var podSpecBuilder = new PodSpecBuilder()
                     .withServiceAccountName("argocd-agent-agent");
@@ -3620,6 +3644,9 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             }
 
             podSpecBuilder.withContainers(containerBuilder.build());
+            if (bridgeIp != null) {
+                podSpecBuilder.addNewHostAlias().withIp(bridgeIp).withHostnames(principalHost).endHostAlias();
+            }
 
             Deployment agentDep = new DeploymentBuilder()
                     .withNewMetadata()
@@ -3630,10 +3657,13 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .withNewSpec()
                     .withReplicas(1)
                     .withNewSelector().withMatchLabels(labels).endSelector()
+                    // Never two agents at once: the principal knows this cluster by one identity
+                    .withNewStrategy().withType("RollingUpdate").withNewRollingUpdate()
+                    .withNewMaxSurge(0).withNewMaxUnavailable(1).endRollingUpdate().endStrategy()
                     .withNewTemplate()
                     .withNewMetadata()
                     .withLabels(labels)
-                    .addToAnnotations("a8s.istad.co/restarted-at", java.time.Instant.now().toString())
+                    .addToAnnotations(AGENT_RESTARTED_AT, java.time.Instant.now().toString())
                     .endMetadata()
                     .withSpec(podSpecBuilder.build())
                     .endTemplate()
@@ -3669,12 +3699,17 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .build();
             client.network().v1().networkPolicies().inNamespace("argocd").resource(agentRedisNetPol).forceConflicts().serverSideApply();
 
-            log.info("Deployed argocd-agent (id={}, auth={}, mode={}) in namespace 'argocd' on cluster '{}' targeting principal {}:{}",
-                    agentIdentity, authMethod, agentMode, cluster.getName(), principalHost, principalPort);
+            if (bridgeIp == null) {
+                bridge.remove(client);
+            }
 
-            // Wait briefly (up to ~15s) for the argocd-agent pod to become ready so 1 click returns CONNECTED
+            log.info("Deployed argocd-agent (id={}, auth={}, mode={}) in namespace 'argocd' on cluster '{}' targeting principal {}:{} {}",
+                    agentIdentity, authMethod, agentMode, cluster.getName(), principalHost, principalPort,
+                    bridgeIp != null ? "through the bridge" : "directly");
+
+            // Wait until the agent has really reached the principal, or has had enough time to
             ArgoCdAgentStatusInfo statusInfo = getArgoCdAgentStatus(cluster);
-            for (int i = 0; i < 8 && !"CONNECTED".equals(statusInfo.status()); i++) {
+            for (int i = 0; i < 50 && "CONNECTING".equals(statusInfo.status()); i++) {
                 try {
                     Thread.sleep(2000);
                 } catch (InterruptedException ie) {
@@ -3708,20 +3743,23 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                         principalAddr, agentMode,
                         argocdInstalled
                                 ? "Argo CD is installed. Ready to connect to Central Argo CD Hub."
-                                : "Argo CD is not installed yet."
+                                : "Argo CD is not installed yet.",
+                        null, ClusterBridge.choice(cluster.getBridgeMode())
                 );
             }
-            int ready = dep.getStatus() != null && dep.getStatus().getReadyReplicas() != null
-                    ? dep.getStatus().getReadyReplicas()
-                    : 0;
-            boolean agentReady = ready > 0;
-            String status = agentReady ? "CONNECTED" : "CONNECTING";
-            String msg = agentReady
-                    ? "argocd-agent is running and connected to " + principalAddr
-                    : "argocd-agent deployed; waiting for pod readiness to connect to " + principalAddr;
+            boolean connected = isAgentConnected(client, dep);
+            boolean bridged = !dep.getSpec().getTemplate().getSpec().getHostAliases().isEmpty();
+            String status = connected ? "CONNECTED" : agentJustStarted(dep) ? "CONNECTING" : "FAILED";
+            String msg = switch (status) {
+                case "CONNECTED" -> bridged ? "Connected to Argo CD through the bridge." : "Connected to Argo CD directly.";
+                case "CONNECTING" -> "Connecting to Argo CD...";
+                default -> bridged
+                        ? "Not connected. The bridge is installed, but Argo CD does not answer through it. Check that this cluster can open websites on port 443."
+                        : "Not connected. This cluster cannot reach Argo CD directly. Choose Automatic or Always on to use the bridge.";
+            };
             return new ArgoCdAgentStatusInfo(
-                    cluster.getId(), argocdInstalled, true, agentReady, status,
-                    principalAddr, agentMode, msg
+                    cluster.getId(), argocdInstalled, true, connected, status,
+                    principalAddr, agentMode, msg, bridged ? "BRIDGE" : "DIRECT", ClusterBridge.choice(cluster.getBridgeMode())
             );
         } catch (Exception ex) {
             log.warn("Failed checking argocd-agent status on cluster '{}': {}", cluster.getName(), ex.getMessage());
@@ -3730,6 +3768,44 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     principalAddr, agentMode,
                     "Unable to inspect cluster: " + ex.getMessage()
             );
+        }
+    }
+
+    private ClusterBridge clusterBridge(String principalHost, String principalPort) {
+        String harbor = registryUrl != null && !registryUrl.isBlank()
+                ? registryUrl.trim().replaceFirst("^https?://", "").replaceAll("[/:].*$", "")
+                : "harbor-production.seang.shop";
+        return new ClusterBridge(
+                new ClusterBridge.Addresses(principalHost, Integer.parseInt(principalPort), harbor, bridgeArgoCdHost, bridgeHarborHost),
+                bridgeImage, bridgeHelperImage, java.time.Duration.ofSeconds(90), java.time.Duration.ofSeconds(2));
+    }
+
+    /** Running is not connected: the pod also runs while a firewall keeps it from Argo CD. */
+    private boolean isAgentConnected(KubernetesClient client, Deployment dep) {
+        var status = dep.getStatus();
+        if (status == null || status.getReadyReplicas() == null || status.getReadyReplicas() < 1) return false;
+        Long generation = dep.getMetadata().getGeneration();
+        if (generation != null && !generation.equals(status.getObservedGeneration())) return false; // still about the old pod
+        if (dep.getSpec().getTemplate().getSpec().getContainers().get(0).getReadinessProbe() != null) return true;
+        // Installed by an older A8S, without the check. Ask the agent itself.
+        return client.pods().inNamespace("argocd").withLabel("app.kubernetes.io/name", "argocd-agent").list().getItems().stream()
+                .anyMatch(pod -> {
+                    try {
+                        return client.raw("/api/v1/namespaces/argocd/pods/" + pod.getMetadata().getName() + ":" + AGENT_HEALTH_PORT
+                                + "/proxy/healthz") != null;
+                    } catch (Exception ex) {
+                        return false;
+                    }
+                });
+    }
+
+    private static boolean agentJustStarted(Deployment dep) {
+        var annotations = dep.getSpec().getTemplate().getMetadata().getAnnotations();
+        String startedAt = annotations != null ? annotations.get(AGENT_RESTARTED_AT) : null;
+        try {
+            return startedAt != null && java.time.Instant.parse(startedAt).isAfter(java.time.Instant.now().minusSeconds(90));
+        } catch (java.time.format.DateTimeParseException ex) {
+            return false;
         }
     }
 

@@ -59,6 +59,8 @@ public class ClusterAggregate extends AggregateRoot<UUID> {
     private String planTierTag;
     private String agentToken;
     private String argocdAgentStatus;
+    /** Whether this cluster reaches Argo CD and Harbor through the bridge: AUTO (also when null), ON or OFF. */
+    private String bridgeMode;
     private Instant argocdAgentConnectedAt;
     private Instant createdAt;
 
