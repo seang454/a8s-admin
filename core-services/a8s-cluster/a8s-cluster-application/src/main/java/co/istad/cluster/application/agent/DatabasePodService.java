@@ -1,0 +1,171 @@
+package co.istad.cluster.application.agent;
+
+import co.istad.cluster.service.port.output.AgentProxyPort;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.UUID;
+
+/** Looks after the database pods of one namespace on a connected cluster. It never touches a pod that is no database. */
+@Service
+@RequiredArgsConstructor
+public class DatabasePodService {
+
+    /** What the charts and the database operators put on their pods, and nobody else. */
+    private static final Set<String> CHARTS = Set.of("a8s-postgresql", "a8s-mysql", "a8s-mongodb", "a8s-redis",
+            "a8s-cassandra", "a8s-sqlserver", "a8s-oracle");
+    private static final Set<String> OPERATORS = Set.of("percona-xtradb-cluster-operator", "percona-server-mongodb-operator");
+    private static final Set<String> OPERATOR_LABELS =
+            Set.of("cnpg.io/cluster", "cassandra.datastax.com/cluster", "redis_setup_type");
+    private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(25);
+
+    private final AgentSessionRegistry agents;
+    private final PodCommandRunner commands;
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    /** Empty when the namespace has no such pod or it is no database. */
+    public boolean isDatabase(UUID clusterId, String namespace, String pod) {
+        JsonNode found = get(clusterId, "/api/v1/namespaces/" + namespace + "/pods/" + pod);
+        return found != null && isDatabase(found);
+    }
+
+    private static boolean isDatabase(JsonNode pod) {
+        JsonNode labels = pod.path("metadata").path("labels");
+        return CHARTS.contains(labels.path("app.kubernetes.io/name").asText())
+                || OPERATORS.contains(labels.path("app.kubernetes.io/managed-by").asText())
+                || OPERATOR_LABELS.stream().anyMatch(labels::has);
+    }
+
+    public PodCommandRunner.Result run(UUID clusterId, String namespace, String pod, String container, String script) {
+        return commands.run(clusterId, namespace, pod, container, script, COMMAND_TIMEOUT);
+    }
+
+    /** Kubernetes starts a new pod with the same disk. */
+    public boolean restart(UUID clusterId, String namespace, String pod) {
+        int status = agents.sendApiRequest(
+                clusterId, "DELETE", "/api/v1/namespaces/" + namespace + "/pods/" + pod, null, "application/json").statusCode();
+        return status >= 200 && status < 300;
+    }
+
+    /**
+     * Size and use of the databases in a namespace. A use is null when the cluster does not measure it, so that nobody
+     * mistakes "unknown" for "nothing".
+     */
+    public Map<String, Object> usage(UUID clusterId, String namespace) {
+        String base = "/api/v1/namespaces/" + namespace;
+        JsonNode list = get(clusterId, base + "/pods");
+        if (list == null) {
+            return Map.of("reachable", false, "pods", List.of());
+        }
+        Map<String, double[]> used = new HashMap<>();
+        JsonNode metrics = get(clusterId, "/apis/metrics.k8s.io/v1beta1/namespaces/" + namespace + "/pods");
+        if (metrics != null) {
+            for (JsonNode item : metrics.path("items")) {
+                double cpu = 0;
+                long memory = 0;
+                for (JsonNode container : item.path("containers")) {
+                    cpu += ClusterHealthAgentService.parseCpuCores(container.path("usage").path("cpu").asText("0"));
+                    memory += ClusterHealthAgentService.parseMemoryBytes(container.path("usage").path("memory").asText("0"));
+                }
+                used.put(item.path("metadata").path("name").asText(), new double[]{cpu, memory});
+            }
+        }
+
+        List<JsonNode> databases = new ArrayList<>();
+        Set<String> nodes = new TreeSet<>();
+        for (JsonNode pod : list.path("items")) {
+            if (isDatabase(pod)) {
+                databases.add(pod);
+                String node = pod.path("spec").path("nodeName").asText();
+                if (!node.isEmpty()) {
+                    nodes.add(node);
+                }
+            }
+        }
+        Map<String, long[]> disks = new HashMap<>();
+        for (String node : nodes) {
+            JsonNode stats = get(clusterId, "/api/v1/nodes/" + node + "/proxy/stats/summary");
+            if (stats != null) {
+                readDisks(stats, namespace, disks);
+            }
+        }
+        return Map.of("reachable", true, "pods", databases.stream().map(pod -> describe(pod, used, disks)).toList());
+    }
+
+    /** The largest disk of each pod is the one with the data. */
+    private static void readDisks(JsonNode stats, String namespace, Map<String, long[]> disks) {
+        for (JsonNode pod : stats.path("pods")) {
+            if (!namespace.equals(pod.path("podRef").path("namespace").asText())) {
+                continue;
+            }
+            for (JsonNode volume : pod.path("volume")) {
+                long size = volume.path("capacityBytes").asLong();
+                if (volume.has("pvcRef") && size > 0) {
+                    disks.merge(pod.path("podRef").path("name").asText(),
+                            new long[]{volume.path("usedBytes").asLong(), size}, (a, b) -> a[1] >= b[1] ? a : b);
+                }
+            }
+        }
+    }
+
+    private Map<String, Object> describe(JsonNode pod, Map<String, double[]> used, Map<String, long[]> disks) {
+        String name = pod.path("metadata").path("name").asText();
+        JsonNode status = pod.path("status");
+        boolean ready = !status.path("containerStatuses").isEmpty() && pod.path("metadata").path("deletionTimestamp").isMissingNode();
+        int restarts = 0;
+        for (JsonNode container : status.path("containerStatuses")) {
+            restarts += container.path("restartCount").asInt();
+            ready &= container.path("ready").asBoolean();
+        }
+        double cpu = 0;
+        long memory = 0;
+        for (JsonNode container : pod.path("spec").path("containers")) {
+            JsonNode limits = container.path("resources").path("limits");
+            cpu += ClusterHealthAgentService.parseCpuCores(limits.path("cpu").asText("0"));
+            memory += ClusterHealthAgentService.parseMemoryBytes(limits.path("memory").asText("0"));
+        }
+        double[] use = used.get(name);
+        long[] disk = disks.get(name);
+
+        Map<String, Object> shown = new LinkedHashMap<>();
+        shown.put("name", name);
+        shown.put("labels", objectMapper.convertValue(pod.path("metadata").path("labels"), Map.class));
+        shown.put("creationTimestamp", pod.path("metadata").path("creationTimestamp").asText());
+        shown.put("status", status.path("phase").asText("Unknown"));
+        shown.put("ready", ready);
+        shown.put("restarts", restarts);
+        shown.put("cpuUsed", use == null ? null : use[0]);
+        shown.put("cpuLimit", cpu == 0 ? null : cpu);
+        shown.put("memoryUsed", use == null ? null : (long) use[1]);
+        shown.put("memoryLimit", memory == 0 ? null : memory);
+        shown.put("diskUsed", disk == null ? null : disk[0]);
+        shown.put("diskSize", disk == null ? null : disk[1]);
+        return shown;
+    }
+
+    private JsonNode get(UUID clusterId, String path) {
+        if (!agents.isConnected(clusterId)) {
+            return null;
+        }
+        AgentProxyPort.K8sApiResponse response = agents.sendApiRequest(clusterId, "GET", path, null, "application/json");
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            return null;
+        }
+        try {
+            return objectMapper.readTree(response.body());
+        } catch (IOException ex) {
+            return null;
+        }
+    }
+}

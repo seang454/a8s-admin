@@ -16,6 +16,9 @@ public interface GitOpsRepositoryPort {
      */
     String commitChanges(String repoUrl, Map<String, String> changes, String commitMessage);
 
+    /** The content of a file in the repository's default revision. */
+    String readFile(String repoUrl, String path);
+
     /** Paths of every file in the repository's default revision. */
     List<String> listFiles(String repoUrl);
 

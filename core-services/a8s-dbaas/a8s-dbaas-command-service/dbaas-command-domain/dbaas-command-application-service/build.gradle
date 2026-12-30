@@ -2,4 +2,5 @@ dependencies {
     api project(':core-services:a8s-dbaas:a8s-dbaas-command-service:dbaas-command-domain:dbaas-command-domain-core')
     api project(':core-services:a8s-dbaas:a8s-dbaas-api')
     api 'org.springframework:spring-tx'
+    implementation 'org.yaml:snakeyaml'
 }

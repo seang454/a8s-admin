@@ -1,0 +1,128 @@
+package co.istad.cluster.application.rest;
+
+import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.cluster.application.agent.AgentSessionRegistry;
+import co.istad.cluster.application.agent.DatabasePodService;
+import co.istad.cluster.application.agent.PodCommandRunner;
+import co.istad.cluster.domain.aggregate.ClusterAggregate;
+import co.istad.cluster.service.port.input.GetClusterUseCase;
+import co.istad.cluster.service.port.output.AgentProxyPort;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.authority.AuthorityUtils;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+/** Whoever gets a command into a pod can read everything in it. */
+class DatabasePodAccessTest {
+
+    private static final String DATABASE = """
+            {"metadata":{"name":"shop-0","labels":{"app.kubernetes.io/name":"a8s-mysql"}},
+             "spec":{"nodeName":"n1","containers":[{"resources":{"limits":{"cpu":"500m","memory":"1Gi"}}},{"resources":{}}]},
+             "status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":2}]}}""";
+    private static final String APP = "{\"metadata\":{\"name\":\"web-0\",\"labels\":{\"app.kubernetes.io/name\":\"web\"}}}";
+
+    private final GetClusterUseCase clusters = mock(GetClusterUseCase.class);
+    private final WorkspaceOwnershipGuard workspaces = mock(WorkspaceOwnershipGuard.class);
+    private final AgentSessionRegistry agent = mock(AgentSessionRegistry.class);
+    private final PodCommandRunner commands = mock(PodCommandRunner.class);
+    private final DatabasePodController controller =
+            new DatabasePodController(clusters, workspaces, new DatabasePodService(agent, commands));
+    private final UUID annasId = UUID.randomUUID();
+    private final Authentication anna = caller(annasId);
+    private final Authentication ben = caller(UUID.randomUUID());
+    private final UUID shared = cluster("MANAGED", null);
+    private final UUID annas = cluster("BYOC", annasId);
+
+    private static Authentication caller(UUID id) {
+        return new JwtAuthenticationToken(Jwt.withTokenValue("token-of-" + id).header("alg", "none").subject(id.toString()).build(),
+                AuthorityUtils.createAuthorityList("ROLE_USER"));
+    }
+
+    private UUID cluster(String ownership, UUID owner) {
+        ClusterAggregate cluster = new ClusterAggregate();
+        cluster.setId(UUID.randomUUID());
+        cluster.setOwnershipType(ownership);
+        cluster.setWorkspaceId(owner);
+        when(clusters.getClusterById(cluster.getId())).thenReturn(Optional.of(cluster));
+        return cluster.getId();
+    }
+
+    @BeforeEach
+    void setUp() {
+        when(workspaces.canAccessNamespace("ws-anna", anna)).thenReturn(true);
+        when(agent.isConnected(any())).thenReturn(true);
+        answer("", new AgentProxyPort.K8sApiResponse(404, ""));
+        answer("/api/v1/namespaces/ws-anna/pods/shop-0", new AgentProxyPort.K8sApiResponse(200, DATABASE));
+        answer("/api/v1/namespaces/ws-anna/pods/web-0", new AgentProxyPort.K8sApiResponse(200, APP));
+        answer("/api/v1/namespaces/ws-anna/pods", new AgentProxyPort.K8sApiResponse(200, "{\"items\":[" + DATABASE + "," + APP + "]}"));
+        when(commands.run(any(), any(), any(), any(), any(), any())).thenReturn(new PodCommandRunner.Result(0, "ok", null));
+    }
+
+    private void answer(String path, AgentProxyPort.K8sApiResponse response) {
+        when(agent.sendApiRequest(any(), any(), path.isEmpty() ? any() : eq(path), any(), any())).thenReturn(response);
+    }
+
+    private HttpStatus run(UUID cluster, String pod, Authentication caller) {
+        return HttpStatus.valueOf(controller.run(
+                new DatabasePodController.CommandRequest(cluster, "ws-anna", pod, "mysql", "echo"), caller).getStatusCode().value());
+    }
+
+    @Test
+    void onlyTheOwnerOfTheNamespaceGetsIn() {
+        assertThat(run(shared, "shop-0", ben)).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(run(annas, "shop-0", ben)).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(controller.getUsage(shared, "ws-anna", ben).getBody()).containsEntry("reachable", false);
+        assertThat(controller.restart(new DatabasePodController.PodRequest(shared, "ws-anna", "shop-0"), ben).getStatusCode())
+                .isEqualTo(HttpStatus.FORBIDDEN);
+        verifyNoInteractions(commands, agent);
+
+        assertThat(run(shared, "shop-0", anna)).isEqualTo(HttpStatus.OK);
+        assertThat(run(annas, "shop-0", anna)).isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    void touchesNoPodThatIsNoDatabase() {
+        assertThat(run(shared, "web-0", anna)).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(run(shared, "missing-0", anna)).isEqualTo(HttpStatus.NOT_FOUND);
+        controller.restart(new DatabasePodController.PodRequest(shared, "ws-anna", "web-0"), anna);
+        verify(agent, never()).sendApiRequest(any(), eq("DELETE"), any(), any(), any());
+        verifyNoInteractions(commands);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void measuresOnlyDatabasesAndDoesNotInventNumbers() {
+        List<Map<String, Object>> pods = (List<Map<String, Object>>) controller.getUsage(shared, "ws-anna", anna).getBody().get("pods");
+        assertThat(pods).hasSize(1);
+        assertThat(pods.getFirst()).containsEntry("name", "shop-0").containsEntry("ready", true).containsEntry("restarts", 2)
+                .containsEntry("cpuLimit", 0.5).containsEntry("memoryLimit", 1073741824L)
+                .containsEntry("cpuUsed", null).containsEntry("diskUsed", null);
+
+        answer("/apis/metrics.k8s.io/v1beta1/namespaces/ws-anna/pods", new AgentProxyPort.K8sApiResponse(200,
+                "{\"items\":[{\"metadata\":{\"name\":\"shop-0\"},\"containers\":[{\"usage\":{\"cpu\":\"100m\",\"memory\":\"256Mi\"}}]}]}"));
+        answer("/api/v1/nodes/n1/proxy/stats/summary", new AgentProxyPort.K8sApiResponse(200, """
+                {"pods":[{"podRef":{"name":"shop-0","namespace":"ws-other"},"volume":[{"pvcRef":{"name":"x"},"usedBytes":9,"capacityBytes":99}]},
+                         {"podRef":{"name":"shop-0","namespace":"ws-anna"},"volume":[{"usedBytes":1,"capacityBytes":500},
+                          {"pvcRef":{"name":"data-shop-0"},"usedBytes":30,"capacityBytes":100}]}]}"""));
+        pods = (List<Map<String, Object>>) controller.getUsage(shared, "ws-anna", anna).getBody().get("pods");
+        assertThat(pods.getFirst()).containsEntry("cpuUsed", 0.1).containsEntry("memoryUsed", 268435456L)
+                .containsEntry("diskUsed", 30L).containsEntry("diskSize", 100L);
+    }
+}

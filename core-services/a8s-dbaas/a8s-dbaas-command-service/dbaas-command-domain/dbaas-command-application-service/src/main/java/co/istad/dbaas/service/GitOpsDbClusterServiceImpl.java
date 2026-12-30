@@ -272,6 +272,8 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             record.put("username", username);
             record.put("serviceHost", releaseName + "." + normalizedNamespace + ".svc");
             record.put("servicePort", defaultPortForEngine(engine));
+            record.put("version", version);
+            record.put("profile", asString(databaseMap.get("profile")));
             record.put("externalAccess", externalHost != null);
             record.put("externalHost", externalHost);
             record.put("externalPort", externalPort);
@@ -338,15 +340,19 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         if (!username.matches("[A-Za-z0-9_.-]+")) {
             throw new IllegalArgumentException("Use only letters, numbers, dots, hyphens and underscores in the username.");
         }
+        requirePublicPassword(username, password);
+        if (label.length() > 63) {
+            throw new IllegalArgumentException("This name is too long for an internet address. Use a shorter name.");
+        }
+        return label + "." + domain;
+    }
+
+    static void requirePublicPassword(String username, String password) {
         if (password.length() < 12 || !password.matches("(?s)(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9]).*")
                 || password.toLowerCase(Locale.ROOT).contains(username.toLowerCase(Locale.ROOT))) {
             throw new IllegalArgumentException(
                     "A database on the internet needs a password with at least 12 characters, upper and lower case letters and a number, without the username in it.");
         }
-        if (label.length() > 63) {
-            throw new IllegalArgumentException("This name is too long for an internet address. Use a shorter name.");
-        }
-        return label + "." + domain;
     }
 
     @Override
@@ -505,7 +511,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         return fromSecrets != null ? fromSecrets : rawString(databaseMap.get("password"));
     }
 
-    private String resolvePassword(String engine, String requested) {
+    static String resolvePassword(String engine, String requested) {
         if (requested == null) {
             return DatabaseValuesRenderer.randomPassword();
         }
@@ -516,7 +522,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
     }
 
     /** What SQL Server and Oracle refuse would only show up as a database that never becomes ready. */
-    private static void requireValidLogin(String engine, String databaseName, String username, String password) {
+    static void requireValidLogin(String engine, String databaseName, String username, String password) {
         if (!engine.equals("SQLSERVER") && !engine.equals("ORACLE")) {
             return;
         }

@@ -417,6 +417,7 @@ class GitOpsDbClusterServiceImplTest {
             });
             return "abcdef1234";
         }
+        @Override public String readFile(String repo, String path) { return files.get(repo + "|" + path); }
         @Override public List<String> listFiles(String repo) {
             return files.keySet().stream().filter(key -> key.startsWith(repo + "|")).map(key -> key.substring(repo.length() + 1)).toList();
         }

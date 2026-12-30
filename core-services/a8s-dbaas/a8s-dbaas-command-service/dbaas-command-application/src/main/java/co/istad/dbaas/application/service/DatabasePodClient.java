@@ -1,0 +1,99 @@
+package co.istad.dbaas.application.service;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.UriComponentsBuilder;
+
+import java.net.URI;
+import java.util.List;
+import java.util.Map;
+
+/** Works on the pods of a database through the cluster service, which holds the connection to every cluster. */
+@Service
+@Slf4j
+public class DatabasePodClient {
+
+    private static final int MAX_REASON = 300;
+
+    private final RestTemplate restTemplate;
+
+    @Value("${cluster.service-url:http://localhost:20260}")
+    private String clusterServiceUrl = "http://localhost:20260";
+
+    public DatabasePodClient() {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(3_000);
+        factory.setReadTimeout(30_000); // the cluster service gives a command 25 seconds
+        restTemplate = new RestTemplate(factory);
+    }
+
+    /** Size and use of every database pod of a namespace; null when the cluster could not be asked. */
+    @SuppressWarnings("unchecked")
+    public List<Map<String, Object>> usage(String targetClusterName, String namespace, String authHeader) {
+        try {
+            URI uri = UriComponentsBuilder.fromUriString(url("/usage"))
+                    .queryParam("clusterId", "{clusterId}").queryParam("namespace", "{namespace}")
+                    .encode().buildAndExpand(idOf(targetClusterName), namespace).toUri();
+            Map<String, Object> body = restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<>(headers(authHeader)), Map.class).getBody();
+            return body != null && Boolean.TRUE.equals(body.get("reachable")) && body.get("pods") instanceof List<?> pods
+                    ? (List<Map<String, Object>>) pods : null;
+        } catch (RuntimeException ex) {
+            log.warn("Could not ask the cluster for the use of {}: {}", namespace, ex.getMessage());
+            return null;
+        }
+    }
+
+    /** @throws DatabaseCommandException when the script did not succeed */
+    public void run(String targetClusterName, String namespace, String pod, String container, String script, String authHeader) {
+        Map<?, ?> result = post("/run", Map.of("clusterId", idOf(targetClusterName), "namespace", namespace, "pod", pod,
+                "container", container, "script", script), authHeader);
+        if (result == null) {
+            throw new DatabaseCommandException("The cluster gave no answer.");
+        }
+        if (result.get("error") instanceof String error) {
+            throw new DatabaseCommandException(error);
+        }
+        if (!(result.get("exitCode") instanceof Number exitCode) || exitCode.intValue() != 0) {
+            String output = String.valueOf(result.get("output")).strip();
+            throw new DatabaseCommandException("The database refused the change: "
+                    + (output.length() > MAX_REASON ? output.substring(0, MAX_REASON) + "…" : output));
+        }
+    }
+
+    public void restart(String targetClusterName, String namespace, String pod, String authHeader) {
+        post("/restart", Map.of("clusterId", idOf(targetClusterName), "namespace", namespace, "pod", pod), authHeader);
+    }
+
+    private Map<?, ?> post(String path, Map<String, Object> body, String authHeader) {
+        try {
+            return restTemplate.postForObject(url(path), new HttpEntity<>(body, headers(authHeader)), Map.class);
+        } catch (RuntimeException ex) {
+            // never the body: it may hold a password
+            log.warn("The cluster service could not {} pod {}/{}: {}", path, body.get("namespace"), body.get("pod"), ex.getMessage());
+            throw new DatabaseCommandException("The cluster cannot be reached right now. Please try again.");
+        }
+    }
+
+    private String url(String path) {
+        return clusterServiceUrl.replaceAll("/+$", "") + "/api/v1/clusters/database-pods" + path;
+    }
+
+    private static String idOf(String targetClusterName) {
+        return targetClusterName.replaceFirst("^cluster-", "");
+    }
+
+    private static HttpHeaders headers(String authHeader) {
+        HttpHeaders headers = new HttpHeaders();
+        if (StringUtils.hasText(authHeader)) {
+            headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+        }
+        return headers;
+    }
+}

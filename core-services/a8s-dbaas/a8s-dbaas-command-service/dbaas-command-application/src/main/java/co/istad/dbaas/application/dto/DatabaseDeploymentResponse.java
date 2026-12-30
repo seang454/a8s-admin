@@ -33,7 +33,13 @@ public record DatabaseDeploymentResponse(
         List<String> publicHostnames,
         Integer publicPort,
         Boolean publicReady,
-        String createdAt
+        String createdAt,
+        String profile,
+        boolean networkPolicyEnabled,
+        String alias,
+        String operatorNote,
+        boolean maintenanceMode,
+        boolean protectFromDelete
 ) {
     /** @param details what was saved when it was deployed; empty when nothing was */
     public static DatabaseDeploymentResponse from(
@@ -45,7 +51,7 @@ public record DatabaseDeploymentResponse(
                 aggregate.getWorkspaceId(),
                 aggregate.getName(),
                 aggregate.getEngine() != null ? aggregate.getEngine().name() : null,
-                aggregate.getEngineVersion(),
+                details.get("version") == null ? aggregate.getEngineVersion() : text(details, "version"),
                 aggregate.getTopology() != null ? aggregate.getTopology().name() : null,
                 runtime.state().name(),
                 aggregate.getStorageSize(),
@@ -61,7 +67,13 @@ public record DatabaseDeploymentResponse(
                 publicHost == null ? List.of() : List.of(publicHost),
                 number(details, "externalPort"),
                 publicReady,
-                text(details, "createdAt")
+                text(details, "createdAt"),
+                text(details, "profile"),
+                Boolean.TRUE.equals(details.get("networkPolicyEnabled")),
+                text(details, "alias"),
+                text(details, "operatorNote"),
+                Boolean.TRUE.equals(details.get("maintenanceMode")),
+                Boolean.TRUE.equals(details.get("protectFromDelete"))
         );
     }
 

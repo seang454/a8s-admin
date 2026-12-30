@@ -108,6 +108,12 @@ public class AgentSessionRegistry implements ClusterAgentPort, AgentProxyPort {
 
     public boolean openExec(UUID clusterId, String sessionId, String namespace, String pod, String container,
                             List<String> command, ExecListener listener) {
+        return openExec(clusterId, sessionId, namespace, pod, container, command, true, listener);
+    }
+
+    /** @param terminal for people; a program gets its output unchanged without one */
+    public boolean openExec(UUID clusterId, String sessionId, String namespace, String pod, String container,
+                            List<String> command, boolean terminal, ExecListener listener) {
         if (!supportsExec(clusterId)) return false;
         execSessions.put(sessionId, new ExecSessionRef(clusterId, listener));
         boolean sent = sendGrpcMessage(clusterId, ServerMessage.newBuilder()
@@ -117,7 +123,7 @@ public class AgentSessionRegistry implements ClusterAgentPort, AgentProxyPort {
                         .setPod(pod)
                         .setContainer(container == null ? "" : container)
                         .addAllCommand(command == null ? List.of() : command)
-                        .setTty(true)
+                        .setTty(terminal)
                         .build())
                 .build());
         if (!sent) execSessions.remove(sessionId);

@@ -91,13 +91,38 @@ public class DatabaseRuntimeService {
         if (namespacePods == null) {
             return UNREACHABLE;
         }
-        Map<String, Object> pod = namespacePods.stream()
+        Map<String, Object> pod = findPod(database, namespacePods);
+        return pod == null ? readMissing(database, now) : readPod(pod, now);
+    }
+
+    /** The newest pod of a single database, or null. */
+    public Map<String, Object> findPod(Map<String, Object> database, List<Map<String, Object>> namespacePods) {
+        return namespacePods.stream()
                 .filter(candidate -> candidate.get("labels") instanceof Map<?, ?> labels
                         && Objects.equals(labels.get("app.kubernetes.io/instance"), database.get("releaseName"))
                         && Objects.equals(labels.get("app.kubernetes.io/name"), database.get("chartName")))
                 .max(Comparator.comparing(candidate -> text(candidate.get("creationTimestamp"))))
                 .orElse(null);
-        return pod == null ? readMissing(database, now) : readPod(pod, now);
+    }
+
+    /** The servers of a database cluster, newest first, and what its operator started to set them up. */
+    private static List<Map<String, Object>> clusterPods(Map<String, Object> cluster, List<Map<String, Object>> namespacePods) {
+        String prefix = cluster.get("releaseName") + "-" + text(cluster.get("engine")).toLowerCase(Locale.ROOT) + "-";
+        return namespacePods.stream()
+                .filter(pod -> text(pod.get("name")).startsWith(prefix) && !"Succeeded".equals(pod.get("status")))
+                .sorted(Comparator.comparing((Map<String, Object> pod) -> text(pod.get("creationTimestamp"))).reversed())
+                .toList();
+    }
+
+    /** Setup and backup jobs are no servers. */
+    private static boolean isServer(Map<String, Object> pod) {
+        return !(pod.get("labels") instanceof Map<?, ?> labels
+                && (labels.containsKey("job-name") || labels.containsKey("batch.kubernetes.io/job-name")));
+    }
+
+    public List<Map<String, Object>> findServers(Map<String, Object> cluster, List<Map<String, Object>> namespacePods) {
+        return clusterPods(cluster, namespacePods).stream().filter(DatabaseRuntimeService::isServer)
+                .sorted(Comparator.comparing(pod -> text(pod.get("name")))).toList();
     }
 
     /** The servers of a database cluster. Its operator names them after the release and the engine. */
@@ -106,16 +131,9 @@ public class DatabaseRuntimeService {
         if (namespacePods == null) {
             return new ClusterRuntime(UNREACHABLE, 0, wanted);
         }
-        String prefix = cluster.get("releaseName") + "-" + text(cluster.get("engine")).toLowerCase(Locale.ROOT) + "-";
-        List<Map<String, Object>> pods = namespacePods.stream()
-                .filter(pod -> text(pod.get("name")).startsWith(prefix) && !"Succeeded".equals(pod.get("status")))
-                .sorted(Comparator.comparing((Map<String, Object> pod) -> text(pod.get("creationTimestamp"))).reversed())
-                .toList();
-        // Setup and backup jobs are no servers, but can explain why there are none.
-        List<Map<String, Object>> servers = pods.stream()
-                .filter(pod -> !(pod.get("labels") instanceof Map<?, ?> labels
-                        && (labels.containsKey("job-name") || labels.containsKey("batch.kubernetes.io/job-name"))))
-                .toList();
+        // A setup job is no server, but can explain why there are none.
+        List<Map<String, Object>> pods = clusterPods(cluster, namespacePods);
+        List<Map<String, Object>> servers = pods.stream().filter(DatabaseRuntimeService::isServer).toList();
         int ready = (int) servers.stream().filter(pod -> Boolean.TRUE.equals(pod.get("ready"))).count();
         int total = Math.max(wanted, servers.size());
 

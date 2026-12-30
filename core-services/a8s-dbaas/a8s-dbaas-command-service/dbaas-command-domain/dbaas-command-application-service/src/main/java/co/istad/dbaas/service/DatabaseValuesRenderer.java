@@ -1,5 +1,9 @@
 package co.istad.dbaas.service;
 
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -42,7 +46,7 @@ final class DatabaseValuesRenderer {
             };
         }
 
-        private Map<String, Object> toValues() {
+        Map<String, Object> toValues() {
             return map(
                     "requests", map("cpu", cpuRequest, "memory", memoryRequest),
                     "limits", map("cpu", cpuLimit, "memory", memoryLimit));
@@ -105,7 +109,16 @@ final class DatabaseValuesRenderer {
         if (db.externalHost() != null) {
             values.put("externalAccess", map("enabled", true, "host", db.externalHost(), "port", db.externalPort()));
         }
-        return toYaml("Managed by A8S (gitops-db-single)", values);
+        return render(true, values);
+    }
+
+    /** Reads a file that {@link #render} wrote, so that one setting can be changed and the others stay. */
+    static Map<String, Object> parse(String yaml) {
+        return new Yaml(new SafeConstructor(new LoaderOptions())).load(yaml);
+    }
+
+    static String render(boolean single, Map<String, Object> values) {
+        return toYaml(single ? "Managed by A8S (gitops-db-single)" : "Managed by A8S (db-cluster-gitops)", values);
     }
 
     static String renderCluster(Cluster db) {
@@ -170,7 +183,7 @@ final class DatabaseValuesRenderer {
         // The chart's own default is one fixed public hostname for every cluster.
         engine.put("externalAccess", map("enabled", false, "publicHostnames", List.of()));
 
-        return toYaml("Managed by A8S (db-cluster-gitops)", map(
+        return render(false, map(
                 "ingress", map("className", "traefik"),
                 "traefikTcpGateway", map("enabled", false),
                 "publicAccess", map(
@@ -212,12 +225,17 @@ final class DatabaseValuesRenderer {
                                         "CreateNamespace=true", "PrunePropagationPolicy=foreground", "PruneLast=true")))));
     }
 
+    /** With upper and lower case letters and a number, as a database on the internet needs. */
     static String randomPassword() {
-        StringBuilder password = new StringBuilder(24);
-        for (int i = 0; i < 24; i++) {
-            password.append(PASSWORD_CHARS.charAt(RANDOM.nextInt(PASSWORD_CHARS.length())));
+        while (true) {
+            StringBuilder password = new StringBuilder(24);
+            for (int i = 0; i < 24; i++) {
+                password.append(PASSWORD_CHARS.charAt(RANDOM.nextInt(PASSWORD_CHARS.length())));
+            }
+            if (password.toString().matches("(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9]).*")) {
+                return password.toString();
+            }
         }
-        return password.toString();
     }
 
     private static Map<String, Object> map(Object... pairs) {

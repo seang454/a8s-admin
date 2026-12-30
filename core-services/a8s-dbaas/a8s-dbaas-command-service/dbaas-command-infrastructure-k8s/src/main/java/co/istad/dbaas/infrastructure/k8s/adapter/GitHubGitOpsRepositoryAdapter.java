@@ -18,6 +18,8 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,6 +28,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Infrastructure Adapter implementing GitOpsRepositoryPort via the GitHub Git Data API, which,
@@ -73,6 +76,14 @@ public class GitHubGitOpsRepositoryAdapter implements GitOpsRepositoryPort {
                 expectOk(update);
             }
         }
+    }
+
+    @Override
+    public String readFile(String repoUrl, String path) {
+        String encodedPath = Arrays.stream(path.split("/")).map(GitHubGitOpsRepositoryAdapter::encode).collect(Collectors.joining("/"));
+        JsonNode file = expectOk(send("GET", gitApiUrl(repoUrl).replaceAll("/git$", "/contents/") + encodedPath
+                + "?ref=" + encode(getDefaultRevision()), null));
+        return new String(Base64.getMimeDecoder().decode(file.path("content").asText()), StandardCharsets.UTF_8);
     }
 
     @Override
