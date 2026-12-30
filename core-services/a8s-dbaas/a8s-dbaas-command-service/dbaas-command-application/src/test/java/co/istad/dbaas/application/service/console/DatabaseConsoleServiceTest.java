@@ -168,6 +168,16 @@ class DatabaseConsoleServiceTest {
     }
 
     @Test
+    void hidesThatRedisWentOnToAnotherServer() {
+        String moved = "-> Redirected to slot [15419] located at 10.42.0.17:6379\n";
+        Map<String, Object> leader = server("shop-redis-leader-0", true, "");
+        assertEquals("1", console.query(clusterCaller("REDIS", moved + "1", leader), "HSET a b c").message());
+        assertEquals(2, console.query(clusterCaller("REDIS", moved + "[\"x\",\"y\"]", leader), "LRANGE a 0 9").rows().size());
+        assertEquals("ERR wrong", assertThrows(DatabaseCommandException.class,
+                () -> console.query(clusterCaller("REDIS", moved + "error:\"ERR wrong\"", leader), "X a")).getMessage());
+    }
+
+    @Test
     void needsAServerOfTheClusterThatRuns() {
         assertThrows(DatabaseCommandException.class, () -> console.namespaces(
                 clusterCaller("POSTGRESQL", "", server("shop-postgresql-1", true, "replica"))));

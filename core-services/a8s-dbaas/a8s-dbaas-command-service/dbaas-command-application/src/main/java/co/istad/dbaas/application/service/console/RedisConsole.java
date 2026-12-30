@@ -133,7 +133,9 @@ final class RedisConsole implements ConsoleEngine {
     }
 
     @Override
-    public Answer readAnswer(String output) {
+    public Answer readAnswer(String said) {
+        // In a cluster the client first tells which server it goes on to.
+        String output = said.replaceFirst("\\A(-> Redirected to slot \\[\\d+] located at \\S+\\R?)+", "");
         if (output.startsWith("error:")) {
             throw new DatabaseCommandException(read(output.substring("error:".length())).asText());
         }
