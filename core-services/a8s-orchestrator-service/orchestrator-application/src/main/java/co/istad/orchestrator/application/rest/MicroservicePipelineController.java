@@ -2,6 +2,7 @@ package co.istad.orchestrator.application.rest;
 
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.orchestrator.application.service.ProjectCleanupMonitor;
+import co.istad.orchestrator.application.service.ProjectRemovalService;
 import co.istad.orchestrator.domain.aggregate.DeploymentPipelineAggregate;
 import co.istad.orchestrator.domain.enums.PipelineStatus;
 import co.istad.orchestrator.service.port.input.TriggerDeploymentPipelineUseCase;
@@ -47,6 +48,7 @@ public class MicroservicePipelineController {
     private final TriggerDeploymentPipelineUseCase triggerDeploymentPipelineUseCase;
     private final DeploymentPipelineRepositoryPort pipelineRepositoryPort;
     private final ProjectCleanupMonitor projectCleanupMonitor;
+    private final ProjectRemovalService projectRemovals;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
 
     @Autowired(required = false)
@@ -120,6 +122,7 @@ public class MicroservicePipelineController {
                     "message", "Only repositories on " + String.join(" and ", allowedGitHosts) + " can be deployed."));
         }
 
+        projectRemovals.deployed(request.workspaceId(), request.userId(), request.projectName());
         UUID resolvedProjectId = request.projectId() != null ? request.projectId() : UUID.randomUUID();
         UUID resolvedClusterId = request.clusterId();
         if (resolvedClusterId == null) {
@@ -239,7 +242,8 @@ public class MicroservicePipelineController {
                 ? request.servicesJson()
                 : "[{\"name\":\"teardown\"}]";
 
-        return startCleanup(request.projectId(), request.userId(), request.projectName(), resolvedTargetCluster,
+        projectRemovals.removeMicroservices(request.projectId(), request.workspaceId(), request.projectName(), resolvedTargetCluster);
+        ResponseEntity<Map<String, Object>> cleanup = startCleanup(request.projectId(), request.userId(), request.projectName(), resolvedTargetCluster,
                 () -> jenkinsPipelinePort.triggerMicroservicesBuild(
                         new JenkinsPipelinePort.MicroservicesBuildRequest(
                                 request.userId(),
@@ -255,6 +259,10 @@ public class MicroservicePipelineController {
                                 true
                         )
                 ));
+        if (!isTriggered(cleanup)) {
+            projectRemovals.forget(request.projectId());
+        }
+        return cleanup;
     }
 
     @PostMapping("/api/v1/pipelines/monolithic/destroy")
@@ -269,7 +277,11 @@ public class MicroservicePipelineController {
         }
 
         String resolvedTargetCluster = resolveDeployedCluster(request.targetCluster(), request.clusterId(), request.projectId());
-        return startCleanup(request.projectId(), request.userId(), request.projectName(), resolvedTargetCluster,
+        // At once, because Jenkins may be busy for a long time. It still runs: for the images, and for an app that
+        // could not be removed here or that a running build brings back.
+        boolean outOfGit = projectRemovals.removeMonolith(
+                request.projectId(), request.userId(), request.workspaceId(), request.projectName(), resolvedTargetCluster);
+        ResponseEntity<Map<String, Object>> cleanup = startCleanup(request.projectId(), request.userId(), request.projectName(), resolvedTargetCluster,
                 () -> jenkinsPipelinePort.triggerMonolithDelete(
                         new JenkinsPipelinePort.MonolithDeleteRequest(
                                 request.userId(),
@@ -279,6 +291,29 @@ public class MicroservicePipelineController {
                                 resolvedTargetCluster
                         )
                 ));
+        if (isTriggered(cleanup)) {
+            return cleanup;
+        }
+        if (!outOfGit) {
+            projectRemovals.forget(request.projectId());
+            return cleanup;
+        }
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
+                "triggered", true,
+                "message", "The app is being removed. Its old images stay, because Jenkins could not be asked to delete them."));
+    }
+
+    private static boolean isTriggered(ResponseEntity<Map<String, Object>> cleanup) {
+        return cleanup.getBody() != null && Boolean.TRUE.equals(cleanup.getBody().get("triggered"));
+    }
+
+    /** The deleted projects whose app is not gone yet. */
+    @GetMapping("/api/v1/pipelines/removals")
+    public List<ProjectRemovalService.View> getRemovals(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
+    ) {
+        return projectRemovals.list(authentication, authHeader);
     }
 
     /** @param pipelineId the earlier deployment to go back to */
@@ -458,7 +493,8 @@ public class MicroservicePipelineController {
         }
         if (result.triggered()) {
             projectCleanupMonitor.watch(jenkinsPipelinePort, result,
-                    new ProjectCleanupMonitor.CleanupTarget(projectId, ownerId, projectName));
+                    new ProjectCleanupMonitor.CleanupTarget(projectId, ownerId, projectName),
+                    problem -> projectRemovals.cleanupEnded(projectId, problem));
         }
 
         Map<String, Object> body = new LinkedHashMap<>();

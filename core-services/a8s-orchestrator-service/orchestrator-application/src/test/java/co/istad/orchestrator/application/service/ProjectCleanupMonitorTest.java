@@ -6,8 +6,12 @@ import co.istad.orchestrator.service.port.output.PipelineEventPublisherPort;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.contains;
@@ -22,13 +26,14 @@ class ProjectCleanupMonitorTest {
     private final PipelineEventPublisherPort publisher = mock(PipelineEventPublisherPort.class);
     private final JenkinsPipelinePort jenkins = mock(JenkinsPipelinePort.class);
     private final UUID projectId = UUID.randomUUID();
+    private final List<String> ends = new ArrayList<>();
 
     private void follow(Duration maxWatch, JenkinsLogChunk first, JenkinsLogChunk... next) throws InterruptedException {
         when(jenkins.fetchProgressiveLogs(any(), any(), any(), anyLong())).thenReturn(first, next);
         new ProjectCleanupMonitor(publisher, Duration.ofMillis(5), maxWatch)
                 .watch(jenkins,
                         new JenkinsPipelinePort.JenkinsTriggerResult(true, "deploy-microservices", null, 7, "queued"),
-                        new ProjectCleanupMonitor.CleanupTarget(projectId, "owner", "shop"))
+                        new ProjectCleanupMonitor.CleanupTarget(projectId, "owner", "shop"), ends::add)
                 .join(5_000);
     }
 
@@ -44,6 +49,7 @@ class ProjectCleanupMonitorTest {
 
         verify(publisher).publishProjectCleanupFailed(projectId, "owner", "shop",
                 "deploy-microservices #14 ended with FAILURE: Service 'teardown' missing 'repoUrl'");
+        assertEquals(List.of("deploy-microservices #14 ended with FAILURE: Service 'teardown' missing 'repoUrl'"), ends);
     }
 
     @Test
@@ -51,6 +57,7 @@ class ProjectCleanupMonitorTest {
         follow(Duration.ofSeconds(5), queued(), new JenkinsLogChunk(14, "Finished: SUCCESS\n", 18, false, false, "SUCCESS"));
 
         verifyNoInteractions(publisher);
+        assertEquals(Collections.singletonList(null), ends);
     }
 
     @Test

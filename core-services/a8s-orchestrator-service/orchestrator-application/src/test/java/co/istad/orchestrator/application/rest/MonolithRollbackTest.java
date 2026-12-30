@@ -3,6 +3,7 @@ package co.istad.orchestrator.application.rest;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.orchestrator.application.rest.MicroservicePipelineController.MonolithRollbackRequest;
 import co.istad.orchestrator.application.service.ProjectCleanupMonitor;
+import co.istad.orchestrator.application.service.ProjectRemovalService;
 import co.istad.orchestrator.domain.aggregate.DeploymentPipelineAggregate;
 import co.istad.orchestrator.domain.enums.PipelineStatus;
 import co.istad.orchestrator.service.port.input.TriggerDeploymentPipelineUseCase;
@@ -38,7 +39,7 @@ class MonolithRollbackTest {
     private final JenkinsPipelinePort jenkins = mock(JenkinsPipelinePort.class);
     private final WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
     private final MicroservicePipelineController controller =
-            new MicroservicePipelineController(pipelines, repository, mock(ProjectCleanupMonitor.class), guard);
+            new MicroservicePipelineController(pipelines, repository, mock(ProjectCleanupMonitor.class), mock(ProjectRemovalService.class), guard);
 
     @BeforeEach
     void setUp() {

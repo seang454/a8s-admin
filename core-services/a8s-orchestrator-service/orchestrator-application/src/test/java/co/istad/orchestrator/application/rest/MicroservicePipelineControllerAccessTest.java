@@ -4,6 +4,7 @@ import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.orchestrator.application.rest.MicroservicePipelineController.MicroservicesDeployRequest;
 import co.istad.orchestrator.application.rest.MicroservicePipelineController.MonolithDeployRequest;
 import co.istad.orchestrator.application.service.ProjectCleanupMonitor;
+import co.istad.orchestrator.application.service.ProjectRemovalService;
 import co.istad.orchestrator.service.port.input.TriggerDeploymentPipelineUseCase;
 import co.istad.orchestrator.service.port.output.DeploymentPipelineRepositoryPort;
 import co.istad.orchestrator.service.port.output.JenkinsPipelinePort;
@@ -31,8 +32,9 @@ class MicroservicePipelineControllerAccessTest {
     private final TriggerDeploymentPipelineUseCase pipelines = mock(TriggerDeploymentPipelineUseCase.class);
     private final JenkinsPipelinePort jenkins = mock(JenkinsPipelinePort.class);
     private final WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
+    private final ProjectRemovalService removals = mock(ProjectRemovalService.class);
     private final MicroservicePipelineController controller = new MicroservicePipelineController(
-            pipelines, mock(DeploymentPipelineRepositoryPort.class), mock(ProjectCleanupMonitor.class), guard);
+            pipelines, mock(DeploymentPipelineRepositoryPort.class), mock(ProjectCleanupMonitor.class), removals, guard);
 
     private final MonolithDeployRequest monolith = new MonolithDeployRequest(UUID.randomUUID(), clusterId, "victim",
             "ws-theirs", "shop", "repo", "main", ".", 3000, null, null, null, "[]", null, null, null);
@@ -56,7 +58,7 @@ class MicroservicePipelineControllerAccessTest {
             assertEquals(403, response.getStatusCode().value());
             assertEquals("No access.", response.getBody().get("message"));
         }
-        verifyNoInteractions(jenkins, pipelines);
+        verifyNoInteractions(jenkins, pipelines, removals);
     }
 
     @Test
@@ -67,6 +69,21 @@ class MicroservicePipelineControllerAccessTest {
                 new JenkinsPipelinePort.JenkinsTriggerResult(true, "monolith-deploy-pipeline", null, 1, "queued"));
 
         assertEquals(202, controller.destroyMonolith(monolith, user).getStatusCode().value());
+    }
+
+    @Test
+    void removesTheAppEvenWhenJenkinsIsDown() {
+        when(guard.canAccessProject(monolith.projectId(), user)).thenReturn(true);
+        when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
+        when(jenkins.triggerMonolithDelete(any())).thenThrow(new IllegalStateException("down"));
+        when(removals.removeMonolith(monolith.projectId(), "victim", "ws-theirs", "shop", "cluster-" + clusterId)).thenReturn(true, false);
+
+        assertEquals(true, controller.destroyMonolith(monolith, user).getBody().get("triggered"));
+        verify(removals, never()).forget(any());
+
+        // then nothing was removed, and the project must stay
+        assertEquals(502, controller.destroyMonolith(monolith, user).getStatusCode().value());
+        verify(removals).forget(monolith.projectId());
     }
 
     @Test

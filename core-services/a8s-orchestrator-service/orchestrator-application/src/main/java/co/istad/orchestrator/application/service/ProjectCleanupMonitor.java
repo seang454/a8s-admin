@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /**
  * Follows the Jenkins build that removes a deleted project and tells the owner when it fails.
@@ -43,14 +44,16 @@ public class ProjectCleanupMonitor {
 
     public record CleanupTarget(UUID projectId, String ownerId, String projectName) {}
 
-    public Thread watch(JenkinsPipelinePort jenkins, JenkinsPipelinePort.JenkinsTriggerResult build, CleanupTarget target) {
-        return Thread.ofVirtual().name("project-cleanup-" + target.projectId()).start(() -> follow(jenkins, build, target));
+    /** @param onEnd gets null when the build worked, otherwise what went wrong */
+    public Thread watch(JenkinsPipelinePort jenkins, JenkinsPipelinePort.JenkinsTriggerResult build, CleanupTarget target,
+                        Consumer<String> onEnd) {
+        return Thread.ofVirtual().name("project-cleanup-" + target.projectId()).start(() -> onEnd.accept(follow(jenkins, build, target)));
     }
 
-    private void follow(JenkinsPipelinePort jenkins, JenkinsPipelinePort.JenkinsTriggerResult build, CleanupTarget target) {
+    private String follow(JenkinsPipelinePort jenkins, JenkinsPipelinePort.JenkinsTriggerResult build, CleanupTarget target) {
         if (build.queueItemId() == null) {
             log.warn("Cannot follow cleanup of project '{}': Jenkins returned no queue item", target.projectName());
-            return;
+            return "Jenkins did not say whether it worked.";
         }
         long deadline = System.nanoTime() + maxWatch.toNanos();
         Integer buildNumber = null;
@@ -71,37 +74,38 @@ public class ProjectCleanupMonitor {
                 boolean finished = !chunk.moreData() && !chunk.queued()
                         && chunk.result() != null && !UNREADABLE_RESULTS.contains(chunk.result());
                 if (finished) {
-                    report(chunk.result(), buildNumber, tail, build, target);
-                    return;
+                    return report(chunk.result(), buildNumber, tail, build, target);
                 }
                 Thread.sleep(pollInterval);
             }
-            publishFailure(target, "Jenkins did not report a result in time. Check the "
+            return publishFailure(target, "Jenkins did not report a result in time. Check the "
                     + build.jobName() + " job" + buildLabel(buildNumber) + ".");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
+            return "A8S stopped before Jenkins was done.";
         } catch (Exception ex) {
             log.error("Stopped following cleanup of project '{}': {}", target.projectName(), ex.getMessage());
-            publishFailure(target, "Its result could not be read from Jenkins.");
+            return publishFailure(target, "Its result could not be read from Jenkins.");
         }
     }
 
-    private void report(String result, Integer buildNumber, String tail,
+    private String report(String result, Integer buildNumber, String tail,
                         JenkinsPipelinePort.JenkinsTriggerResult build, CleanupTarget target) {
         if ("SUCCESS".equalsIgnoreCase(result)) {
             log.info("Cleanup of project '{}' finished in {}{}", target.projectName(), build.jobName(), buildLabel(buildNumber));
-            return;
+            return null;
         }
-        publishFailure(target, build.jobName() + buildLabel(buildNumber) + " ended with " + result + lastError(tail));
+        return publishFailure(target, build.jobName() + buildLabel(buildNumber) + " ended with " + result + lastError(tail));
     }
 
-    private void publishFailure(CleanupTarget target, String reason) {
+    private String publishFailure(CleanupTarget target, String reason) {
         log.error("Cleanup of deleted project '{}' ({}) failed: {}", target.projectName(), target.projectId(), reason);
         try {
             eventPublisher.publishProjectCleanupFailed(target.projectId(), target.ownerId(), target.projectName(), reason);
         } catch (Exception ex) {
             log.error("Could not publish the cleanup failure of project '{}': {}", target.projectName(), ex.getMessage());
         }
+        return reason;
     }
 
     private static String buildLabel(Integer buildNumber) {

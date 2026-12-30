@@ -5,6 +5,7 @@ import co.istad.orchestrator.domain.aggregate.DeploymentPipelineAggregate;
 import co.istad.orchestrator.service.port.input.TriggerDeploymentPipelineUseCase;
 import co.istad.orchestrator.service.port.output.DeploymentPipelineRepositoryPort;
 import co.istad.orchestrator.application.service.ProjectCleanupMonitor;
+import co.istad.orchestrator.application.service.ProjectRemovalService;
 import co.istad.orchestrator.service.port.output.JenkinsPipelinePort;
 import co.istad.orchestrator.service.port.output.JenkinsPipelinePort.JenkinsLogChunk;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,7 +44,7 @@ class JenkinsLogStreamTest {
     private final WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
     private final Authentication user = new TestingAuthenticationToken("user", "n/a");
     private final MicroservicePipelineController controller = new MicroservicePipelineController(
-            mock(TriggerDeploymentPipelineUseCase.class), runs, mock(ProjectCleanupMonitor.class), guard);
+            mock(TriggerDeploymentPipelineUseCase.class), runs, mock(ProjectCleanupMonitor.class), mock(ProjectRemovalService.class), guard);
 
     @BeforeEach
     void setUp() {

@@ -81,6 +81,11 @@ axon:
 # The same as for workspace-command: links to uploaded projects start with it
 a8s:
   public-base-url: ${A8S_PUBLIC_BASE_URL:https://app.seang.shop}
+  gitops:
+    monolith-repo-url: ${GITOPS_MONOLITH_REPO_URL:https://github.com/seang454/gitops-monolithic.git}
+    monolith-revision: ${GITOPS_MONOLITH_REVISION:master}
+    # Contents: Read and write on that repository. Without it, a deleted app waits until Jenkins is free.
+    github-token: ${GITOPS_GITHUB_TOKEN:}
 
 argocd:
   enabled: ${ARGOCD_ENABLED:true}

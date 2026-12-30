@@ -3,6 +3,7 @@ package co.istad.orchestrator.application.rest;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.orchestrator.application.rest.MicroservicePipelineController.MonolithDeployRequest;
 import co.istad.orchestrator.application.service.ProjectCleanupMonitor;
+import co.istad.orchestrator.application.service.ProjectRemovalService;
 import co.istad.orchestrator.domain.aggregate.DeploymentPipelineAggregate;
 import co.istad.orchestrator.service.port.input.TriggerDeploymentPipelineUseCase;
 import co.istad.orchestrator.service.port.output.DeploymentPipelineRepositoryPort;
@@ -32,7 +33,7 @@ class MonolithSourceGuardTest {
         WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
         when(guard.findDeploymentRefusal(any(), any(), any())).thenReturn(Optional.empty());
         when(guard.canAccessProject(any(), any())).thenReturn(true);
-        var controller = new MicroservicePipelineController(trigger, mock(DeploymentPipelineRepositoryPort.class), mock(ProjectCleanupMonitor.class), guard);
+        var controller = new MicroservicePipelineController(trigger, mock(DeploymentPipelineRepositoryPort.class), mock(ProjectCleanupMonitor.class), mock(ProjectRemovalService.class), guard);
         ReflectionTestUtils.setField(controller, "publicBaseUrl", "https://a8s.test/");
 
         var request = new MonolithDeployRequest(UUID.randomUUID(), UUID.randomUUID(), "u", "ws", "shop", source, "main", ".", 3000,

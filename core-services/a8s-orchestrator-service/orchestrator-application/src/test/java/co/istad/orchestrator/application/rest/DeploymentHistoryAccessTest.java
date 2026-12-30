@@ -5,6 +5,7 @@ import co.istad.orchestrator.application.rest.MicroservicePipelineController.Mic
 import co.istad.orchestrator.application.rest.MicroservicePipelineController.MonolithDeployRequest;
 import co.istad.orchestrator.application.rest.MicroservicePipelineController.MonolithRollbackRequest;
 import co.istad.orchestrator.application.service.ProjectCleanupMonitor;
+import co.istad.orchestrator.application.service.ProjectRemovalService;
 import co.istad.orchestrator.domain.aggregate.DeploymentPipelineAggregate;
 import co.istad.orchestrator.domain.enums.PipelineStatus;
 import co.istad.orchestrator.service.port.input.TriggerDeploymentPipelineUseCase;
@@ -42,7 +43,7 @@ class DeploymentHistoryAccessTest {
     private final JenkinsPipelinePort jenkins = mock(JenkinsPipelinePort.class);
     private final WorkspaceOwnershipGuard guard = mock(WorkspaceOwnershipGuard.class);
     private final MicroservicePipelineController controller =
-            new MicroservicePipelineController(pipelines, runs, mock(ProjectCleanupMonitor.class), guard);
+            new MicroservicePipelineController(pipelines, runs, mock(ProjectCleanupMonitor.class), mock(ProjectRemovalService.class), guard);
     private DeploymentPipelineAggregate failed;
 
     @BeforeEach
