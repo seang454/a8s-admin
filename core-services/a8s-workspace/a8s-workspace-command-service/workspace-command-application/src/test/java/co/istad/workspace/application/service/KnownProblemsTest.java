@@ -35,6 +35,8 @@ class KnownProblemsTest {
             #9 21.1 /src/Program.cs(1,11): error CS0103: The name 'WebApplication' does not exist [/src/shop.csproj]|dotnet-code|
             #16 ERROR: failed to calculate checksum of ref a::b: "/dist": not found|dockerfile-file|/dist
             write /var/lib/docker/tmp: no space left on device|server-disk|
+            #6 10.91 E: Failed to fetch http://deb.debian.org/debian-security/pool/u/unzip_6.0-26_amd64.deb  404  Not Found [IP: 192.0.2.1 80]|old-linux|
+            #6 2.1 E: Unable to locate package php7-gd|linux-package|php7-gd
             """)
     void explainsTheReasonOfAFailedBuild(String line, String id, String values) {
         Problem problem = build("[build] Starting docker build for x", line, "ERROR: script returned exit code 1", "Finished: FAILURE");
@@ -100,6 +102,7 @@ class KnownProblemsTest {
                 "[2026-12-29T20:37:03.099Z] #10 [build 4/4] RUN if x; then echo \"ERROR: This Go project has no main package\"; exit 1; fi",
                 "+ echo Static HTML entrypoint not found",
                 "#10 3.1 fatal: the shop is closed",
+                "#6 10.27 Get:10 http://deb.debian.org/debian bullseye/main amd64 liberror-perl all 0.17029-1 [31.0 kB]",
                 "#10 ERROR: process \"/bin/sh -c echo \\\"no .NET website or program that can run on Linux\\\"\" did not complete successfully: exit code: 1",
                 "  14 | >>> echo \"The build made no index.html\"",
                 "ERROR: failed to build: failed to solve: process \"/bin/sh -c no space left on device\"",

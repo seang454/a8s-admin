@@ -420,6 +420,32 @@
       "owner": "project"
     },
     {
+      "id": "old-linux",
+      "match": [
+        "E: Failed to fetch \\S+\\s+404\\b.*",
+        "E: The repository '[^']+' (?:does not have|no longer has) a Release file"
+      ],
+      "title": "The Dockerfile uses an old Linux whose packages are no longer available.",
+      "steps": [
+        "Enter a newer version in the FROM line of your Dockerfile, for example php:8.4 instead of php:7.",
+        "If the version is already new, write apt-get update and apt-get install in the same RUN line.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
+      "id": "linux-package",
+      "match": [
+        "E: Unable to locate package (\\S+)"
+      ],
+      "title": "The Linux package {0} does not exist in the Linux that the Dockerfile uses.",
+      "steps": [
+        "Check its name. It can be different in another version of Linux.",
+        "Save the change in your Git repository, then click Redeploy."
+      ],
+      "owner": "project"
+    },
+    {
       "id": "security-gate",
       "match": [
         "blocked by .*security gate.*"

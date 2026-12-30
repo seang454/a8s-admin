@@ -49,7 +49,7 @@ public class KnownProblems {
     /** Commands that are only repeated, and they contain the words of errors that did not happen. */
     private static final Pattern REPEATED_COMMAND = Pattern.compile(
             "^(?:#\\d+ \\[| > \\[|\\+ |\\s*\\d+ \\| |-{6,}|\\[Pipeline]|Stage \"|(?:#\\d+ )?ERROR: (?:process \"|failed to build: ))");
-    private static final Pattern ERROR_LINE = Pattern.compile("(?i)(?:\\b\\w*(?:error|exception)\\b\\W|\\bfatal\\b|\\berr!|^panic:|\\bcritical\\b|traceback)");
+    private static final Pattern ERROR_LINE = Pattern.compile("(?i)(?:\\b\\w*(?:error|exception)\\b[^\\w-]|^E: |\\bfatal\\b|\\berr!|^panic:|\\bcritical\\b|traceback)");
     /** Lines about errors that explain nothing, and those of the code check, which does not stop a deployment. */
     private static final Pattern EMPTY_TALK = Pattern.compile("(?i)(?:script returned exit code|deployment failed\\.|a complete log of this run|for a full report"
             + "|did not complete successfully|baseline-browser-mapping|^\\d\\d:\\d\\d:\\d\\d\\.\\d+ |npm (?:error|err!)\\s*$|\\b(?:0|no) errors?\\b"
