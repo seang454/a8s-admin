@@ -5,6 +5,7 @@ import co.istad.dbaas.service.port.output.GitOpsRepositoryPort;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
 import org.springframework.core.io.ByteArrayResource;
@@ -84,7 +85,7 @@ class GitOpsDbClusterServiceImplTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"POSTGRESQL", "MYSQL", "MONGODB", "REDIS", "CASSANDRA"})
+    @ValueSource(strings = {"POSTGRESQL", "MYSQL", "MONGODB", "REDIS", "CASSANDRA", "SQLSERVER"})
     void singleDatabaseKeepsWhatTheUserChose(String engine) throws Exception {
         Properties values = committed(service.deploySingleDatabase(NAMESPACE, singlePayload(engine)));
 
@@ -92,7 +93,7 @@ class GitOpsDbClusterServiceImplTest {
         assertEquals("Pa\"ss\\word1", values.getProperty("auth.password"));
         assertEquals("20Gi", values.getProperty("persistence.size"));
         assertEquals("4Gi", values.getProperty("resources.limits.memory"));
-        boolean needsAdministrator = List.of("MYSQL", "MONGODB", "CASSANDRA").contains(engine);
+        boolean needsAdministrator = List.of("MYSQL", "MONGODB", "CASSANDRA", "SQLSERVER").contains(engine);
         assertEquals(needsAdministrator, values.getProperty("auth.rootPassword") != null);
     }
 
@@ -143,6 +144,55 @@ class GitOpsDbClusterServiceImplTest {
         assertEquals(host, known.get("externalHost"));
         assertEquals(443, known.get("externalPort"));
         assertFalse(known.toString().contains("Long-Enough-2026"));
+    }
+
+    private void refuses(String engine, String databaseName, String username, String password) {
+        Map<String, Object> payload = singlePayload(engine);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> database = (Map<String, Object>) payload.get("database");
+        database.putAll(Map.of("databaseName", databaseName, "username", username, "password", password));
+        assertThrows(IllegalArgumentException.class, () -> service.deploySingleDatabase(NAMESPACE, payload),
+                engine + " " + databaseName + " " + username + " " + password);
+    }
+
+    @Test
+    void sqlServerAndOracleGetOnlyWhatTheyAccept() throws Exception {
+        refuses("SQLSERVER", "shop", "shop_user", "onlylowercase");
+        refuses("SQLSERVER", "shop", "shop_user", "Shop_User12345");
+        refuses("SQLSERVER", "shop", "sa", "Long-Enough-2026");
+        refuses("SQLSERVER", "master", "shop_user", "Long-Enough-2026");
+        refuses("SQLSERVER", "x]; drop database y", "shop_user", "Long-Enough-2026");
+        refuses("ORACLE", "FREEPDB1", "shop_user", "Long-Enough-2026");
+        refuses("ORACLE", "shop", "system", "Long-Enough-2026");
+        refuses("ORACLE", "shop", "shop_user", "has\"quote-2026");
+        assertTrue(files.isEmpty());
+
+        Map<String, Object> payload = singlePayload("ORACLE");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> database = (Map<String, Object>) payload.get("database");
+        database.put("password", "Long-Enough-2026");
+        Map<String, Object> record = service.deploySingleDatabase(NAMESPACE, payload);
+        assertEquals("a8s-oracle", record.get("chartName"));
+        assertEquals(1521, record.get("servicePort"));
+        assertNotNull(committed(record).getProperty("auth.rootPassword"));
+        assertEquals(1433, service.deploySingleDatabase(NAMESPACE, singlePayload("SQLSERVER")).get("servicePort"));
+
+        assertThrows(IllegalArgumentException.class, () -> service.deployClusterDatabase(NAMESPACE, clusterPayload("ORACLE")));
+        Map<String, Object> publicOne = publicPayload("SQLSERVER", "shop_user", "Long-Enough-2026");
+        publicOne.put("releaseName", "another");
+        assertThrows(IllegalArgumentException.class, () -> service.deploySingleDatabase(NAMESPACE, publicOne));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ORACLE,SMALL_1C_2G,3Gi", "ORACLE,DEV_SHARED,3Gi", "ORACLE,MEDIUM_2C_4G,4Gi",
+            "SQLSERVER,SMALL_1C_2G,2Gi", "SQLSERVER,DEV_SHARED,2Gi", "POSTGRESQL,SMALL_1C_2G,2Gi"})
+    void theSmallestSizeIsEnoughToStart(String engine, String profile, String memory) throws Exception {
+        Map<String, Object> payload = singlePayload(engine);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> database = (Map<String, Object>) payload.get("database");
+        database.putAll(Map.of("profile", profile, "password", "Long-Enough-2026"));
+
+        assertEquals(memory, committed(service.deploySingleDatabase(NAMESPACE, payload)).getProperty("resources.limits.memory"));
     }
 
     @Test

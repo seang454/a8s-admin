@@ -23,13 +23,19 @@ final class DatabaseValuesRenderer {
         /** Sizes offered for a single database. */
         static Resources forSingle(String engine, String profile) {
             return switch (profile == null ? "" : profile) {
-                case "SMALL_1C_2G" -> new Resources("250m", "512Mi", "1", "2Gi");
+                // Oracle keeps 1.6 GB for itself; with 2Gi it reads from the disk all the time and never becomes ready.
+                case "SMALL_1C_2G" -> engine.equals("ORACLE")
+                        ? new Resources("250m", "2Gi", "1", "3Gi")
+                        : new Resources("250m", "512Mi", "1", "2Gi");
                 case "MEDIUM_2C_4G" -> new Resources("500m", "1Gi", "2", "4Gi");
                 case "LARGE_4C_8G" -> new Resources("1", "2Gi", "4", "8Gi");
                 case "XLARGE_8C_16G" -> new Resources("2", "4Gi", "8", "16Gi");
                 default -> switch (engine) {
                     // The chart gives Cassandra a 512 MB heap, so a 512Mi limit kills it at startup.
                     case "CASSANDRA" -> new Resources("250m", "1Gi", "1", "2Gi");
+                    // SQL Server does not start with less than 2 GB.
+                    case "SQLSERVER" -> new Resources("250m", "1Gi", "1", "2Gi");
+                    case "ORACLE" -> new Resources("250m", "2Gi", "1", "3Gi");
                     case "MYSQL", "MONGODB" -> new Resources("100m", "512Mi", "500m", "1Gi");
                     default -> new Resources("100m", "256Mi", "500m", "512Mi");
                 };
@@ -67,6 +73,8 @@ final class DatabaseValuesRenderer {
             case "MONGODB" -> "a8s-mongodb";
             case "REDIS" -> "a8s-redis";
             case "CASSANDRA" -> "a8s-cassandra";
+            case "SQLSERVER" -> "a8s-sqlserver";
+            case "ORACLE" -> "a8s-oracle";
             default -> throw new IllegalArgumentException("Unsupported database engine: " + engine);
         };
     }
@@ -77,9 +85,10 @@ final class DatabaseValuesRenderer {
                 "database", db.databaseName(),
                 "username", db.username(),
                 "password", db.password());
-        if (List.of("MYSQL", "MONGODB", "CASSANDRA").contains(db.engine())) {
+        if (List.of("MYSQL", "MONGODB", "CASSANDRA", "SQLSERVER", "ORACLE").contains(db.engine())) {
             // These charts refuse to render without their own administrator password.
-            auth.put("rootPassword", randomPassword());
+            // SQL Server only takes one with several kinds of characters, which a random one may miss.
+            auth.put("rootPassword", randomPassword() + (db.engine().equals("SQLSERVER") ? "Aa1" : ""));
         }
         Map<String, Object> persistence = map("enabled", true, "size", db.storageSize());
         if (db.storageClass() != null && !db.storageClass().isBlank()) {

@@ -7,7 +7,9 @@ public enum DatabaseEngine {
     MYSQL,
     MONGODB,
     REDIS,
-    CASSANDRA;
+    CASSANDRA,
+    SQLSERVER,
+    ORACLE;
 
     @JsonCreator
     public static DatabaseEngine fromValue(String value) {
@@ -21,6 +23,8 @@ public enum DatabaseEngine {
             case "MONGO", "MONGODB" -> MONGODB;
             case "REDIS" -> REDIS;
             case "CASSANDRA" -> CASSANDRA;
+            case "SQLSERVER", "SQL_SERVER", "SQL-SERVER", "MSSQL" -> SQLSERVER;
+            case "ORACLE" -> ORACLE;
             default -> DatabaseEngine.valueOf(normalized);
         };
     }

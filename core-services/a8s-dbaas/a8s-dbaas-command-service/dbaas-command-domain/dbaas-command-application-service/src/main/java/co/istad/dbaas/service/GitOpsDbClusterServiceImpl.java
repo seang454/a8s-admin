@@ -29,6 +29,10 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
     /** Clients of the other clusters also have to reach every single server of them. */
     private static final Set<String> PUBLIC_CLUSTER_ENGINES = Set.of("POSTGRESQL");
     private static final int PUBLIC_PORT = 443;
+    private static final Set<String> RESERVED_LOGINS =
+            Set.of("SA", "DBO", "GUEST", "PUBLIC", "SYS", "SYSTEM", "PDBADMIN", "DBSNMP", "OUTLN", "XDB", "ADMIN");
+    private static final Set<String> RESERVED_DATABASES =
+            Set.of("MASTER", "MODEL", "MSDB", "TEMPDB", "FREE", "FREEPDB1", "PDB$SEED");
 
     private final GitOpsRepositoryPort gitOpsRepositoryPort;
     private final GitOpsDeploymentRegistryPort registry;
@@ -221,6 +225,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             databaseName = "0"; // its databases have numbers instead of names
         }
         String password = resolvePassword(engine, rawString(databaseMap.get("password")));
+        requireValidLogin(engine, databaseName, username, password);
         String externalHost = null;
         if (asBoolean(payload.get("externalAccess"), false)) {
             if (!PUBLIC_SINGLE_ENGINES.contains(engine)) {
@@ -474,6 +479,32 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         return requested;
     }
 
+    /** What SQL Server and Oracle refuse would only show up as a database that never becomes ready. */
+    private static void requireValidLogin(String engine, String databaseName, String username, String password) {
+        if (!engine.equals("SQLSERVER") && !engine.equals("ORACLE")) {
+            return;
+        }
+        if (!databaseName.matches("[A-Za-z][A-Za-z0-9_]{0,29}") || !username.matches("[A-Za-z][A-Za-z0-9_]{0,29}")) {
+            throw new IllegalArgumentException(
+                    "Start the database name and the username with a letter, and use only letters, numbers and underscores, 30 at most.");
+        }
+        if (RESERVED_LOGINS.contains(username.toUpperCase(Locale.ROOT)) || RESERVED_DATABASES.contains(databaseName.toUpperCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("The database uses this name itself. Choose another database name or username.");
+        }
+        if (engine.equals("ORACLE")) {
+            if (!password.matches("[A-Za-z0-9_.#+-]{8,30}")) {
+                throw new IllegalArgumentException("Use 8 to 30 letters, numbers or _ . # + - in an Oracle password.");
+            }
+            return;
+        }
+        long kinds = java.util.stream.Stream.of("[A-Z]", "[a-z]", "[0-9]", "[^A-Za-z0-9]")
+                .filter(kind -> java.util.regex.Pattern.compile(kind).matcher(password).find()).count();
+        if (password.length() < 8 || kinds < 3 || password.toLowerCase(Locale.ROOT).contains(username.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException(
+                    "SQL Server needs a password with at least 8 characters and three of these: upper case, lower case, number, symbol. It must not contain the username.");
+        }
+    }
+
     /** The services the operators create, as routed by the chart's traefik-ingressroutetcp.yaml. */
     private String clusterServiceName(String engine, String releaseName) {
         return releaseName + switch (engine) {
@@ -504,6 +535,8 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             case "MONGODB" -> 27017;
             case "REDIS" -> 6379;
             case "CASSANDRA" -> 9042;
+            case "SQLSERVER" -> 1433;
+            case "ORACLE" -> 1521;
             default -> 5432;
         };
     }

@@ -42,7 +42,7 @@ public class DatabaseRuntimeService {
     public record ClusterRuntime(Runtime runtime, int readyServers, int servers) {}
 
     private static final Set<String> BROKEN = Set.of("CrashLoopBackOff", "Error", "OOMKilled", "ContainerCannotRun", "RunContainerError",
-            "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError");
+            "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "PostStartHookError");
     private static final Runtime RUNNING = new Runtime(State.RUNNING, "The database is running.", "");
     private static final Runtime STARTING = new Runtime(State.PROVISIONING, "The database is starting.", "");
     private static final Runtime UNREACHABLE = new Runtime(State.UNKNOWN,
