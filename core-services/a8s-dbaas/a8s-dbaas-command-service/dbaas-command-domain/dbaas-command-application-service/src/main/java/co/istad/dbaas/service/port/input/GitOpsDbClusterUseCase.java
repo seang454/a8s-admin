@@ -9,6 +9,11 @@ import java.util.Optional;
  */
 public interface GitOpsDbClusterUseCase {
 
+    /** The ports of public databases that cannot share port 443. */
+    record PublicPorts(int first, int last, int free) {}
+
+    PublicPorts findPublicPorts(String targetClusterName);
+
     /** The cluster a cluster-database payload asks for, read the same way as when deploying it. */
     Optional<String> findTargetCluster(Map<String, Object> payload);
 

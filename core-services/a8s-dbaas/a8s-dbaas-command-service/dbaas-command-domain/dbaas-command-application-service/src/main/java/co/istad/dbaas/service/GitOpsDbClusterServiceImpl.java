@@ -297,6 +297,17 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 .map(Entry::details);
     }
 
+    @Override
+    public PublicPorts findPublicPorts(String targetClusterName) {
+        long used = registry.findAllOnCluster(requireTargetCluster(targetClusterName)).stream()
+                .map(entry -> entry.details().get("externalPort"))
+                .filter(port -> port instanceof Number number
+                        && number.intValue() >= FIRST_OWN_PORT && number.intValue() <= LAST_OWN_PORT)
+                .distinct()
+                .count();
+        return new PublicPorts(FIRST_OWN_PORT, LAST_OWN_PORT, LAST_OWN_PORT - FIRST_OWN_PORT + 1 - (int) used);
+    }
+
     /** Port 443 where the database can share it, otherwise the first port no other database on this cluster has. */
     private int takePublicPort(String engine, String targetClusterName) {
         if (SHARED_PORT_ENGINES.contains(engine)) {

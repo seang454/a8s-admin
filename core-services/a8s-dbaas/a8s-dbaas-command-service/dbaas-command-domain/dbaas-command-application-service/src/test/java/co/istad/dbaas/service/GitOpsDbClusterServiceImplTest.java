@@ -257,6 +257,8 @@ class GitOpsDbClusterServiceImplTest {
         assertEquals("31000", committed(first).getProperty("externalAccess.port"));
         assertEquals(31001, service.deploySingleDatabase("ws-someone-else", publicOne("SQLSERVER", "two")).get("externalPort"));
         assertEquals(31002, service.deploySingleDatabase(NAMESPACE, publicOne("CASSANDRA", "three")).get("externalPort"));
+        // Redis shares port 443, and the other three belong to two workspaces
+        assertEquals(98, service.findPublicPorts(CLUSTER).free());
 
         // another cluster has its own ports, and a deleted database gives its port back
         Map<String, Object> elsewhere = publicOne("ORACLE", "four");
@@ -279,6 +281,7 @@ class GitOpsDbClusterServiceImplTest {
         for (int i = 0; i <= 100; i++) {
             service.deploySingleDatabase(NAMESPACE, publicOne("MYSQL", "db" + i));
         }
+        assertEquals(0, service.findPublicPorts(CLUSTER).free());
         assertThrows(IllegalArgumentException.class, () -> service.deploySingleDatabase(NAMESPACE, publicOne("MYSQL", "toomany")));
         assertEquals(443, service.deploySingleDatabase(NAMESPACE, publicOne("MONGODB", "docs")).get("externalPort"));
     }

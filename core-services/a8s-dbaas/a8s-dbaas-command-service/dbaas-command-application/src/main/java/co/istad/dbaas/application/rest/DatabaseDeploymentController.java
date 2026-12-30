@@ -151,6 +151,23 @@ public class DatabaseDeploymentController {
                 aggregate, details, runtimeService.read(details, List.of(), Instant.now()), null));
     }
 
+    /** How many more databases with a port of their own can be public, and whether the caller opens those ports. */
+    @GetMapping("/public-ports")
+    public ResponseEntity<?> getPublicPorts(@RequestParam String targetCluster, Authentication authentication) {
+        if (!workspaceOwnershipGuard.canUseCluster(targetCluster, authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        if (gitOpsDbClusterUseCase == null) {
+            return ResponseEntity.notFound().build();
+        }
+        GitOpsDbClusterUseCase.PublicPorts ports = gitOpsDbClusterUseCase.findPublicPorts(targetCluster);
+        return ResponseEntity.ok(Map.of(
+                "first", ports.first(),
+                "last", ports.last(),
+                "free", ports.free(),
+                "ownCluster", workspaceOwnershipGuard.ownsCluster(targetCluster.trim().replaceFirst("^cluster-", ""), authentication)));
+    }
+
     @GetMapping("/{id}")
     public ResponseEntity<DatabaseDeploymentResponse> getDatabaseById(
             @PathVariable UUID id,

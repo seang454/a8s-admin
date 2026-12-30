@@ -76,6 +76,16 @@ class DatabaseDeploymentControllerTest {
     }
 
     @Test
+    void publicPortsAreShownOnlyForClustersTheCallerCanUse() {
+        when(gitOps.findPublicPorts("cluster-1")).thenReturn(new GitOpsDbClusterUseCase.PublicPorts(31000, 31100, 99));
+        when(ownership.ownsCluster("1", user)).thenReturn(true);
+
+        assertEquals(Map.of("first", 31000, "last", 31100, "free", 99, "ownCluster", true),
+                controller.getPublicPorts("cluster-1", user).getBody());
+        assertEquals(403, controller.getPublicPorts("cluster-2", user).getStatusCode().value());
+    }
+
+    @Test
     void aSuccessfulDeployIsKept() {
         assertEquals(201, deployTo("ws-mine"));
         verify(deployments, never()).deleteDatabase(any());
