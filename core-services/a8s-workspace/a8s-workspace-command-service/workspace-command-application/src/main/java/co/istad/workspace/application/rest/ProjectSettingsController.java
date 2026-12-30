@@ -143,6 +143,22 @@ public class ProjectSettingsController {
         return buildStarter.start(project, workspace, settings, authHeader);
     }
 
+    /** The same as a redeploy, asked for by a push to the repository. Its signature was checked instead of a login. */
+    ResponseEntity<Map<String, Object>> redeployAfterPush(ProjectAggregate project, String ref, String internalKey) {
+        if (!StringUtils.hasText(project.getRepoUrl())) {
+            return answer(HttpStatus.CONFLICT, "This project was uploaded as a ZIP file, so a push cannot redeploy it.");
+        }
+        WorkspaceAggregate workspace = getWorkspaceUseCase.getWorkspaceById(project.getWorkspaceId()).orElse(null);
+        if (workspace == null) {
+            return answer(HttpStatus.CONFLICT, "Workspace not found.");
+        }
+        ProjectDeploySettings settings = settingsService.find(project.getId()).orElse(ProjectDeploySettings.UNKNOWN);
+        if (settings.targetClusterId() == null) {
+            return answer(HttpStatus.CONFLICT, "The cluster of this project is not known yet. Click Redeploy once.");
+        }
+        return buildStarter.startAfterPush(project, workspace, settings, ref, internalKey);
+    }
+
     /** @param releaseId the earlier deployment that goes online again, with the settings the app has now */
     @PostMapping("/{id}/releases/{releaseId}/rollback")
     @SuppressWarnings("unchecked")

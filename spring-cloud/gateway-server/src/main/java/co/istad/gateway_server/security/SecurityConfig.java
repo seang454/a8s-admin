@@ -65,6 +65,9 @@ public class SecurityConfig {
                                 "/favicon.ico"
                         ).permitAll()
 
+                        // Only for the services among themselves, which do not come through here
+                        .pathMatchers("/api/v1/pipelines/*/webhook-deploy").denyAll()
+
                         // 2. Public IAM authentication & OIDC endpoints (routed to iam-service)
                         .pathMatchers(
                                 "/oauth2/**",

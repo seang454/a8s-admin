@@ -40,6 +40,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -69,6 +70,7 @@ class ProjectSettingsControllerTest {
 
     private volatile String runs = "[{\"status\":\"SUCCESS\",\"clusterId\":\"" + CLUSTER + "\"}]";
     private volatile JsonNode build;
+    private volatile String pushKey;
     private volatile JsonNode rollback;
     private volatile int rollbackStatus = 202;
     private HttpServer orchestrator;
@@ -85,7 +87,11 @@ class ProjectSettingsControllerTest {
         orchestrator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         orchestrator.createContext("/", exchange -> {
             byte[] request = exchange.getRequestBody().readAllBytes();
-            boolean deploy = exchange.getRequestURI().getPath().endsWith("/monolithic/deploy");
+            boolean push = exchange.getRequestURI().getPath().endsWith("/monolithic/webhook-deploy");
+            boolean deploy = push || exchange.getRequestURI().getPath().endsWith("/monolithic/deploy");
+            if (push) {
+                pushKey = exchange.getRequestHeaders().getFirst("X-A8S-Internal-Key");
+            }
             if (deploy) {
                 build = json.readTree(request);
             }
@@ -144,6 +150,26 @@ class ProjectSettingsControllerTest {
 
     private ResponseEntity<Map<String, Object>> save(EnvVar... envVars) {
         return page.saveEnvironment(projectId, new ProjectSettingsController.EnvironmentRequest(List.of(envVars)), admin);
+    }
+
+    @Test
+    void aPushStartsTheSameBuildAsARedeploy() {
+        ProjectAggregate project = getProject.getProjectById(projectId).orElseThrow();
+        save(new EnvVar("API_URL", "https://api.test/", false));
+        // the cluster is only known once the project was deployed with its settings
+        assertEquals(409, page.redeployAfterPush(project, "main", "key").getStatusCode().value());
+        assertNull(build);
+
+        settings.save(projectId, settings.find(projectId).orElseThrow().withTargetClusterId(CLUSTER));
+        assertEquals(202, page.redeployAfterPush(project, "refs/tags/v2", "key").getStatusCode().value());
+        assertEquals("refs/tags/v2", build.get("branch").asText());
+        assertEquals("cluster-" + CLUSTER, build.get("targetCluster").asText());
+        assertTrue(build.get("envJson").asText().contains("https://api.test/"));
+        assertEquals("key", pushKey);
+
+        when(getProject.getProjectById(projectId)).thenReturn(Optional.of(ProjectAggregate.builder()
+                .id(projectId).workspaceId(workspaceId).userUuid(ownerId).name("shop").architectureType("MONOLITHIC").build()));
+        assertEquals(409, page.redeployAfterPush(getProject.getProjectById(projectId).orElseThrow(), "main", "key").getStatusCode().value());
     }
 
     @Test

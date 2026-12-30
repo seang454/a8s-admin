@@ -117,6 +117,29 @@ public class MicroservicePipelineController {
         if (refusal.isPresent()) {
             return refusal.get();
         }
+        return startMonolithDeploy(request);
+    }
+
+    @PostMapping("/api/v1/pipelines/monolithic/webhook-deploy")
+    public ResponseEntity<Map<String, Object>> webhookDeployMonolith(
+            @RequestHeader(value = "X-A8S-Internal-Key", required = false) String providedKey,
+            @RequestBody MonolithDeployRequest request
+    ) {
+        return isInternalKey(providedKey) ? startMonolithDeploy(request) : refuseInternalKey();
+    }
+
+    /** Git pushes carry no user; this key stands in for the check. The gateway lets nobody else reach these addresses. */
+    private boolean isInternalKey(String providedKey) {
+        return providedKey != null && java.security.MessageDigest.isEqual(
+                providedKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                internalWebhookKey.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static ResponseEntity<Map<String, Object>> refuseInternalKey() {
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "Invalid internal webhook key."));
+    }
+
+    private ResponseEntity<Map<String, Object>> startMonolithDeploy(MonolithDeployRequest request) {
         if (!isAllowedSource(request.repoUrl())) {
             return ResponseEntity.badRequest().body(Map.of(
                     "message", "Only repositories on " + String.join(" and ", allowedGitHosts) + " can be deployed."));
@@ -215,14 +238,7 @@ public class MicroservicePipelineController {
             @RequestHeader(value = "X-A8S-Internal-Key", required = false) String providedKey,
             @RequestBody MicroservicesDeployRequest request
     ) {
-        if (providedKey == null || !java.security.MessageDigest.isEqual(
-                providedKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                internalWebhookKey.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                    .body(Map.of("message", "Invalid internal webhook key."));
-        }
-        // Git pushes carry no user; the internal key above stands in for the check.
-        return startMicroservicesDeploy(request);
+        return isInternalKey(providedKey) ? startMicroservicesDeploy(request) : refuseInternalKey();
     }
 
     @PostMapping("/api/v1/pipelines/microservices/destroy")

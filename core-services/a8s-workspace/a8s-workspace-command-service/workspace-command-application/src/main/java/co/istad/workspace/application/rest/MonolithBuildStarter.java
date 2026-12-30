@@ -49,9 +49,23 @@ class MonolithBuildStarter {
         return StringUtils.hasText(workspace.getNamespace()) ? workspace.getNamespace().trim() : workspace.getId().toString();
     }
 
-    @SuppressWarnings("unchecked")
     ResponseEntity<Map<String, Object>> start(
             ProjectAggregate project, WorkspaceAggregate workspace, ProjectDeploySettings settings, String authHeader
+    ) {
+        return start(project, workspace, settings, project.getBranch(), "deploy", HttpHeaders.AUTHORIZATION, authHeader);
+    }
+
+    /** @param ref the branch that was pushed, or a tag as refs/tags/... */
+    ResponseEntity<Map<String, Object>> startAfterPush(
+            ProjectAggregate project, WorkspaceAggregate workspace, ProjectDeploySettings settings, String ref, String internalKey
+    ) {
+        return start(project, workspace, settings, ref, "webhook-deploy", "X-A8S-Internal-Key", internalKey);
+    }
+
+    @SuppressWarnings("unchecked")
+    private ResponseEntity<Map<String, Object>> start(
+            ProjectAggregate project, WorkspaceAggregate workspace, ProjectDeploySettings settings, String ref,
+            String action, String loginHeader, String login
     ) {
         String projectName = project.getName();
         String targetClusterId = settings.targetClusterId() != null ? settings.targetClusterId().trim() : "";
@@ -111,7 +125,7 @@ class MonolithBuildStarter {
                     ? project.getRepoUrl()
                     : "zip+" + archives.createDownloadUrl(project.getId()).orElseThrow(
                             () -> new IllegalStateException("The ZIP file of this project is missing.")));
-            orchestratorBody.put("branch", project.getBranch());
+            orchestratorBody.put("branch", ref);
             orchestratorBody.put("rootDirectory", StringUtils.hasText(settings.rootDirectory()) ? settings.rootDirectory().trim() : ".");
             orchestratorBody.put("appPort", project.getAppPort());
             orchestratorBody.put("platformDomain", effectiveDomain);
@@ -124,10 +138,10 @@ class MonolithBuildStarter {
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
-            if (StringUtils.hasText(authHeader)) {
-                headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+            if (StringUtils.hasText(login)) {
+                headers.set(loginHeader, login);
             }
-            String url = orchestratorServiceUrl.replaceAll("/+$", "") + "/api/v1/pipelines/monolithic/deploy";
+            String url = orchestratorServiceUrl.replaceAll("/+$", "") + "/api/v1/pipelines/monolithic/" + action;
             ResponseEntity<Map> orchResp = restTemplate.exchange(
                     url, HttpMethod.POST, new HttpEntity<>(orchestratorBody, headers), Map.class);
             if (orchResp.getBody() != null) {

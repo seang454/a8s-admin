@@ -89,6 +89,10 @@ class MicroservicePipelineControllerAccessTest {
     @Test
     void gitPushesNeedTheInternalKey() {
         assertEquals(401, controller.webhookDeployMicroservices("wrong", microservices).getStatusCode().value());
+        assertEquals(401, controller.webhookDeployMonolith("wrong", monolith).getStatusCode().value());
+        assertEquals(401, controller.webhookDeployMonolith(null, monolith).getStatusCode().value());
+        // the right key gets as far as the check of the repository
+        assertEquals(400, controller.webhookDeployMonolith("key", monolith).getStatusCode().value());
         verifyNoInteractions(jenkins, pipelines);
     }
 }

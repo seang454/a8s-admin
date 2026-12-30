@@ -31,6 +31,7 @@ public class ProjectWebhookController {
 
     private final GetProjectUseCase getProjectUseCase;
     private final MicroserviceCanvasController microserviceCanvasController;
+    private final ProjectSettingsController projectSettingsController;
     private final ObjectMapper objectMapper;
 
     @Value("${platform.default-domain:seang.shop}")
@@ -317,15 +318,19 @@ public class ProjectWebhookController {
 
         java.util.concurrent.CompletableFuture.runAsync(() -> {
             try {
-                ResponseEntity<Map<String, Object>> deployResp =
-                        microserviceCanvasController.triggerWebhookRedeploy(projectId, finalDeployRef, internalWebhookKey);
-                if (!deployResp.getStatusCode().is2xxSuccessful()) {
-                    state.lastDeliveryStatus = "failed (" + deployResp.getStatusCode().value() + ")";
-                    log.warn("Async webhook redeploy returned HTTP {} for project {}", deployResp.getStatusCode().value(), projectId);
+                ResponseEntity<Map<String, Object>> deployResp = "MONOLITHIC".equalsIgnoreCase(project.getArchitectureType())
+                        ? projectSettingsController.redeployAfterPush(project, finalDeployRef, internalWebhookKey)
+                        : microserviceCanvasController.triggerWebhookRedeploy(projectId, finalDeployRef, internalWebhookKey);
+                Map<String, Object> answer = deployResp.getBody() != null ? deployResp.getBody() : Map.of();
+                if (!deployResp.getStatusCode().is2xxSuccessful() || Boolean.FALSE.equals(answer.get("triggered"))) {
+                    state.lastDeliveryStatus = "failed (" + answer.getOrDefault("message", deployResp.getStatusCode().value()) + ")";
+                    log.warn("Webhook redeploy of project {} did not start: {}", projectId, state.lastDeliveryStatus);
                 }
             } catch (Exception ex) {
-                state.lastDeliveryStatus = "failed";
+                state.lastDeliveryStatus = "failed (The build could not be started.)";
                 log.error("Async webhook redeploy failed for project {}: {}", projectId, ex.getMessage());
+            } finally {
+                persistWebhooks();
             }
         });
 
