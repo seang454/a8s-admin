@@ -128,6 +128,7 @@ class ChangeDatabaseServiceImplTest {
     void changesThePasswordInTheDatabaseAndInItsFile() {
         Ref ref = single("MONGODB", true);
         List<String> scripts = new ArrayList<>();
+        assertEquals("First-Pass-123", changes.currentPassword(ref));
         NewPassword changed = changes.changePassword(ref, null, (database, container, script) -> {
             assertEquals("mongodb", container);
             assertEquals("First-Pass-123", value("auth", "password"), "the file comes second");
@@ -136,6 +137,7 @@ class ChangeDatabaseServiceImplTest {
         assertEquals(1, scripts.size());
         assertTrue(scripts.getFirst().contains(changed.password()));
         assertEquals(changed.password(), value("auth", "password"));
+        assertEquals(changed.password(), changes.currentPassword(ref), "the console must not keep the old one");
         assertFalse(saved.toString().contains(changed.password()), "passwords do not belong in the registry");
     }
 

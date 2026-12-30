@@ -30,6 +30,8 @@ public class ChangeDatabaseServiceImpl implements ChangeDatabaseUseCase {
     private final GitOpsDeploymentRegistryPort registry;
     /** Two changes of one database at the same time would undo each other. */
     private final Map<String, Object> locks = new ConcurrentHashMap<>();
+    /** So that not every click in the console asks GitHub. */
+    private final Map<String, String> passwords = new ConcurrentHashMap<>();
 
     @Override
     public Map<String, Object> change(Ref ref, Change change) {
@@ -112,6 +114,7 @@ public class ChangeDatabaseServiceImpl implements ChangeDatabaseUseCase {
             try {
                 runner.run(entry.details(), container, DatabasePasswordScript.of(engine, username, databaseName, old, password));
                 commit(entry, values, "change the password of");
+                passwords.remove(ref.toString());
             } catch (RuntimeException ex) {
                 // The database and its file must agree, or the next restart brings the other password.
                 try {
@@ -123,6 +126,15 @@ public class ChangeDatabaseServiceImpl implements ChangeDatabaseUseCase {
             }
             return new NewPassword(username, password);
         });
+    }
+
+    @Override
+    public String currentPassword(Ref ref) {
+        Entry entry = find(ref);
+        if (entry.kind() != Kind.SINGLE) {
+            throw new IllegalArgumentException("A8S cannot open database clusters yet.");
+        }
+        return passwords.computeIfAbsent(ref.toString(), key -> String.valueOf(section(readValues(entry), "auth").get("password")));
     }
 
     @Override

@@ -20,7 +20,7 @@ import java.util.Map;
 @Slf4j
 public class DatabasePodClient {
 
-    private static final int MAX_REASON = 300;
+    private static final int MAX_REASON = 1000;
 
     private final RestTemplate restTemplate;
 
@@ -65,8 +65,11 @@ public class DatabasePodClient {
         }
     }
 
-    /** @throws DatabaseCommandException when the script did not succeed */
-    public void run(String targetClusterName, String namespace, String pod, String container, String script, String authHeader) {
+    /**
+     * @return what the script wrote
+     * @throws DatabaseCommandException when the script did not succeed, with its own words
+     */
+    public String run(String targetClusterName, String namespace, String pod, String container, String script, String authHeader) {
         Map<?, ?> result = post("/run", Map.of("clusterId", idOf(targetClusterName), "namespace", namespace, "pod", pod,
                 "container", container, "script", script), authHeader);
         if (result == null) {
@@ -77,9 +80,9 @@ public class DatabasePodClient {
         }
         if (!(result.get("exitCode") instanceof Number exitCode) || exitCode.intValue() != 0) {
             String output = String.valueOf(result.get("output")).strip();
-            throw new DatabaseCommandException("The database refused the change: "
-                    + (output.length() > MAX_REASON ? output.substring(0, MAX_REASON) + "…" : output));
+            throw new DatabaseCommandException(output.length() > MAX_REASON ? output.substring(0, MAX_REASON) + "…" : output);
         }
+        return String.valueOf(result.get("output"));
     }
 
     public void restart(String targetClusterName, String namespace, String pod, String authHeader) {

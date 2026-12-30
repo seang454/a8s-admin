@@ -4,6 +4,7 @@ import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.dbaas.application.service.DatabaseCommandException;
 import co.istad.dbaas.application.service.DatabasePodClient;
 import co.istad.dbaas.application.service.DatabaseRuntimeService;
+import co.istad.dbaas.application.service.console.DatabaseConsoleService;
 import co.istad.dbaas.domain.aggregate.DatabaseDeploymentAggregate;
 import co.istad.dbaas.service.port.input.ChangeDatabaseUseCase;
 import co.istad.dbaas.service.port.input.ChangeDatabaseUseCase.Change;
@@ -49,7 +50,8 @@ class DatabaseOperationsControllerTest {
     private final DatabaseRuntimeService runtime = spy(new DatabaseRuntimeService());
     private final DatabasePodClient pods = mock(DatabasePodClient.class);
     private final MockMvc http = MockMvcBuilders.standaloneSetup(
-            new DatabaseOperationsController(changes, databases, gitOps, workspaces, runtime, pods)).build();
+            new DatabaseOperationsController(changes, databases, gitOps, workspaces, runtime, pods,
+                    new DatabaseConsoleService(changes, runtime, pods))).build();
 
     @BeforeEach
     void setUp() {
@@ -82,12 +84,30 @@ class DatabaseOperationsControllerTest {
         List<MockHttpServletRequestBuilder> requests = new ArrayList<>(List.of(
                 patch(single), post(single + "/upgrade-version"), post(single + "/rotate-password"), post(single + "/restart"),
                 patch(single + "/settings"), get("/api/v1/databases/" + id + "/metrics"),
-                get("/api/v1/databases/" + id + "/logs"), get(CLUSTER + "/logs"),
+                get("/api/v1/databases/" + id + "/logs"), get(CLUSTER + "/logs"), get("/api/v1/databases/" + id + "/credentials"),
+                post(single + "/console/query"), post(single + "/console/test"), get("/api/v1/databases/" + id + "/console/namespaces"),
+                get("/api/v1/databases/" + id + "/console/objects"), get("/api/v1/databases/" + id + "/console/data?objectName=t"),
                 patch(CLUSTER), post(CLUSTER + "/rotate-password"), patch(CLUSTER + "/settings"), get(CLUSTER + "/metrics")));
         for (MockHttpServletRequestBuilder request : requests) {
             http.perform(as(request, "{\"version\":\"8.4\"}")).andExpect(status().isForbidden());
         }
         verifyNoInteractions(changes, pods);
+    }
+
+    @Test
+    void opensTheConsoleWithoutShowingThePassword() throws Exception {
+        when(gitOps.findSingleDatabase(id.toString())).thenReturn(Optional.of(Map.of("releaseName", "shop", "chartName", "a8s-mysql", "engine", "MYSQL",
+                "namespace", "ws-mine", "targetClusterName", "cluster-1", "username", "shop_user", "databaseName", "shop")));
+        when(changes.currentPassword(Ref.single(id.toString()))).thenReturn("Secret-Pass-1");
+        when(pods.run(eq("cluster-1"), eq("ws-mine"), eq("shop-0"), eq("mysql"), any(), eq("Bearer t")))
+                .thenReturn("<resultset x>\n<row>\n<field name=\"a\">shop</field>\n</row>\n</resultset>");
+        http.perform(as(get("/api/v1/databases/" + id + "/credentials"), "")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.username").value("shop_user")).andExpect(jsonPath("$.engine").value("mysql"))
+                .andExpect(jsonPath("$.password").isEmpty());
+        http.perform(as(get("/api/v1/databases/" + id + "/console/namespaces"), "")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].id").value("shop"));
+        http.perform(as(post(single + "/console/query"), "{\"query\":\"select 1\"}")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.rows[0].a").value("shop"));
     }
 
     @Test

@@ -49,6 +49,9 @@ public interface ChangeDatabaseUseCase {
      */
     NewPassword changePassword(Ref ref, String requested, ScriptRunner runner);
 
+    /** For A8S itself, to work inside the database with the rights of its user. Never send it anywhere. */
+    String currentPassword(Ref ref);
+
     /** Notes and switches that only A8S uses. */
     Map<String, Object> saveSettings(Ref ref, Map<String, Object> settings);
 }

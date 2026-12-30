@@ -4,6 +4,8 @@ import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.dbaas.application.service.DatabaseCommandException;
 import co.istad.dbaas.application.service.DatabasePodClient;
 import co.istad.dbaas.application.service.DatabaseRuntimeService;
+import co.istad.dbaas.application.service.console.DatabaseConsoleService;
+import co.istad.dbaas.application.service.console.DatabaseConsoleService.Caller;
 import co.istad.dbaas.service.port.input.ChangeDatabaseUseCase;
 import co.istad.dbaas.service.port.input.ChangeDatabaseUseCase.Change;
 import co.istad.dbaas.service.port.input.ChangeDatabaseUseCase.NewPassword;
@@ -27,6 +29,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Instant;
@@ -59,6 +62,7 @@ public class DatabaseOperationsController {
     private final WorkspaceOwnershipGuard workspaces;
     private final DatabaseRuntimeService runtime;
     private final DatabasePodClient pods;
+    private final DatabaseConsoleService console;
 
     public record EditRequest(String sizeProfile, Boolean networkPolicyEnabled) {}
 
@@ -79,6 +83,8 @@ public class DatabaseOperationsController {
             return settings;
         }
     }
+
+    public record QueryRequest(String query) {}
 
     public record ClusterEditRequest(String sizeProfile, Size size, Integer instances) {}
 
@@ -153,6 +159,59 @@ public class DatabaseOperationsController {
         Map<String, Object> database = requireSingle(id);
         Map<String, Object> pod = runtime.findPod(database, podsOf(database, authHeader));
         return ResponseEntity.ok(Map.of("servers", logsOf(database, pod == null ? List.of() : List.of(pod), authHeader)));
+    }
+
+    /** Who to log in as. The password is known only to its owner. */
+    @GetMapping(SINGLE + "/credentials")
+    public ResponseEntity<?> getLogin(@PathVariable UUID id, Authentication user) {
+        requireOwner(id, user);
+        Map<String, Object> database = requireSingle(id);
+        Map<String, Object> login = new LinkedHashMap<>();
+        for (String key : List.of("releaseName", "namespace", "engine", "databaseName", "username", "serviceHost", "servicePort")) {
+            login.put(key, database.get(key));
+        }
+        login.put("engine", text(database, "engine").toLowerCase(Locale.ROOT));
+        login.put("password", null);
+        return ResponseEntity.ok(login);
+    }
+
+    @PostMapping({SINGLE + "/console/test", SINGLE_ALIAS + "/console/test"})
+    public ResponseEntity<?> testConsole(@PathVariable UUID id, @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                         Authentication user) {
+        return ResponseEntity.ok(console.test(caller(id, authHeader, user)));
+    }
+
+    @GetMapping(SINGLE + "/console/namespaces")
+    public ResponseEntity<?> getNamespaces(@PathVariable UUID id, @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                           Authentication user) {
+        return ResponseEntity.ok(console.namespaces(caller(id, authHeader, user)));
+    }
+
+    @GetMapping(SINGLE + "/console/objects")
+    public ResponseEntity<?> getObjects(@PathVariable UUID id, @RequestParam(required = false) String namespace,
+                                        @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                        Authentication user) {
+        return ResponseEntity.ok(console.objects(caller(id, authHeader, user), namespace));
+    }
+
+    @GetMapping(SINGLE + "/console/data")
+    public ResponseEntity<?> getData(@PathVariable UUID id, @RequestParam(required = false) String namespace, @RequestParam String objectName,
+                                     @RequestParam(required = false) String cursor, @RequestParam(required = false) Integer pageSize,
+                                     @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                     Authentication user) {
+        return ResponseEntity.ok(console.data(caller(id, authHeader, user), namespace, objectName, cursor, pageSize));
+    }
+
+    @PostMapping({SINGLE + "/console/query", SINGLE_ALIAS + "/console/query"})
+    public ResponseEntity<?> runQuery(@PathVariable UUID id, @RequestBody QueryRequest request,
+                                      @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                      Authentication user) {
+        return ResponseEntity.ok(console.query(caller(id, authHeader, user), request.query()));
+    }
+
+    private Caller caller(UUID id, String authHeader, Authentication user) {
+        requireOwner(id, user);
+        return new Caller(id.toString(), requireSingle(id), authHeader);
     }
 
     @GetMapping(CLUSTER + "/logs")
