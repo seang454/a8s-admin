@@ -192,6 +192,27 @@ public class WorkspaceOwnershipGuard {
         return allowed;
     }
 
+    /**
+     * The shared cluster for callers who did not choose one of their own, as its agent name. Empty when none of
+     * those offered to their plan is running.
+     */
+    public Optional<String> findSharedCluster(Authentication authentication) {
+        String tokenValue = extractBearerToken(authentication);
+        if (tokenValue == null || tokenValue.isBlank()) {
+            return Optional.empty();
+        }
+        for (JsonNode cluster : fetchList("/api/v1/clusters?includeManaged=true", tokenValue)) {
+            String status = cluster.path("status").asText();
+            // SELL: kept for one customer who buys it. Administrators see those as well.
+            if ("MANAGED".equalsIgnoreCase(cluster.path("ownershipType").asText())
+                    && !"SELL".equalsIgnoreCase(cluster.path("planTierTag").asText())
+                    && ("ACTIVE".equals(status) || "CONNECTED".equals(status))) {
+                return Optional.of("cluster-" + cluster.path("id").asText());
+            }
+        }
+        return Optional.empty();
+    }
+
     /** True only for the caller's own clusters. A shared one can be deployed to, but it is not theirs to change. */
     public boolean ownsCluster(String clusterId, Authentication authentication) {
         if (TenantSecurityUtils.isAdmin(authentication)) {

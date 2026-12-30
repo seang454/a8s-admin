@@ -36,6 +36,9 @@ import java.util.UUID;
 @Slf4j
 public class DatabaseDeploymentController {
 
+    static final String NO_SHARED_CLUSTER =
+            "No shared cluster is available right now. Choose one of your own clusters, or try again later.";
+
     private final DeployDatabaseUseCase deployDatabaseUseCase;
     private final GetDatabaseDeploymentUseCase getDatabaseDeploymentUseCase;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
@@ -72,7 +75,13 @@ public class DatabaseDeploymentController {
         String targetCluster = StringUtils.hasText(request.targetClusterName())
                 ? request.targetClusterName().trim()
                 : (StringUtils.hasText(request.targetClusterId()) ? request.targetClusterId().trim() : "");
-        boolean useGitOps = gitOpsDbClusterUseCase != null && StringUtils.hasText(targetCluster);
+        if (gitOpsDbClusterUseCase != null && targetCluster.isEmpty()) {
+            targetCluster = workspaceOwnershipGuard.findSharedCluster(authentication).orElse("");
+            if (targetCluster.isEmpty()) {
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", NO_SHARED_CLUSTER));
+            }
+        }
+        boolean useGitOps = gitOpsDbClusterUseCase != null;
         if (useGitOps && !workspaceOwnershipGuard.canUseCluster(targetCluster, authentication)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
                     "message", "You cannot deploy to this cluster. Choose one of your own clusters or a shared one."));
@@ -153,12 +162,15 @@ public class DatabaseDeploymentController {
 
     /** How many more databases with a port of their own can be public, and whether the caller opens those ports. */
     @GetMapping("/public-ports")
-    public ResponseEntity<?> getPublicPorts(@RequestParam String targetCluster, Authentication authentication) {
+    public ResponseEntity<?> getPublicPorts(@RequestParam(required = false) String targetCluster, Authentication authentication) {
+        if (!StringUtils.hasText(targetCluster)) {
+            targetCluster = workspaceOwnershipGuard.findSharedCluster(authentication).orElse(null);
+        }
+        if (targetCluster == null || gitOpsDbClusterUseCase == null) {
+            return ResponseEntity.notFound().build();
+        }
         if (!workspaceOwnershipGuard.canUseCluster(targetCluster, authentication)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
-        }
-        if (gitOpsDbClusterUseCase == null) {
-            return ResponseEntity.notFound().build();
         }
         GitOpsDbClusterUseCase.PublicPorts ports = gitOpsDbClusterUseCase.findPublicPorts(targetCluster);
         return ResponseEntity.ok(Map.of(

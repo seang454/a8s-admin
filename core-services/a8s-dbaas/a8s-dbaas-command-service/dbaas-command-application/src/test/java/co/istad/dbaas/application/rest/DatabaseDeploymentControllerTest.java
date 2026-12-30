@@ -59,9 +59,35 @@ class DatabaseDeploymentControllerTest {
     }
 
     private int deployTo(String namespace) {
+        return deployTo(namespace, "cluster-1");
+    }
+
+    private int deployTo(String namespace, String cluster) {
         return controller.deployDatabase(new DeployDatabaseRequest(workspaceId, "shop", DatabaseEngine.MYSQL, "8.4",
-                DatabaseTopology.STANDALONE, ResourceProfile.SMALL_1C_2G, "10Gi", null, "cluster-1", namespace,
-                "shop", "shop_user", "secret", null), user).getStatusCode().value();
+                DatabaseTopology.STANDALONE, ResourceProfile.SMALL_1C_2G, "10Gi", null, cluster, namespace,
+                "shop", "shop_user", "secret", true), user).getStatusCode().value();
+    }
+
+    @Test
+    void withoutAChosenClusterTheDatabaseGoesToASharedOne() {
+        when(ownership.findSharedCluster(user)).thenReturn(Optional.of("cluster-1"));
+        assertEquals(201, deployTo("ws-mine", null));
+        verify(gitOps).deploySingleDatabase(eq("ws-mine"), argThat(payload ->
+                "cluster-1".equals(payload.get("targetClusterName")) && Boolean.TRUE.equals(payload.get("externalAccess"))));
+
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime);
+        when(gitOps.findTargetCluster(any())).thenReturn(Optional.empty());
+        when(gitOps.deployClusterDatabase(any(), any())).thenReturn(Map.of());
+        assertEquals(201, clusters.deployClusterDatabase("ws-mine", Map.of(), user).getStatusCode().value());
+        verify(gitOps).deployClusterDatabase("ws-mine", Map.of("targetClusterName", "cluster-1"));
+    }
+
+    @Test
+    void withoutASharedClusterNothingIsCreated() {
+        when(ownership.findSharedCluster(user)).thenReturn(Optional.empty());
+        assertEquals(503, deployTo("ws-mine", " "));
+        verify(deployments, never()).deployDatabase(any());
+        assertEquals(404, controller.getPublicPorts(null, user).getStatusCode().value());
     }
 
     @Test

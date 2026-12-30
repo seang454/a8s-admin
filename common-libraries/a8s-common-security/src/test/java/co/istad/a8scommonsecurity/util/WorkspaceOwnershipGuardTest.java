@@ -25,6 +25,7 @@ class WorkspaceOwnershipGuardTest {
 
     private HttpServer gateway;
     private volatile int status = 200;
+    private volatile String sharedClusterState = "\"status\":\"ACTIVE\",\"planTierTag\":\"ALL\"";
     private WorkspaceOwnershipGuard guard;
     private final Authentication user = caller("ROLE_USER");
 
@@ -33,7 +34,7 @@ class WorkspaceOwnershipGuardTest {
         gateway = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         gateway.createContext("/", exchange -> {
             String body = exchange.getRequestURI().getPath().equals("/api/v1/clusters")
-                    ? "[{\"id\":\"" + MY_CLUSTER + "\",\"ownershipType\":\"BYOC\"},{\"id\":\"" + SHARED_CLUSTER + "\",\"ownershipType\":\"MANAGED\"}]"
+                    ? "[{\"id\":\"" + MY_CLUSTER + "\",\"ownershipType\":\"BYOC\"},{\"id\":\"" + SHARED_CLUSTER + "\",\"ownershipType\":\"MANAGED\"," + sharedClusterState + "}]"
                     : "[{\"id\":\"" + MY_WORKSPACE_ID + "\",\"namespace\":\"ws-mine\"}]";
             byte[] response = body.getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(status, response.length);
@@ -74,6 +75,16 @@ class WorkspaceOwnershipGuardTest {
         assertTrue(guard.ownsCluster(SHARED_CLUSTER, caller("ROLE_ADMIN")));
         status = 503;
         assertFalse(guard.ownsCluster(MY_CLUSTER, user));
+    }
+
+    @Test
+    void whoeverChoosesNoClusterGetsARunningSharedOne() {
+        assertEquals(Optional.of("cluster-" + SHARED_CLUSTER), guard.findSharedCluster(user));
+        for (String notUsable : new String[]{
+                "\"status\":\"DISCONNECTED\",\"planTierTag\":\"ALL\"", "\"status\":\"ACTIVE\",\"planTierTag\":\"SELL\""}) {
+            sharedClusterState = notUsable;
+            assertEquals(Optional.empty(), guard.findSharedCluster(user));
+        }
     }
 
     @Test
