@@ -3,6 +3,8 @@ package co.istad.dbaas.application.rest;
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.dbaas.application.dto.DeployDatabaseRequest;
+import co.istad.dbaas.application.dto.DatabaseDeploymentResponse;
+import co.istad.dbaas.application.service.DatabaseRuntimeService;
 import co.istad.dbaas.domain.aggregate.DatabaseDeploymentAggregate;
 import co.istad.dbaas.domain.enums.DatabaseEngine;
 import co.istad.dbaas.domain.enums.DatabaseTopology;
@@ -17,11 +19,14 @@ import org.springframework.security.authentication.TestingAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -36,8 +41,9 @@ class DatabaseDeploymentControllerTest {
     private final WorkspaceOwnershipGuard ownership = mock(WorkspaceOwnershipGuard.class);
     private final PlanEntitlementGuard plan = mock(PlanEntitlementGuard.class);
     private final GitOpsDbClusterUseCase gitOps = mock(GitOpsDbClusterUseCase.class);
+    private final DatabaseRuntimeService runtime = spy(new DatabaseRuntimeService());
     private final DatabaseDeploymentController controller =
-            new DatabaseDeploymentController(deployments, lookup, ownership, plan);
+            new DatabaseDeploymentController(deployments, lookup, ownership, plan, runtime);
 
     @BeforeEach
     void setUp() {
@@ -55,7 +61,7 @@ class DatabaseDeploymentControllerTest {
     private int deployTo(String namespace) {
         return controller.deployDatabase(new DeployDatabaseRequest(workspaceId, "shop", DatabaseEngine.MYSQL, "8.4",
                 DatabaseTopology.STANDALONE, ResourceProfile.SMALL_1C_2G, "10Gi", null, "cluster-1", namespace,
-                "shop", "shop_user", "secret"), user).getStatusCode().value();
+                "shop", "shop_user", "secret", null), user).getStatusCode().value();
     }
 
     @Test
@@ -73,6 +79,55 @@ class DatabaseDeploymentControllerTest {
     void aSuccessfulDeployIsKept() {
         assertEquals(201, deployTo("ws-mine"));
         verify(deployments, never()).deleteDatabase(any());
+    }
+
+    private static final Map<String, Object> DETAILS = Map.of("releaseName", "shop", "chartName", "a8s-postgresql",
+            "namespace", "ws-mine", "targetClusterName", "cluster-1", "engine", "POSTGRESQL", "username", "shop_user",
+            "databaseName", "shop_data", "serviceHost", "shop.ws-mine.svc", "servicePort", 5432);
+
+    private DatabaseDeploymentResponse show(Map<String, Object> details, boolean ready) {
+        when(gitOps.findSingleDatabase(id.toString())).thenReturn(Optional.of(details));
+        doReturn(List.of(Map.of("ready", ready, "labels", Map.of(
+                "app.kubernetes.io/instance", "shop", "app.kubernetes.io/name", "a8s-postgresql"))))
+                .when(runtime).fetchPods("ws-mine", "cluster-1", "Bearer mine");
+        return controller.getDatabaseById(id, "Bearer mine", user).getBody();
+    }
+
+    @Test
+    void theRealStateAndConnectionAreShown() {
+        DatabaseDeploymentResponse shown = show(DETAILS, true);
+        assertEquals("RUNNING", shown.status());
+        assertEquals("shop_user", shown.username());
+        assertEquals("shop_data", shown.databaseName());
+        assertEquals("shop.ws-mine.svc", shown.serviceHost());
+        assertEquals(5432, shown.servicePort());
+        assertEquals(List.of(), shown.publicHostnames());
+        assertNull(shown.publicReady());
+        assertEquals("PROVISIONING", show(DETAILS, false).status());
+    }
+
+    @Test
+    void thePublicAddressIsOnlyCalledReadyWhenItWasSeenWorking() {
+        Map<String, Object> details = new HashMap<>(DETAILS);
+        details.put("externalHost", "shop-db-ws-mine.example.test");
+        details.put("externalPort", 443);
+        doReturn(true).when(runtime).acceptsPublicConnections("shop-db-ws-mine.example.test", 443, "POSTGRESQL");
+
+        assertEquals(true, show(details, true).publicReady());
+        assertEquals(443, show(details, true).publicPort());
+        assertEquals(false, show(details, false).publicReady());
+    }
+
+    @Test
+    void aNamespaceIsAskedForOnlyOnceForTheWholeList() {
+        DatabaseDeploymentAggregate database = lookup.getDatabaseById(id).orElseThrow();
+        when(lookup.getDatabasesByWorkspaceId(workspaceId)).thenReturn(List.of(database, database));
+        when(gitOps.findSingleDatabase(id.toString())).thenReturn(Optional.of(DETAILS));
+        doReturn(null).when(runtime).fetchPods(any(), any(), any());
+
+        List<DatabaseDeploymentResponse> shown = controller.getDatabasesByWorkspace(workspaceId, "Bearer mine", user).getBody();
+        assertEquals(List.of("UNKNOWN", "UNKNOWN"), shown.stream().map(DatabaseDeploymentResponse::status).toList());
+        verify(runtime, times(1)).fetchPods(any(), any(), any());
     }
 
     @Test

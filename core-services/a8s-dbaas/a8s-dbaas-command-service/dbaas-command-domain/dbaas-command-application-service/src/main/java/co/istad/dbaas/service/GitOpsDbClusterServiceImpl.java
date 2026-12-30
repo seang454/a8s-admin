@@ -24,6 +24,10 @@ import java.util.*;
 @Slf4j
 public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
+    /** Their encrypted connections can share port 443 with the websites, so no other port has to be opened. */
+    private static final Set<String> PUBLIC_SINGLE_ENGINES = Set.of("POSTGRESQL", "MONGODB", "REDIS");
+    private static final int PUBLIC_PORT = 443;
+
     private final GitOpsRepositoryPort gitOpsRepositoryPort;
     private final GitOpsDeploymentRegistryPort registry;
 
@@ -195,15 +199,22 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             throw new IllegalArgumentException("Choose a username other than 'root': MySQL creates that account itself.");
         }
 
+        String version = firstNonBlank(asString(databaseMap.get("version")), "16");
+        String storageSize = firstNonBlank(asString(databaseMap.get("storageSize")), "10Gi");
+        String databaseName = firstNonBlank(asString(databaseMap.get("databaseName")), releaseName.replace("-", "_"));
+        if (engine.equals("REDIS") && !databaseName.matches("[0-9]|1[0-5]")) {
+            databaseName = "0"; // its databases have numbers instead of names
+        }
+        String password = resolvePassword(engine, rawString(databaseMap.get("password")));
+        String externalHost = asBoolean(payload.get("externalAccess"), false)
+                ? publicHost(engine, releaseName, normalizedNamespace, targetClusterName, username, password)
+                : null;
+
         String valuesYaml = DatabaseValuesRenderer.renderSingle(new DatabaseValuesRenderer.Single(
-                engine, releaseName,
-                firstNonBlank(asString(databaseMap.get("version")), "16"),
-                firstNonBlank(asString(databaseMap.get("databaseName")), releaseName.replace("-", "_")),
-                username,
-                resolvePassword(engine, rawString(databaseMap.get("password"))),
-                firstNonBlank(asString(databaseMap.get("storageSize")), "10Gi"),
+                engine, releaseName, version, databaseName, username, password, storageSize,
                 asString(databaseMap.get("storageClass")),
-                DatabaseValuesRenderer.Resources.forSingle(engine, asString(databaseMap.get("profile")))
+                DatabaseValuesRenderer.Resources.forSingle(engine, asString(databaseMap.get("profile"))),
+                externalHost
         ));
 
         String gitopsPath = String.format(
@@ -229,6 +240,15 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         record.put("namespace", normalizedNamespace);
         record.put("targetClusterName", targetClusterName);
         record.put("chartName", chartName);
+        record.put("engine", engine);
+        record.put("databaseName", databaseName);
+        record.put("username", username);
+        record.put("serviceHost", releaseName + "." + normalizedNamespace + ".svc");
+        record.put("servicePort", defaultPortForEngine(engine));
+        record.put("externalAccess", externalHost != null);
+        record.put("externalHost", externalHost);
+        record.put("externalPort", externalHost != null ? PUBLIC_PORT : null);
+        record.put("createdAt", Instant.now().toString());
         record.put("gitopsRepo", gitOpsRepositoryPort.getSingleDbRepoUrl());
         record.put("gitopsPath", gitopsPath);
         record.put("applicationPath", applicationPath);
@@ -238,6 +258,38 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         registry.save(new Entry(Kind.SINGLE, asString(payload.get("deploymentId")), targetClusterName,
                 normalizedNamespace, releaseName, record));
         return record;
+    }
+
+    @Override
+    public Optional<Map<String, Object>> findSingleDatabase(String deploymentId) {
+        return registry.findByDeploymentId(deploymentId)
+                .filter(entry -> entry.kind() == Kind.SINGLE)
+                .map(Entry::details);
+    }
+
+    /**
+     * The address under which everybody can reach the database, so only a strong password may protect it.
+     * "-db-" keeps it apart from the address of an app with the same name.
+     */
+    private String publicHost(
+            String engine, String releaseName, String namespace, String targetClusterName, String username, String password
+    ) {
+        if (!PUBLIC_SINGLE_ENGINES.contains(engine)) {
+            throw new IllegalArgumentException("Internet access is available for PostgreSQL, MongoDB and Redis.");
+        }
+        if (!username.matches("[A-Za-z0-9_.-]+")) {
+            throw new IllegalArgumentException("Use only letters, numbers, dots, hyphens and underscores in the username.");
+        }
+        if (password.length() < 12 || !password.matches("(?s)(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9]).*")
+                || password.toLowerCase(Locale.ROOT).contains(username.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException(
+                    "A database on the internet needs a password with at least 12 characters, upper and lower case letters and a number, without the username in it.");
+        }
+        String label = releaseName + "-db-" + namespace;
+        if (label.length() > 63) {
+            throw new IllegalArgumentException("This name is too long for an internet address. Use a shorter name.");
+        }
+        return label + "." + resolveClusterDomain(targetClusterName, null);
     }
 
     @Override

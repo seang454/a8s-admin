@@ -40,5 +40,8 @@ public record DeployDatabaseRequest(
 
         String username,
 
-        String password
+        String password,
+
+        /** Whether the database gets a public address; null means no. */
+        Boolean externalAccess
 ) {}

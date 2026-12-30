@@ -45,7 +45,7 @@ final class DatabaseValuesRenderer {
 
     record Single(
             String engine, String releaseName, String version, String databaseName, String username, String password,
-            String storageSize, String storageClass, Resources resources
+            String storageSize, String storageClass, Resources resources, String externalHost
     ) {}
 
     record Cluster(
@@ -85,13 +85,17 @@ final class DatabaseValuesRenderer {
         if (db.storageClass() != null && !db.storageClass().isBlank()) {
             persistence.put("storageClassName", db.storageClass());
         }
-        return toYaml("Managed by A8S (gitops-db-single)", map(
+        Map<String, Object> values = map(
                 "fullnameOverride", db.releaseName(),
                 "image", map("tag", db.version()),
                 "auth", auth,
                 "persistence", persistence,
                 "resources", db.resources().toValues(),
-                "networkPolicy", map("enabled", false)));
+                "networkPolicy", map("enabled", false));
+        if (db.externalHost() != null) {
+            values.put("externalAccess", map("enabled", true, "host", db.externalHost()));
+        }
+        return toYaml("Managed by A8S (gitops-db-single)", values);
     }
 
     static String renderCluster(Cluster db) {

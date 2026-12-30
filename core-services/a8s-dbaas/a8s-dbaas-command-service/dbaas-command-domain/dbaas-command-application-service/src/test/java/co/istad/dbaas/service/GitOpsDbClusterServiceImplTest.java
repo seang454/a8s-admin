@@ -115,6 +115,53 @@ class GitOpsDbClusterServiceImplTest {
                 .forEach(name -> assertFalse(values.getProperty(name).isBlank(), name + " is empty"));
     }
 
+    private static Map<String, Object> publicPayload(String engine, String username, String password) {
+        Map<String, Object> payload = singlePayload(engine);
+        payload.put("externalAccess", true);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> database = (Map<String, Object>) payload.get("database");
+        database.put("username", username);
+        database.put("password", password);
+        return payload;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"POSTGRESQL", "MONGODB", "REDIS"})
+    void aDatabaseIsPublicOnlyWhenAskedFor(String engine) throws Exception {
+        Map<String, Object> privateOne = service.deploySingleDatabase(NAMESPACE, singlePayload(engine));
+        assertNull(committed(privateOne).getProperty("externalAccess.enabled"));
+        assertNull(privateOne.get("externalHost"));
+
+        registry = new InMemoryRegistry();
+        service = newService();
+        Map<String, Object> publicOne = service.deploySingleDatabase(NAMESPACE, publicPayload(engine, "shop_user", "Long-Enough-2026"));
+        String host = "shop-" + engine.toLowerCase() + "-db-" + NAMESPACE + ".c-87c87dd4.seang.shop";
+        assertEquals("true", committed(publicOne).getProperty("externalAccess.enabled"));
+        assertEquals(host, committed(publicOne).getProperty("externalAccess.host"));
+        Map<String, Object> known = service.findSingleDatabase("id-" + engine).orElseThrow();
+        assertEquals(host, known.get("externalHost"));
+        assertEquals(443, known.get("externalPort"));
+        assertFalse(known.toString().contains("Long-Enough-2026"));
+    }
+
+    @Test
+    void aPublicDatabaseNeedsAStrongPassword() {
+        for (String weak : List.of("Short1A", "alllowercase123", "NoNumbersInHere", "Shop_User12345")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> service.deploySingleDatabase(NAMESPACE, publicPayload("POSTGRESQL", "shop_user", weak)), weak);
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> service.deploySingleDatabase(NAMESPACE, publicPayload("REDIS", "x on nopass", "Long-Enough-2026")));
+        for (String engine : List.of("MYSQL", "CASSANDRA")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> service.deploySingleDatabase(NAMESPACE, publicPayload(engine, "shop_user", "Long-Enough-2026")));
+        }
+        Map<String, Object> tooLong = publicPayload("POSTGRESQL", "shop_user", "Long-Enough-2026");
+        tooLong.put("releaseName", "a".repeat(50));
+        assertThrows(IllegalArgumentException.class, () -> service.deploySingleDatabase(NAMESPACE, tooLong));
+        assertTrue(files.isEmpty());
+    }
+
     @Test
     void theApplicationIsPlacedWhereTheClustersAgentLooks() {
         Map<String, Object> single = service.deploySingleDatabase(NAMESPACE, singlePayload("MYSQL"));

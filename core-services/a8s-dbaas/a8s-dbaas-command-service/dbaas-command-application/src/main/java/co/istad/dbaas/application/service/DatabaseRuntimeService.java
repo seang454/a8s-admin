@@ -1,0 +1,143 @@
+package co.istad.dbaas.application.service;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.UriComponentsBuilder;
+
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/** What the cluster says about a single database. That its files were saved does not mean that it runs. */
+@Service
+@Slf4j
+public class DatabaseRuntimeService {
+
+    /** PROVISIONING: not running yet. UNKNOWN: the cluster could not be asked. */
+    public enum State { RUNNING, PROVISIONING, FAILED, UNKNOWN }
+
+    /** @param reason as Kubernetes names it; empty when there is nothing to explain */
+    public record Runtime(State state, String message, String reason) {}
+
+    private static final Set<String> BROKEN = Set.of("CrashLoopBackOff", "Error", "OOMKilled", "ContainerCannotRun", "RunContainerError",
+            "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError");
+    /** A new disk and image take a few minutes, during which it is normal that nothing runs. */
+    private static final Duration PATIENCE = Duration.ofMinutes(10);
+    private static final int PUBLIC_CHECK_TIMEOUT_MS = 3_000;
+
+    private final RestTemplate restTemplate;
+
+    @Value("${cluster.service-url:http://localhost:20260}")
+    private String clusterServiceUrl = "http://localhost:20260";
+
+    public DatabaseRuntimeService() {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(3_000);
+        factory.setReadTimeout(8_000);
+        restTemplate = new RestTemplate(factory);
+    }
+
+    /** All pods of a namespace on one cluster; null when the cluster could not be asked. */
+    @SuppressWarnings("unchecked")
+    public List<Map<String, Object>> fetchPods(String namespace, String targetClusterName, String authHeader) {
+        try {
+            URI uri = UriComponentsBuilder.fromUriString(clusterServiceUrl.replaceAll("/+$", "") + "/api/v1/clusters/namespace-pods")
+                    .queryParam("namespace", "{namespace}").queryParam("clusterId", "{clusterId}")
+                    .encode().buildAndExpand(namespace, targetClusterName.replaceFirst("^cluster-", "")).toUri();
+            HttpHeaders headers = new HttpHeaders();
+            if (StringUtils.hasText(authHeader)) {
+                headers.set(HttpHeaders.AUTHORIZATION, authHeader);
+            }
+            Map<String, Object> body = restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<>(headers), Map.class).getBody();
+            return body != null && Boolean.TRUE.equals(body.get("reachable")) && body.get("pods") instanceof List<?> pods
+                    ? (List<Map<String, Object>>) pods : null;
+        } catch (RuntimeException ex) {
+            log.warn("Could not ask the cluster for the pods of {}: {}", namespace, ex.getMessage());
+            return null;
+        }
+    }
+
+    public Runtime read(Map<String, Object> database, List<Map<String, Object>> namespacePods, Instant now) {
+        if (namespacePods == null) {
+            return new Runtime(State.UNKNOWN, "The cluster cannot be reached right now, so A8S does not know whether the database runs.", "");
+        }
+        Map<String, Object> pod = namespacePods.stream()
+                .filter(candidate -> candidate.get("labels") instanceof Map<?, ?> labels
+                        && Objects.equals(labels.get("app.kubernetes.io/instance"), database.get("releaseName"))
+                        && Objects.equals(labels.get("app.kubernetes.io/name"), database.get("chartName")))
+                .max(Comparator.comparing(candidate -> text(candidate.get("creationTimestamp"))))
+                .orElse(null);
+        if (pod == null) {
+            return isOlderThanPatience(text(database.get("createdAt")), now)
+                    ? new Runtime(State.FAILED, "The database was not created on the cluster. Check that Argo CD is running there.", "")
+                    : new Runtime(State.PROVISIONING, "Waiting for the cluster to create the database.", "");
+        }
+        if (Boolean.TRUE.equals(pod.get("ready"))) {
+            return new Runtime(State.RUNNING, "The database is running.", "");
+        }
+        String reason = text(pod.get("reason"));
+        if (BROKEN.contains(reason) || pod.get("restarts") instanceof Number restarts && restarts.intValue() > 1) {
+            return new Runtime(State.FAILED, switch (reason) {
+                case "OOMKilled" -> "The database needs more memory than its size allows.";
+                case "ImagePullBackOff", "ErrImagePull", "InvalidImageName" -> "The cluster cannot download this database version.";
+                default -> "The database starts but stops again.";
+            }, reason);
+        }
+        if (reason.equals("Unschedulable") && isOlderThanPatience(text(pod.get("creationTimestamp")), now)) {
+            return new Runtime(State.FAILED, "The cluster has no room for the database. It needs more free CPU, memory or storage.", reason);
+        }
+        return new Runtime(State.PROVISIONING, "The database is starting.", reason);
+    }
+
+    /** Whether the public address accepts encrypted connections and shows a valid certificate for its name. */
+    public boolean acceptsPublicConnections(String host, int port, String engine) {
+        try (Socket plain = new Socket()) {
+            plain.connect(new InetSocketAddress(host, port), PUBLIC_CHECK_TIMEOUT_MS);
+            plain.setSoTimeout(PUBLIC_CHECK_TIMEOUT_MS);
+            try (SSLSocket encrypted = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault()).createSocket(plain, host, port, true)) {
+                SSLParameters parameters = encrypted.getSSLParameters();
+                parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                if ("POSTGRESQL".equals(engine)) {
+                    parameters.setApplicationProtocols(new String[]{"postgresql"});
+                }
+                encrypted.setSSLParameters(parameters);
+                encrypted.startHandshake();
+                return true;
+            }
+        } catch (IOException ex) {
+            log.info("The public address {}:{} does not work yet: {}", host, port, ex.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean isOlderThanPatience(String timestamp, Instant now) {
+        try {
+            return Instant.parse(timestamp).plus(PATIENCE).isBefore(now);
+        } catch (DateTimeParseException ex) {
+            return false;
+        }
+    }
+
+    private static String text(Object value) {
+        return value == null ? "" : value.toString();
+    }
+}

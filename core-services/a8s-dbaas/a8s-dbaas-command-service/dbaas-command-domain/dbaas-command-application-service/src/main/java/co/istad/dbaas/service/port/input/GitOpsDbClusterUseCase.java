@@ -16,6 +16,9 @@ public interface GitOpsDbClusterUseCase {
 
     Map<String, Object> deploySingleDatabase(String namespace, Map<String, Object> payload);
 
+    /** What is known of a single database, without its password. Empty when it was not deployed with GitOps. */
+    Optional<Map<String, Object>> findSingleDatabase(String deploymentId);
+
     /** Removes the GitOps file of a database_deployments row, whether it is a single database or a cluster. */
     Map<String, Object> deleteDatabaseDeployment(String deploymentId, String namespace, String releaseName, String engine, String targetClusterNameOverride);
 

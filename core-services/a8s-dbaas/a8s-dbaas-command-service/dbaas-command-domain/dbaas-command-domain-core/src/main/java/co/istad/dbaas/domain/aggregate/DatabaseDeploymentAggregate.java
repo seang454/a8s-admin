@@ -61,7 +61,8 @@ public class DatabaseDeploymentAggregate extends AggregateRoot<UUID> {
                 .topology(command.topology() != null ? command.topology() : DatabaseTopology.STANDALONE)
                 .profile(command.profile() != null ? command.profile() : ResourceProfile.DEV_SHARED)
                 .storageSize(command.storageSize() != null ? command.storageSize() : "10Gi")
-                .status(DatabaseStatus.RUNNING)
+                // Only the cluster can say whether it runs.
+                .status(DatabaseStatus.PROVISIONING)
                 .deployedAt(Instant.now())
                 .build();
 

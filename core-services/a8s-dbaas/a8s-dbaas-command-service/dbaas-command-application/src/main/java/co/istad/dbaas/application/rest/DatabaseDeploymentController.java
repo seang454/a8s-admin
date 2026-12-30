@@ -4,7 +4,9 @@ import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.dbaas.application.dto.DatabaseDeploymentResponse;
 import co.istad.dbaas.application.dto.DeployDatabaseRequest;
+import co.istad.dbaas.application.service.DatabaseRuntimeService;
 import co.istad.dbaas.domain.aggregate.DatabaseDeploymentAggregate;
+import co.istad.dbaas.domain.enums.DatabaseStatus;
 import co.istad.dbaas.service.DatabaseAlreadyExistsException;
 import co.istad.dbaas.service.port.input.DeployDatabaseUseCase;
 import co.istad.dbaas.service.port.input.GetDatabaseDeploymentUseCase;
@@ -13,17 +15,20 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping({"/api/v1/databases", "/api/v1/database-deployments"})
@@ -35,6 +40,7 @@ public class DatabaseDeploymentController {
     private final GetDatabaseDeploymentUseCase getDatabaseDeploymentUseCase;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final PlanEntitlementGuard planEntitlementGuard;
+    private final DatabaseRuntimeService runtimeService;
 
     @Autowired(required = false)
     private GitOpsDbClusterUseCase gitOpsDbClusterUseCase;
@@ -99,6 +105,7 @@ public class DatabaseDeploymentController {
                 dbPayload.put("releaseName", request.name());
                 dbPayload.put("targetClusterId", request.targetClusterId());
                 dbPayload.put("targetClusterName", targetCluster);
+                dbPayload.put("externalAccess", Boolean.TRUE.equals(request.externalAccess()));
                 Map<String, Object> dbSpec = new LinkedHashMap<>();
                 dbSpec.put("engine", request.engine() != null ? request.engine().name() : "POSTGRESQL");
                 dbSpec.put("version", request.version());
@@ -138,12 +145,16 @@ public class DatabaseDeploymentController {
             }
         }
 
-        return ResponseEntity.status(HttpStatus.CREATED).body(DatabaseDeploymentResponse.from(aggregate));
+        Map<String, Object> details = detailsOf(aggregate);
+        // Just asked for, so there is nothing to see on the cluster yet.
+        return ResponseEntity.status(HttpStatus.CREATED).body(DatabaseDeploymentResponse.from(
+                aggregate, details, runtimeService.read(details, List.of(), Instant.now()), null));
     }
 
     @GetMapping("/{id}")
     public ResponseEntity<DatabaseDeploymentResponse> getDatabaseById(
             @PathVariable UUID id,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         return getDatabaseDeploymentUseCase.getDatabaseById(id)
@@ -151,7 +162,14 @@ public class DatabaseDeploymentController {
                     if (!workspaceOwnershipGuard.canAccessWorkspace(db.getWorkspaceId(), authentication)) {
                         return ResponseEntity.status(HttpStatus.FORBIDDEN).<DatabaseDeploymentResponse>build();
                     }
-                    return ResponseEntity.ok(DatabaseDeploymentResponse.from(db));
+                    Map<String, Object> details = detailsOf(db);
+                    DatabaseRuntimeService.Runtime runtime = runtimeService.read(details, podsFor(details, authHeader), Instant.now());
+                    Boolean publicReady = null;
+                    if (details.get("externalHost") instanceof String host && details.get("externalPort") instanceof Number port) {
+                        publicReady = runtime.state() == DatabaseRuntimeService.State.RUNNING
+                                && runtimeService.acceptsPublicConnections(host, port.intValue(), String.valueOf(details.get("engine")));
+                    }
+                    return ResponseEntity.ok(DatabaseDeploymentResponse.from(db, details, runtime, publicReady));
                 })
                 .orElse(ResponseEntity.notFound().build());
     }
@@ -159,16 +177,38 @@ public class DatabaseDeploymentController {
     @GetMapping("/workspace/{workspaceId}")
     public ResponseEntity<List<DatabaseDeploymentResponse>> getDatabasesByWorkspace(
             @PathVariable UUID workspaceId,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         if (!workspaceOwnershipGuard.canAccessWorkspace(workspaceId, authentication)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
+        // All databases of a workspace usually share one namespace, so it is asked for only once.
+        Map<List<Object>, List<Map<String, Object>>> podsByNamespace = new HashMap<>();
         List<DatabaseDeploymentResponse> responses = getDatabaseDeploymentUseCase.getDatabasesByWorkspaceId(workspaceId)
                 .stream()
-                .map(DatabaseDeploymentResponse::from)
-                .collect(Collectors.toList());
+                .filter(db -> db.getStatus() != DatabaseStatus.TERMINATED)
+                .map(db -> {
+                    Map<String, Object> details = detailsOf(db);
+                    List<Object> key = Arrays.asList(details.get("targetClusterName"), details.get("namespace"));
+                    if (!podsByNamespace.containsKey(key)) {
+                        podsByNamespace.put(key, podsFor(details, authHeader));
+                    }
+                    return DatabaseDeploymentResponse.from(
+                            db, details, runtimeService.read(details, podsByNamespace.get(key), Instant.now()), null);
+                })
+                .toList();
         return ResponseEntity.ok(responses);
+    }
+
+    private Map<String, Object> detailsOf(DatabaseDeploymentAggregate db) {
+        return gitOpsDbClusterUseCase == null ? Map.of()
+                : gitOpsDbClusterUseCase.findSingleDatabase(String.valueOf(db.getId())).orElse(Map.of());
+    }
+
+    private List<Map<String, Object>> podsFor(Map<String, Object> details, String authHeader) {
+        return details.get("namespace") instanceof String namespace && details.get("targetClusterName") instanceof String cluster
+                ? runtimeService.fetchPods(namespace, cluster, authHeader) : null;
     }
 
     @DeleteMapping("/{id}")
