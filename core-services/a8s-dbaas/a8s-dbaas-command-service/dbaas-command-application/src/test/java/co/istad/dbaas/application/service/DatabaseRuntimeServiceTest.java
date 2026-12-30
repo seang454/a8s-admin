@@ -64,6 +64,41 @@ class DatabaseRuntimeServiceTest {
         assertEquals(State.FAILED, service.read(old, List.of(), NOW).state());
     }
 
+    private static Map<String, Object> server(String name, boolean ready, String status) {
+        return Map.of("name", name, "ready", ready, "status", status, "creationTimestamp", "2026-12-30T09:59:00Z", "labels", Map.of());
+    }
+
+    @Test
+    void aClusterRunsWhenItsServersDo() {
+        Map<String, Object> cluster = new HashMap<>(Map.of("releaseName", "shop", "engine", "POSTGRESQL", "instances", 2,
+                "createdAt", "2026-12-30T09:58:00Z"));
+        Map<String, Object> job = new HashMap<>(server("shop-postgresql-1-initdb-abcde", false, "Running"));
+        job.put("labels", Map.of("job-name", "shop-postgresql-1-initdb"));
+        Map<String, Object> other = server("shop2-postgresql-1", true, "Running");
+        Map<String, Object> first = server("shop-postgresql-1", true, "Running");
+        Map<String, Object> second = server("shop-postgresql-2", true, "Running");
+
+        assertEquals(State.PROVISIONING, service.readCluster(cluster, List.of(other, job), NOW).runtime().state());
+        assertEquals(0, service.readCluster(cluster, List.of(other, job), NOW).readyServers());
+        assertEquals(State.PROVISIONING, service.readCluster(cluster, List.of(first), NOW).runtime().state());
+        assertEquals(State.RUNNING, service.readCluster(cluster, List.of(first, second,
+                server("shop-postgresql-1-initdb-abcde", false, "Succeeded")), NOW).runtime().state());
+        assertEquals(State.UNKNOWN, service.readCluster(cluster, null, NOW).runtime().state());
+
+        // it answers with one server, so it is no longer called starting after a while
+        cluster.put("createdAt", "2026-12-30T09:00:00Z");
+        var partly = service.readCluster(cluster, List.of(first), NOW);
+        assertEquals(State.RUNNING, partly.runtime().state());
+        assertEquals(1, partly.readyServers());
+        assertEquals(2, partly.servers());
+        assertNotEquals("The database is running.", partly.runtime().message());
+        assertEquals(State.FAILED, service.readCluster(cluster, List.of(), NOW).runtime().state());
+
+        Map<String, Object> broken = new HashMap<>(server("shop-postgresql-1", false, "Running"));
+        broken.put("reason", "CrashLoopBackOff");
+        assertEquals(State.FAILED, service.readCluster(cluster, List.of(broken, server("shop-postgresql-2", false, "Pending")), NOW).runtime().state());
+    }
+
     @Test
     void anAddressNobodyListensOnIsNotReady() {
         assertFalse(service.acceptsPublicConnections("localhost", 1, "POSTGRESQL"));

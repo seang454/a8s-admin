@@ -26,6 +26,8 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
     /** Their encrypted connections can share port 443 with the websites, so no other port has to be opened. */
     private static final Set<String> PUBLIC_SINGLE_ENGINES = Set.of("POSTGRESQL", "MONGODB", "REDIS");
+    /** Clients of the other clusters also have to reach every single server of them. */
+    private static final Set<String> PUBLIC_CLUSTER_ENGINES = Set.of("POSTGRESQL");
     private static final int PUBLIC_PORT = 443;
 
     private final GitOpsRepositoryPort gitOpsRepositoryPort;
@@ -89,15 +91,19 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 asString(payload.get("platformDomain")),
                 "seang.shop"
         );
-        String clusterDomain = resolveClusterDomain(targetClusterName, baseDomain);
-        String requestedHost = databaseMap.get("publicHostnames") instanceof List<?> hosts && !hosts.isEmpty()
-                ? asString(hosts.get(0))
-                : null;
-        boolean externalAccess = requestedHost != null || asBoolean(
+        // A requested host name is not used: on the port of the websites it could take over someone else's address.
+        boolean externalAccess = asBoolean(
                 payload.get("externalAccess") != null ? payload.get("externalAccess") : databaseMap.get("externalAccess"),
                 false
         );
-        String externalHost = externalAccess ? firstNonBlank(requestedHost, releaseName + "." + clusterDomain) : null;
+        String externalHost = null;
+        if (externalAccess) {
+            if (!PUBLIC_CLUSTER_ENGINES.contains(engine)) {
+                throw new IllegalArgumentException("Internet access is available for PostgreSQL clusters.");
+            }
+            externalHost = publicHost(releaseName + "-cluster-" + normalizedNamespace,
+                    resolveClusterDomain(targetClusterName, baseDomain), username, password);
+        }
 
         String valuesYaml = DatabaseValuesRenderer.renderCluster(new DatabaseValuesRenderer.Cluster(
                 engine, releaseName, asString(databaseMap.get("version")), instances, databaseName, username, password,
@@ -106,7 +112,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 asInt(asMap(databaseMap.get("mysql")).get("haproxySize"), 2),
                 asBoolean(backupMap.get("enabled"), false),
                 asString(backupMap.get("schedule")),
-                externalHost, clusterDomain
+                externalHost
         ));
 
         String gitopsPath = String.format(
@@ -140,7 +146,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         dbSummary.put("internalHost", internalHost);
         dbSummary.put("externalAccess", externalAccess);
         dbSummary.put("externalHost", externalHost);
-        dbSummary.put("externalPort", externalAccess ? port : null);
+        dbSummary.put("externalPort", externalAccess ? PUBLIC_PORT : null);
         dbSummary.put("publicHostnames", externalAccess ? List.of(externalHost) : List.of());
 
         Map<String, Object> record = new LinkedHashMap<>();
@@ -158,10 +164,19 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         record.put("readyPods", 0);
         record.put("totalPods", instances);
         record.put("servicePort", port);
+        record.put("serviceHost", internalHost);
         record.put("internalHost", internalHost);
+        record.put("databaseName", databaseName);
+        record.put("username", username);
+        record.put("version", asString(databaseMap.get("version")));
+        record.put("storage", storageSize);
+        record.put("storageType", storageClass);
+        record.put("instances", instances);
         record.put("externalAccess", externalAccess);
         record.put("externalHost", externalHost);
-        record.put("externalPort", externalAccess ? port : null);
+        record.put("externalPort", externalAccess ? PUBLIC_PORT : null);
+        record.put("publicHostnames", externalAccess ? List.of(externalHost) : List.of());
+        record.put("publicPort", externalAccess ? PUBLIC_PORT : null);
         record.put("gitopsRepo", gitOpsRepositoryPort.getRepoUrl());
         record.put("gitopsBranch", gitOpsRepositoryPort.getDefaultRevision());
         record.put("gitopsPath", gitopsPath);
@@ -206,9 +221,14 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             databaseName = "0"; // its databases have numbers instead of names
         }
         String password = resolvePassword(engine, rawString(databaseMap.get("password")));
-        String externalHost = asBoolean(payload.get("externalAccess"), false)
-                ? publicHost(engine, releaseName, normalizedNamespace, targetClusterName, username, password)
-                : null;
+        String externalHost = null;
+        if (asBoolean(payload.get("externalAccess"), false)) {
+            if (!PUBLIC_SINGLE_ENGINES.contains(engine)) {
+                throw new IllegalArgumentException("Internet access is available for PostgreSQL, MongoDB and Redis.");
+            }
+            externalHost = publicHost(releaseName + "-db-" + normalizedNamespace,
+                    resolveClusterDomain(targetClusterName, null), username, password);
+        }
 
         String valuesYaml = DatabaseValuesRenderer.renderSingle(new DatabaseValuesRenderer.Single(
                 engine, releaseName, version, databaseName, username, password, storageSize,
@@ -269,14 +289,11 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
     /**
      * The address under which everybody can reach the database, so only a strong password may protect it.
-     * "-db-" keeps it apart from the address of an app with the same name.
+     *
+     * @param label holds the name, what it is ("db" or "cluster") and the namespace, so that an app, a database
+     *              and a cluster with the same name get different addresses
      */
-    private String publicHost(
-            String engine, String releaseName, String namespace, String targetClusterName, String username, String password
-    ) {
-        if (!PUBLIC_SINGLE_ENGINES.contains(engine)) {
-            throw new IllegalArgumentException("Internet access is available for PostgreSQL, MongoDB and Redis.");
-        }
+    private static String publicHost(String label, String domain, String username, String password) {
         if (!username.matches("[A-Za-z0-9_.-]+")) {
             throw new IllegalArgumentException("Use only letters, numbers, dots, hyphens and underscores in the username.");
         }
@@ -285,11 +302,10 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             throw new IllegalArgumentException(
                     "A database on the internet needs a password with at least 12 characters, upper and lower case letters and a number, without the username in it.");
         }
-        String label = releaseName + "-db-" + namespace;
         if (label.length() > 63) {
             throw new IllegalArgumentException("This name is too long for an internet address. Use a shorter name.");
         }
-        return label + "." + resolveClusterDomain(targetClusterName, null);
+        return label + "." + domain;
     }
 
     @Override

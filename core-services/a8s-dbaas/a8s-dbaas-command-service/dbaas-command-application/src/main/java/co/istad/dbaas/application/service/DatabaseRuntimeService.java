@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -38,8 +39,15 @@ public class DatabaseRuntimeService {
     /** @param reason as Kubernetes names it; empty when there is nothing to explain */
     public record Runtime(State state, String message, String reason) {}
 
+    public record ClusterRuntime(Runtime runtime, int readyServers, int servers) {}
+
     private static final Set<String> BROKEN = Set.of("CrashLoopBackOff", "Error", "OOMKilled", "ContainerCannotRun", "RunContainerError",
             "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError");
+    private static final Runtime RUNNING = new Runtime(State.RUNNING, "The database is running.", "");
+    private static final Runtime STARTING = new Runtime(State.PROVISIONING, "The database is starting.", "");
+    private static final Runtime UNREACHABLE = new Runtime(State.UNKNOWN,
+            "The cluster cannot be reached right now, so A8S does not know whether the database runs.", "");
+
     /** A new disk and image take a few minutes, during which it is normal that nothing runs. */
     private static final Duration PATIENCE = Duration.ofMinutes(10);
     private static final int PUBLIC_CHECK_TIMEOUT_MS = 3_000;
@@ -78,7 +86,7 @@ public class DatabaseRuntimeService {
 
     public Runtime read(Map<String, Object> database, List<Map<String, Object>> namespacePods, Instant now) {
         if (namespacePods == null) {
-            return new Runtime(State.UNKNOWN, "The cluster cannot be reached right now, so A8S does not know whether the database runs.", "");
+            return UNREACHABLE;
         }
         Map<String, Object> pod = namespacePods.stream()
                 .filter(candidate -> candidate.get("labels") instanceof Map<?, ?> labels
@@ -86,16 +94,60 @@ public class DatabaseRuntimeService {
                         && Objects.equals(labels.get("app.kubernetes.io/name"), database.get("chartName")))
                 .max(Comparator.comparing(candidate -> text(candidate.get("creationTimestamp"))))
                 .orElse(null);
-        if (pod == null) {
-            return isOlderThanPatience(text(database.get("createdAt")), now)
-                    ? new Runtime(State.FAILED, "The database was not created on the cluster. Check that Argo CD is running there.", "")
-                    : new Runtime(State.PROVISIONING, "Waiting for the cluster to create the database.", "");
+        return pod == null ? readMissing(database, now) : readPod(pod, now);
+    }
+
+    /** The servers of a database cluster. Its operator names them after the release and the engine. */
+    public ClusterRuntime readCluster(Map<String, Object> cluster, List<Map<String, Object>> namespacePods, Instant now) {
+        int wanted = cluster.get("instances") instanceof Number instances ? instances.intValue() : 1;
+        if (namespacePods == null) {
+            return new ClusterRuntime(UNREACHABLE, 0, wanted);
         }
+        String prefix = cluster.get("releaseName") + "-" + text(cluster.get("engine")).toLowerCase(Locale.ROOT) + "-";
+        List<Map<String, Object>> pods = namespacePods.stream()
+                .filter(pod -> text(pod.get("name")).startsWith(prefix) && !"Succeeded".equals(pod.get("status")))
+                .sorted(Comparator.comparing((Map<String, Object> pod) -> text(pod.get("creationTimestamp"))).reversed())
+                .toList();
+        // Setup and backup jobs are no servers, but can explain why there are none.
+        List<Map<String, Object>> servers = pods.stream()
+                .filter(pod -> !(pod.get("labels") instanceof Map<?, ?> labels
+                        && (labels.containsKey("job-name") || labels.containsKey("batch.kubernetes.io/job-name"))))
+                .toList();
+        int ready = (int) servers.stream().filter(pod -> Boolean.TRUE.equals(pod.get("ready"))).count();
+        int total = Math.max(wanted, servers.size());
+
+        Runtime runtime;
+        if (pods.isEmpty()) {
+            runtime = readMissing(cluster, now);
+        } else if (ready >= total) {
+            runtime = RUNNING;
+        } else if (ready > 0) {
+            runtime = isOlderThanPatience(text(cluster.get("createdAt")), now)
+                    ? new Runtime(State.RUNNING, "The database works, but not all of its servers are running.", "")
+                    : STARTING;
+        } else {
+            runtime = readPod(pods.stream().filter(DatabaseRuntimeService::isBroken).findFirst().orElse(pods.getFirst()), now);
+        }
+        return new ClusterRuntime(runtime, ready, total);
+    }
+
+    private static Runtime readMissing(Map<String, Object> database, Instant now) {
+        return isOlderThanPatience(text(database.get("createdAt")), now)
+                ? new Runtime(State.FAILED, "The database was not created on the cluster. Check that Argo CD is running there.", "")
+                : new Runtime(State.PROVISIONING, "Waiting for the cluster to create the database.", "");
+    }
+
+    private static boolean isBroken(Map<String, Object> pod) {
+        return !Boolean.TRUE.equals(pod.get("ready")) && (BROKEN.contains(text(pod.get("reason")))
+                || pod.get("restarts") instanceof Number restarts && restarts.intValue() > 1);
+    }
+
+    private static Runtime readPod(Map<String, Object> pod, Instant now) {
         if (Boolean.TRUE.equals(pod.get("ready"))) {
-            return new Runtime(State.RUNNING, "The database is running.", "");
+            return RUNNING;
         }
         String reason = text(pod.get("reason"));
-        if (BROKEN.contains(reason) || pod.get("restarts") instanceof Number restarts && restarts.intValue() > 1) {
+        if (isBroken(pod)) {
             return new Runtime(State.FAILED, switch (reason) {
                 case "OOMKilled" -> "The database needs more memory than its size allows.";
                 case "ImagePullBackOff", "ErrImagePull", "InvalidImageName" -> "The cluster cannot download this database version.";
@@ -105,7 +157,7 @@ public class DatabaseRuntimeService {
         if (reason.equals("Unschedulable") && isOlderThanPatience(text(pod.get("creationTimestamp")), now)) {
             return new Runtime(State.FAILED, "The cluster has no room for the database. It needs more free CPU, memory or storage.", reason);
         }
-        return new Runtime(State.PROVISIONING, "The database is starting.", reason);
+        return reason.isEmpty() ? STARTING : new Runtime(STARTING.state(), STARTING.message(), reason);
     }
 
     /** Whether the public address accepts encrypted connections and shows a valid certificate for its name. */

@@ -110,6 +110,7 @@ class GitOpsDbClusterServiceImplTest {
         };
         assertEquals("S3cret-value", values.getProperty(key));
         assertEquals("false", values.getProperty("traefikTcpGateway.enabled"));
+        assertEquals("false", values.getProperty("publicAccess.enabled"));
         values.stringPropertyNames().stream()
                 .filter(name -> name.toLowerCase().contains("password") || name.contains("credentials"))
                 .forEach(name -> assertFalse(values.getProperty(name).isBlank(), name + " is empty"));
@@ -142,6 +143,36 @@ class GitOpsDbClusterServiceImplTest {
         assertEquals(host, known.get("externalHost"));
         assertEquals(443, known.get("externalPort"));
         assertFalse(known.toString().contains("Long-Enough-2026"));
+    }
+
+    @Test
+    void onlyAPostgresClusterCanBePublic() throws Exception {
+        Map<String, Object> payload = clusterPayload("POSTGRESQL");
+        payload.put("externalAccess", true);
+        payload.put("secrets", Map.of("pgPassword", "Long-Enough-2026"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> database = (Map<String, Object>) payload.get("database");
+        database.put("publicHostnames", List.of("someone-elses-app.seang.shop"));
+
+        Map<String, Object> record = service.deployClusterDatabase(NAMESPACE, payload);
+        Properties values = committed(record);
+        String host = "ha-postgresql-cluster-" + NAMESPACE + ".c-87c87dd4.seang.shop";
+        assertEquals("true", values.getProperty("publicAccess.enabled"));
+        assertEquals(host, values.getProperty("publicAccess.host"));
+        assertEquals(List.of(host), record.get("publicHostnames"));
+        assertEquals(443, record.get("publicPort"));
+        assertEquals("shop_user", record.get("username"));
+
+        for (String engine : List.of("MYSQL", "MONGODB", "REDIS", "CASSANDRA")) {
+            Map<String, Object> other = clusterPayload(engine);
+            other.put("externalAccess", true);
+            assertThrows(IllegalArgumentException.class, () -> service.deployClusterDatabase(NAMESPACE, other));
+        }
+        Map<String, Object> weak = clusterPayload("POSTGRESQL");
+        weak.put("releaseName", "weak");
+        weak.put("externalAccess", true);
+        weak.put("secrets", Map.of("pgPassword", "short"));
+        assertThrows(IllegalArgumentException.class, () -> service.deployClusterDatabase(NAMESPACE, weak));
     }
 
     @Test

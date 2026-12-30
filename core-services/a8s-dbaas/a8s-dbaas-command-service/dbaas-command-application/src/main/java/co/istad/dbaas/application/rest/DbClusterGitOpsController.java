@@ -2,14 +2,21 @@ package co.istad.dbaas.application.rest;
 
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.dbaas.application.service.DatabaseRuntimeService;
+import co.istad.dbaas.application.service.DatabaseRuntimeService.State;
 import co.istad.dbaas.service.DatabaseAlreadyExistsException;
 import co.istad.dbaas.service.port.input.GitOpsDbClusterUseCase;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -24,6 +31,7 @@ public class DbClusterGitOpsController {
     private final GitOpsDbClusterUseCase gitOpsDbClusterUseCase;
     private final PlanEntitlementGuard planEntitlementGuard;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
+    private final DatabaseRuntimeService runtimeService;
 
     @PostMapping("/cluster-deployments")
     public ResponseEntity<?> deployClusterDatabase(
@@ -59,11 +67,41 @@ public class DbClusterGitOpsController {
     }
 
     @GetMapping("/clusters")
-    public ResponseEntity<?> listClusters(@PathVariable String namespace, Authentication authentication) {
+    public ResponseEntity<?> listClusters(
+            @PathVariable String namespace,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication authentication
+    ) {
         if (!workspaceOwnershipGuard.canAccessNamespace(namespace, authentication)) {
             return forbidden();
         }
-        return ResponseEntity.ok(gitOpsDbClusterUseCase.listClusters(namespace));
+        Map<String, List<Map<String, Object>>> podsByCluster = new HashMap<>();
+        return ResponseEntity.ok(gitOpsDbClusterUseCase.listClusters(namespace).stream()
+                .map(cluster -> {
+                    String target = String.valueOf(cluster.get("targetClusterName"));
+                    if (!podsByCluster.containsKey(target)) {
+                        podsByCluster.put(target, podsFor(cluster, authHeader));
+                    }
+                    return withState(cluster, podsByCluster.get(target));
+                })
+                .toList());
+    }
+
+    private List<Map<String, Object>> podsFor(Map<String, Object> cluster, String authHeader) {
+        return runtimeService.fetchPods(
+                String.valueOf(cluster.get("namespace")), String.valueOf(cluster.get("targetClusterName")), authHeader);
+    }
+
+    /** What was saved when it was deployed, with the state the servers have now. */
+    private Map<String, Object> withState(Map<String, Object> cluster, List<Map<String, Object>> pods) {
+        DatabaseRuntimeService.ClusterRuntime found = runtimeService.readCluster(cluster, pods, Instant.now());
+        Map<String, Object> shown = new LinkedHashMap<>(cluster);
+        shown.put("status", found.runtime().state() == State.RUNNING ? "DEPLOYED" : found.runtime().state().name());
+        shown.put("statusMessage", found.runtime().message());
+        shown.put("statusReason", found.runtime().reason());
+        shown.put("readyPods", found.readyServers());
+        shown.put("totalPods", found.servers());
+        return shown;
     }
 
     /** The frontend reads and deletes clusters under /clusters. */
@@ -71,12 +109,20 @@ public class DbClusterGitOpsController {
     public ResponseEntity<?> getClusterDeployment(
             @PathVariable String namespace,
             @PathVariable String clusterId,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         if (!workspaceOwnershipGuard.canAccessNamespace(namespace, authentication)) {
             return forbidden();
         }
-        return ResponseEntity.of(gitOpsDbClusterUseCase.getCluster(namespace, clusterId));
+        return ResponseEntity.of(gitOpsDbClusterUseCase.getCluster(namespace, clusterId).map(cluster -> {
+            Map<String, Object> shown = withState(cluster, podsFor(cluster, authHeader));
+            if (cluster.get("externalHost") instanceof String host && cluster.get("externalPort") instanceof Number port) {
+                shown.put("publicReady", "DEPLOYED".equals(shown.get("status"))
+                        && runtimeService.acceptsPublicConnections(host, port.intValue(), String.valueOf(cluster.get("engine"))));
+            }
+            return shown;
+        }));
     }
 
     @DeleteMapping({"/clusters/{clusterId}", "/cluster-deployments/{clusterId}"})

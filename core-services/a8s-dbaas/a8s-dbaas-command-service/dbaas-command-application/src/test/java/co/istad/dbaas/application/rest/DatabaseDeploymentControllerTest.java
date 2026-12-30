@@ -141,12 +141,33 @@ class DatabaseDeploymentControllerTest {
         when(ownership.canUseCluster("cluster-1", user)).thenReturn(false);
         assertEquals(403, deployTo("ws-mine"));
 
-        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership);
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime);
         when(gitOps.findTargetCluster(any())).thenReturn(Optional.of("cluster-1"));
         assertEquals(403, clusters.deployClusterDatabase("ws-mine", Map.of(), user).getStatusCode().value());
 
         verifyNoInteractions(deployments);
         verify(gitOps, never()).deployClusterDatabase(any(), any());
+    }
+
+    @Test
+    void aClusterShowsItsRealStateAndWhetherItsPublicAddressWorks() {
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime);
+        when(gitOps.getCluster("ws-mine", "shop")).thenReturn(Optional.of(Map.of("releaseName", "shop", "engine", "POSTGRESQL",
+                "namespace", "ws-mine", "targetClusterName", "cluster-1", "instances", 1, "status", "SYNCING",
+                "externalHost", "shop-cluster-ws-mine.example.test", "externalPort", 443)));
+        doReturn(true).when(runtime).acceptsPublicConnections("shop-cluster-ws-mine.example.test", 443, "POSTGRESQL");
+
+        doReturn(List.of(Map.of("name", "shop-postgresql-1", "ready", true))).when(runtime).fetchPods("ws-mine", "cluster-1", "Bearer mine");
+        Map<?, ?> running = (Map<?, ?>) clusters.getClusterDeployment("ws-mine", "shop", "Bearer mine", user).getBody();
+        assertEquals("DEPLOYED", running.get("status"));
+        assertEquals(1, running.get("readyPods"));
+        assertEquals(true, running.get("publicReady"));
+
+        doReturn(List.of()).when(runtime).fetchPods("ws-mine", "cluster-1", "Bearer mine");
+        Map<?, ?> missing = (Map<?, ?>) clusters.getClusterDeployment("ws-mine", "shop", "Bearer mine", user).getBody();
+        assertEquals("PROVISIONING", missing.get("status"));
+        assertEquals(false, missing.get("publicReady"));
+        assertEquals(403, clusters.getClusterDeployment("ws-theirs", "shop", "Bearer mine", user).getStatusCode().value());
     }
 
     @Test

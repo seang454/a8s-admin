@@ -51,7 +51,7 @@ final class DatabaseValuesRenderer {
     record Cluster(
             String engine, String releaseName, String version, int instances, String databaseName, String username,
             String password, String storageSize, String storageClass, Resources resources, boolean walVolume,
-            int haproxySize, boolean backupEnabled, String backupSchedule, String externalHost, String gatewayDomain
+            int haproxySize, boolean backupEnabled, String backupSchedule, String externalHost
     ) {}
 
     record Application(
@@ -157,15 +157,13 @@ final class DatabaseValuesRenderer {
             default -> throw new IllegalArgumentException("Unsupported database cluster engine: " + db.engine());
         }
 
-        // The chart's own default is one fixed public hostname for every cluster, with routing switched on.
-        boolean external = db.externalHost() != null;
-        engine.put("externalAccess", map(
-                "enabled", false,
-                "publicHostnames", external ? List.of(db.externalHost()) : List.of()));
+        // The chart's own default is one fixed public hostname for every cluster.
+        engine.put("externalAccess", map("enabled", false, "publicHostnames", List.of()));
 
         return toYaml("Managed by A8S (db-cluster-gitops)", map(
                 "ingress", map("className", "traefik"),
-                "traefikTcpGateway", map("enabled", external, "clusterDomain", db.gatewayDomain()),
+                "traefikTcpGateway", map("enabled", false),
+                "publicAccess", map("enabled", db.externalHost() != null, "host", db.externalHost()),
                 db.engine().toLowerCase(java.util.Locale.ROOT), engine));
     }
 
