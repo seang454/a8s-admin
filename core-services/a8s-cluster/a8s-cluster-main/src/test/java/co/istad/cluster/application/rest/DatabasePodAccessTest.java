@@ -101,6 +101,61 @@ class DatabasePodAccessTest {
         assertThat(run(annas, "shop-0", anna)).isEqualTo(HttpStatus.OK);
     }
 
+    private static String disk(String name, String... labels) {
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < labels.length; i += 2) {
+            all.append(i == 0 ? "" : ",").append("\"").append(labels[i]).append("\":\"").append(labels[i + 1]).append("\"");
+        }
+        return "{\"metadata\":{\"name\":\"" + name + "\",\"uid\":\"u-" + name + "\",\"labels\":{" + all + "}}}";
+    }
+
+    private List<String> deletedDisks(String release, String engine) {
+        org.mockito.Mockito.clearInvocations(agent);
+        var answer = controller.deleteDisks(new DatabasePodController.DisksRequest(shared, "ws-anna", release, engine), anna);
+        assertThat(answer.getBody().reachable()).isTrue();
+        return org.mockito.Mockito.mockingDetails(agent).getInvocations().stream()
+                .filter(call -> call.getArguments().length > 2 && "DELETE".equals(call.getArgument(1)))
+                .map(call -> call.<String>getArgument(2).replaceFirst(".*/persistentvolumeclaims/", "")).toList();
+    }
+
+    @Test
+    void deletesOnlyTheDisksOfThisDatabase() {
+        String instance = "app.kubernetes.io/instance", name = "app.kubernetes.io/name", operator = "app.kubernetes.io/managed-by";
+        String mongo = "percona-server-mongodb-operator";
+        answer("/api/v1/namespaces/ws-anna/persistentvolumeclaims", new AgentProxyPort.K8sApiResponse(200, "{\"items\":[" + String.join(",",
+                disk("data-shop-0", instance, "shop", name, "a8s-mysql"),
+                disk("data-shop-2-0", instance, "shop-2", name, "a8s-mysql"),
+                disk("uploads", instance, "shop", name, "web"),
+                disk("mongod-0", instance, "shop-mongodb", operator, mongo),
+                disk("mongod-1", instance, "shop-mongodb", operator, mongo),
+                disk("mongod-other", instance, "shop-2-mongodb", operator, mongo),
+                disk("pg-1", "cnpg.io/cluster", "shop-postgresql"),
+                disk("redis-0", "app", "shop-redis-leader", "redis_setup_type", "cluster"),
+                disk("not-redis", "app", "shop-redis-leader"),
+                "{\"metadata\":{\"name\":\"bare\"}}") + "]}"));
+        assertThat(controller.findDisks(new DatabasePodController.DisksRequest(shared, "ws-anna", "shop", null), anna).getBody().names())
+                .containsExactly("data-shop-0");
+
+        answer("/api/v1/namespaces/ws-anna/secrets/internal-shop-mongodb-users", new AgentProxyPort.K8sApiResponse(200, "{\"metadata\":{}}"));
+        when(agent.sendApiRequest(any(), eq("DELETE"), any(), any(), any())).thenReturn(new AgentProxyPort.K8sApiResponse(200, "{}"));
+        assertThat(deletedDisks("shop", null)).containsExactly("data-shop-0");
+        assertThat(deletedDisks("shop", "POSTGRESQL")).containsExactly("pg-1");
+        assertThat(deletedDisks("shop", "REDIS")).containsExactly("redis-0");
+        assertThat(deletedDisks("sho", null)).isEmpty();
+        assertThat(deletedDisks("shop", "MONGODB")).containsExactly("mongod-0", "mongod-1");
+        // the operator's own passwords go with the disk
+        verify(agent).sendApiRequest(eq(shared), eq("PATCH"), eq("/api/v1/namespaces/ws-anna/secrets/internal-shop-mongodb-users"),
+                org.mockito.ArgumentMatchers.contains("\"uid\":\"u-mongod-0\""), eq("application/merge-patch+json"));
+
+        when(agent.sendApiRequest(any(), eq("DELETE"), any(), any(), any())).thenReturn(new AgentProxyPort.K8sApiResponse(503, ""));
+        assertThat(controller.deleteDisks(new DatabasePodController.DisksRequest(shared, "ws-anna", "shop", null), anna).getBody().reachable())
+                .isFalse();
+        org.mockito.Mockito.clearInvocations(agent);
+        assertThat(controller.deleteDisks(new DatabasePodController.DisksRequest(shared, "ws-anna", "shop", null), ben).getStatusCode())
+                .isEqualTo(HttpStatus.FORBIDDEN);
+        verifyNoInteractions(agent);
+    }
+
     @Test
     void aPermitIsGoodForOneDatabaseOnly() {
         DatabaseAccess access = new DatabaseAccess(clusters, workspaces);

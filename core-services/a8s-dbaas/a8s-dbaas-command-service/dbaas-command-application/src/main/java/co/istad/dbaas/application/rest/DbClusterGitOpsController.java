@@ -2,6 +2,7 @@ package co.istad.dbaas.application.rest;
 
 import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.dbaas.application.service.DatabaseDiskService;
 import co.istad.dbaas.application.service.DatabaseRuntimeService;
 import co.istad.dbaas.application.service.DatabaseRuntimeService.State;
 import co.istad.dbaas.service.DatabaseAlreadyExistsException;
@@ -18,6 +19,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Handles HA Database Cluster deployments from the A8S frontend by committing
@@ -32,11 +34,13 @@ public class DbClusterGitOpsController {
     private final PlanEntitlementGuard planEntitlementGuard;
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final DatabaseRuntimeService runtimeService;
+    private final DatabaseDiskService disks;
 
     @PostMapping("/cluster-deployments")
     public ResponseEntity<?> deployClusterDatabase(
             @PathVariable String namespace,
             @RequestBody Map<String, Object> payload,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         if (!workspaceOwnershipGuard.canAccessNamespace(namespace, authentication)) {
@@ -63,6 +67,11 @@ public class DbClusterGitOpsController {
                     "message", "You cannot deploy to this cluster. Choose one of your own clusters or a shared one."));
         }
         try {
+            Optional<String> obstacle = gitOpsDbClusterUseCase.findPlacement(true, namespace, payload)
+                    .flatMap(place -> disks.findObstacle(place, authHeader));
+            if (obstacle.isPresent()) {
+                return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", obstacle.get()));
+            }
             return ResponseEntity.status(HttpStatus.CREATED)
                     .body(gitOpsDbClusterUseCase.deployClusterDatabase(namespace, payload));
         } catch (IllegalArgumentException ex) {
@@ -138,13 +147,19 @@ public class DbClusterGitOpsController {
             @PathVariable String namespace,
             @PathVariable String clusterId,
             @RequestParam(required = false) String targetClusterName,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         if (!workspaceOwnershipGuard.canAccessNamespace(namespace, authentication)) {
             return forbidden();
         }
         try {
-            return ResponseEntity.of(gitOpsDbClusterUseCase.deleteClusterDatabase(namespace, clusterId, targetClusterName));
+            return ResponseEntity.of(gitOpsDbClusterUseCase.deleteClusterDatabase(namespace, clusterId, targetClusterName).map(deleted -> {
+                Map<String, Object> shown = new LinkedHashMap<>(deleted);
+                shown.remove("placement");
+                shown.put("disksDeleted", disks.delete(deleted, authHeader));
+                return shown;
+            }));
         } catch (IllegalStateException ex) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
                     "message", "The cluster was not deleted because it could not be removed from the GitOps repository. Please try again."));

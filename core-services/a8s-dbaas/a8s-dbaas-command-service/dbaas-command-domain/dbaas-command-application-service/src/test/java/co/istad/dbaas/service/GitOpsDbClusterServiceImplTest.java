@@ -1,5 +1,6 @@
 package co.istad.dbaas.service;
 
+import co.istad.dbaas.service.port.input.GitOpsDbClusterUseCase.Placement;
 import co.istad.dbaas.service.port.output.GitOpsDeploymentRegistryPort;
 import co.istad.dbaas.service.port.output.GitOpsRepositoryPort;
 import org.junit.jupiter.api.BeforeEach;
@@ -376,6 +377,17 @@ class GitOpsDbClusterServiceImplTest {
         assertFalse(files.containsKey(mine));
         assertTrue(files.containsKey(theirs));
         assertEquals(false, service.deleteDatabaseDeployment("old-id", NAMESPACE, "mydb", "POSTGRESQL", null).get("gitopsDeleted"));
+    }
+
+    @Test
+    void tellsWhereADatabaseIsBeforeAndAfter() {
+        Map<String, Object> payload = singlePayload("REDIS");
+        Placement place = new Placement(CLUSTER, NAMESPACE, "shop-redis", null);
+        assertEquals(Optional.of(place), service.findPlacement(false, NAMESPACE, payload));
+        assertEquals("REDIS", service.findPlacement(true, NAMESPACE, payload).orElseThrow().clusterEngine());
+        service.deploySingleDatabase(NAMESPACE, payload);
+        assertEquals(Optional.empty(), service.findPlacement(false, NAMESPACE, payload));
+        assertEquals(place, service.deleteDatabaseDeployment("id-REDIS", NAMESPACE, "shop-redis", "REDIS", null).get("placement"));
     }
 
     @Test

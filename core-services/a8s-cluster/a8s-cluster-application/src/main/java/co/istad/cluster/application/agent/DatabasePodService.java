@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -68,6 +69,87 @@ public class DatabasePodService {
         int status = agents.sendApiRequest(
                 clusterId, "DELETE", "/api/v1/namespaces/" + namespace + "/pods/" + pod, null, "application/json").statusCode();
         return status >= 200 && status < 300;
+    }
+
+    /** @param reachable whether the cluster answered; without that nobody knows of its disks */
+    public record Disks(boolean reachable, List<String> names) {}
+
+    /** @param engine only for a database cluster; the operator puts it into the names */
+    public Disks findDisks(UUID clusterId, String namespace, String release, String engine) {
+        List<JsonNode> found = disksOf(clusterId, namespace, release, engine);
+        return found == null ? new Disks(false, List.of()) : new Disks(true, namesOf(found));
+    }
+
+    /**
+     * Deletes the disks of a deleted database. Kubernetes waits with each until no server uses it any more, so this can be
+     * asked for while they still stop.
+     */
+    public Disks deleteDisks(UUID clusterId, String namespace, String release, String engine) {
+        List<JsonNode> found = disksOf(clusterId, namespace, release, engine);
+        if (found == null) {
+            return new Disks(false, List.of());
+        }
+        if (!found.isEmpty() && engine != null) {
+            leaveWith(found.getFirst(), clusterId, namespace, release + "-" + engine.toLowerCase(Locale.ROOT));
+        }
+        boolean all = true;
+        for (String name : namesOf(found)) {
+            int status = agents.sendApiRequest(clusterId, "DELETE", disks(namespace) + "/" + name, null, "application/json").statusCode();
+            all &= status >= 200 && status < 300 || status == 404;
+        }
+        return new Disks(all, namesOf(found));
+    }
+
+    /**
+     * The Percona operators keep their own passwords and key for a database of the same name, which would not fit a new one.
+     * Deleted now, the operator would only write them again, so they go when the disk is gone.
+     */
+    private void leaveWith(JsonNode disk, UUID clusterId, String namespace, String database) {
+        Map<String, Object> owner = Map.of("apiVersion", "v1", "kind", "PersistentVolumeClaim",
+                "name", disk.path("metadata").path("name").asText(), "uid", disk.path("metadata").path("uid").asText());
+        String patch = objectMapper.valueToTree(Map.of("metadata", Map.of("ownerReferences", List.of(owner)))).toString();
+        for (String name : List.of("internal-" + database, "internal-" + database + "-users", database + "-mongodb-encryption-key")) {
+            String path = "/api/v1/namespaces/" + namespace + "/secrets/" + name;
+            JsonNode secret = get(clusterId, path);
+            if (secret != null && secret.path("metadata").path("ownerReferences").isEmpty()) {
+                agents.sendApiRequest(clusterId, "PATCH", path, patch, "application/merge-patch+json");
+            }
+        }
+    }
+
+    private List<JsonNode> disksOf(UUID clusterId, String namespace, String release, String engine) {
+        JsonNode list = get(clusterId, disks(namespace));
+        if (list == null) {
+            return null;
+        }
+        List<JsonNode> found = new ArrayList<>();
+        list.path("items").forEach(disk -> {
+            if (isDiskOf(disk.path("metadata").path("labels"), release, engine)) {
+                found.add(disk);
+            }
+        });
+        return found;
+    }
+
+    /** Only what the charts and operators write themselves, and the whole name: "shop" has nothing to do with "shop-2". */
+    private static boolean isDiskOf(JsonNode labels, String release, String engine) {
+        String instance = labels.path("app.kubernetes.io/instance").asText();
+        if (engine == null) {
+            return CHARTS.contains(labels.path("app.kubernetes.io/name").asText()) && instance.equals(release);
+        }
+        String database = release + "-" + engine.toLowerCase(Locale.ROOT);
+        String app = labels.path("app").asText();
+        return OPERATORS.contains(labels.path("app.kubernetes.io/managed-by").asText()) && instance.equals(database)
+                || labels.path("cnpg.io/cluster").asText().equals(database)
+                || labels.has("redis_setup_type") && (app.equals(database + "-leader") || app.equals(database + "-follower"));
+    }
+
+    private static List<String> namesOf(List<JsonNode> disks) {
+        return disks.stream().map(disk -> disk.path("metadata").path("name").asText()).toList();
+    }
+
+    private static String disks(String namespace) {
+        return "/api/v1/namespaces/" + namespace + "/persistentvolumeclaims";
     }
 
     /**

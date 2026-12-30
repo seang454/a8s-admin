@@ -52,6 +52,31 @@ public class DatabasePodController {
             @NotBlank String script
     ) {}
 
+    /** @param engine only for a database cluster */
+    public record DisksRequest(
+            @NotNull UUID clusterId,
+            @NotBlank @Pattern(regexp = NAME) String namespace,
+            @NotBlank @Pattern(regexp = NAME) String release,
+            @Pattern(regexp = "[A-Za-z]+") String engine
+    ) {}
+
+    @PostMapping("/disks")
+    public ResponseEntity<DatabasePodService.Disks> findDisks(@Valid @RequestBody DisksRequest request, Authentication authentication) {
+        return access.mayUse(request.clusterId(), request.namespace(), authentication)
+                ? ResponseEntity.ok(databases.findDisks(request.clusterId(), request.namespace(), request.release(), request.engine()))
+                : ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+    }
+
+    @PostMapping("/disks/delete")
+    public ResponseEntity<DatabasePodService.Disks> deleteDisks(@Valid @RequestBody DisksRequest request, Authentication authentication) {
+        boolean allowed = access.mayUse(request.clusterId(), request.namespace(), authentication);
+        AUDIT.info("actor={} cluster={} action=database-disks-delete namespace={} database={} engine={} allowed={}", authentication.getName(),
+                request.clusterId(), request.namespace(), request.release(), request.engine(), allowed);
+        return allowed
+                ? ResponseEntity.ok(databases.deleteDisks(request.clusterId(), request.namespace(), request.release(), request.engine()))
+                : ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+    }
+
     @GetMapping("/usage")
     public ResponseEntity<Map<String, Object>> getUsage(
             @RequestParam UUID clusterId, @RequestParam String namespace, Authentication authentication

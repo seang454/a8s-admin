@@ -12,6 +12,7 @@ import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -87,6 +88,27 @@ public class DatabasePodClient {
 
     public void restart(String targetClusterName, String namespace, String pod, String authHeader) {
         post("/restart", Map.of("clusterId", idOf(targetClusterName), "namespace", namespace, "pod", pod), authHeader);
+    }
+
+    /**
+     * The disks of a database that is or was on the cluster, deleted when asked to; null when the cluster gave no answer.
+     *
+     * @param engine only for a database cluster
+     */
+    public List<?> disks(boolean delete, String targetClusterName, String namespace, String release, String engine, String authHeader) {
+        Map<String, Object> database = new LinkedHashMap<>();
+        database.put("clusterId", idOf(targetClusterName));
+        database.put("namespace", namespace);
+        database.put("release", release);
+        database.put("engine", engine);
+        try {
+            Map<?, ?> body = restTemplate.postForObject(
+                    url(delete ? "/disks/delete" : "/disks"), new HttpEntity<>(database, headers(authHeader)), Map.class);
+            return body != null && Boolean.TRUE.equals(body.get("reachable")) && body.get("names") instanceof List<?> names ? names : null;
+        } catch (RuntimeException ex) {
+            log.warn("Could not {} the disks of {}/{}: {}", delete ? "delete" : "find", namespace, release, ex.getMessage());
+            return null;
+        }
     }
 
     private Map<?, ?> post(String path, Map<String, Object> body, String authHeader) {

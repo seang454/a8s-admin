@@ -4,6 +4,7 @@ import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.dbaas.application.dto.DeployDatabaseRequest;
 import co.istad.dbaas.application.dto.DatabaseDeploymentResponse;
+import co.istad.dbaas.application.service.DatabaseDiskService;
 import co.istad.dbaas.application.service.DatabaseRuntimeService;
 import co.istad.dbaas.domain.aggregate.DatabaseDeploymentAggregate;
 import co.istad.dbaas.domain.enums.DatabaseEngine;
@@ -13,6 +14,7 @@ import co.istad.dbaas.service.DatabaseAlreadyExistsException;
 import co.istad.dbaas.service.port.input.DeployDatabaseUseCase;
 import co.istad.dbaas.service.port.input.GetDatabaseDeploymentUseCase;
 import co.istad.dbaas.service.port.input.GitOpsDbClusterUseCase;
+import co.istad.dbaas.service.port.input.GitOpsDbClusterUseCase.Placement;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.authentication.TestingAuthenticationToken;
@@ -42,8 +44,9 @@ class DatabaseDeploymentControllerTest {
     private final PlanEntitlementGuard plan = mock(PlanEntitlementGuard.class);
     private final GitOpsDbClusterUseCase gitOps = mock(GitOpsDbClusterUseCase.class);
     private final DatabaseRuntimeService runtime = spy(new DatabaseRuntimeService());
+    private final DatabaseDiskService disks = mock(DatabaseDiskService.class);
     private final DatabaseDeploymentController controller =
-            new DatabaseDeploymentController(deployments, lookup, ownership, plan, runtime);
+            new DatabaseDeploymentController(deployments, lookup, ownership, plan, runtime, disks);
 
     @BeforeEach
     void setUp() {
@@ -65,7 +68,7 @@ class DatabaseDeploymentControllerTest {
     private int deployTo(String namespace, String cluster) {
         return controller.deployDatabase(new DeployDatabaseRequest(workspaceId, "shop", DatabaseEngine.MYSQL, "8.4",
                 DatabaseTopology.STANDALONE, ResourceProfile.SMALL_1C_2G, "10Gi", null, cluster, namespace,
-                "shop", "shop_user", "secret", true), user).getStatusCode().value();
+                "shop", "shop_user", "secret", true), "Bearer mine", user).getStatusCode().value();
     }
 
     @Test
@@ -75,10 +78,10 @@ class DatabaseDeploymentControllerTest {
         verify(gitOps).deploySingleDatabase(eq("ws-mine"), argThat(payload ->
                 "cluster-1".equals(payload.get("targetClusterName")) && Boolean.TRUE.equals(payload.get("externalAccess"))));
 
-        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime);
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime, disks);
         when(gitOps.findTargetCluster(any())).thenReturn(Optional.empty());
         when(gitOps.deployClusterDatabase(any(), any())).thenReturn(Map.of());
-        assertEquals(201, clusters.deployClusterDatabase("ws-mine", Map.of(), user).getStatusCode().value());
+        assertEquals(201, clusters.deployClusterDatabase("ws-mine", Map.of(), "Bearer mine", user).getStatusCode().value());
         verify(gitOps).deployClusterDatabase("ws-mine", Map.of("targetClusterName", "cluster-1"));
     }
 
@@ -177,9 +180,9 @@ class DatabaseDeploymentControllerTest {
         when(ownership.canUseCluster("cluster-1", user)).thenReturn(false);
         assertEquals(403, deployTo("ws-mine"));
 
-        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime);
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime, disks);
         when(gitOps.findTargetCluster(any())).thenReturn(Optional.of("cluster-1"));
-        assertEquals(403, clusters.deployClusterDatabase("ws-mine", Map.of(), user).getStatusCode().value());
+        assertEquals(403, clusters.deployClusterDatabase("ws-mine", Map.of(), "Bearer mine", user).getStatusCode().value());
 
         verifyNoInteractions(deployments);
         verify(gitOps, never()).deployClusterDatabase(any(), any());
@@ -187,7 +190,7 @@ class DatabaseDeploymentControllerTest {
 
     @Test
     void aClusterShowsItsRealStateAndWhetherItsPublicAddressWorks() {
-        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime);
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime, disks);
         when(gitOps.getCluster("ws-mine", "shop")).thenReturn(Optional.of(Map.of("releaseName", "shop", "engine", "POSTGRESQL",
                 "namespace", "ws-mine", "targetClusterName", "cluster-1", "instances", 1, "status", "SYNCING",
                 "externalHost", "shop-cluster-ws-mine.example.test", "externalPort", 443)));
@@ -207,14 +210,49 @@ class DatabaseDeploymentControllerTest {
     }
 
     @Test
+    void theDisksGoWithTheDatabase() {
+        Map<String, Object> deleted = Map.of("gitopsDeleted", true, "placement", new Placement("cluster-1", "ws-mine", "shop", null));
+        when(gitOps.deleteDatabaseDeployment(any(), any(), any(), any(), any())).thenReturn(deleted);
+        when(disks.delete(deleted, "Bearer mine")).thenReturn(true);
+        Map<?, ?> shown = (Map<?, ?>) controller.deleteDatabase(id, null, "ws-mine", "Bearer mine", user).getBody();
+        assertEquals(true, shown.get("disksDeleted"));
+        assertNull(shown.get("placement"));
+
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime, disks);
+        when(gitOps.deleteClusterDatabase("ws-mine", "shop", null)).thenReturn(Optional.of(Map.of("deleted", true)));
+        assertEquals(Map.of("deleted", true, "disksDeleted", false),
+                clusters.deleteClusterDeployment("ws-mine", "shop", null, "Bearer mine", user).getBody());
+        assertEquals(403, clusters.deleteClusterDeployment("ws-theirs", "shop", null, "Bearer mine", user).getStatusCode().value());
+        verify(disks, times(2)).delete(any(), any());
+    }
+
+    @Test
+    void noDatabaseStartsOnTheDisksOfAnother() {
+        Placement place = new Placement("cluster-1", "ws-mine", "shop", null);
+        when(gitOps.findPlacement(eq(false), eq("ws-mine"), any())).thenReturn(Optional.of(place));
+        when(disks.findObstacle(place, "Bearer mine")).thenReturn(Optional.of("left over"));
+        assertEquals(409, deployTo("ws-mine"));
+        verify(deployments, never()).deployDatabase(any());
+        verify(gitOps, never()).deploySingleDatabase(any(), any());
+
+        Placement ha = new Placement("cluster-1", "ws-mine", "shop", "MONGODB");
+        DbClusterGitOpsController clusters = new DbClusterGitOpsController(gitOps, plan, ownership, runtime, disks);
+        when(gitOps.findTargetCluster(any())).thenReturn(Optional.of("cluster-1"));
+        when(gitOps.findPlacement(eq(true), eq("ws-mine"), any())).thenReturn(Optional.of(ha));
+        when(disks.findObstacle(ha, "Bearer mine")).thenReturn(Optional.of("left over"));
+        assertEquals(409, clusters.deployClusterDatabase("ws-mine", Map.of(), "Bearer mine", user).getStatusCode().value());
+        verify(gitOps, never()).deployClusterDatabase(any(), any());
+    }
+
+    @Test
     void theRecordStaysWhenGitOpsCannotRemoveTheDatabase() {
         when(gitOps.deleteDatabaseDeployment(any(), any(), any(), any(), any())).thenThrow(new IllegalStateException("GitHub is down"));
-        assertEquals(503, controller.deleteDatabase(id, null, null, user).getStatusCode().value());
+        assertEquals(503, controller.deleteDatabase(id, null, null, "Bearer mine", user).getStatusCode().value());
         verify(deployments, never()).deleteDatabase(any());
 
         reset(gitOps);
         when(gitOps.deleteDatabaseDeployment(any(), any(), any(), any(), any())).thenReturn(Map.of("gitopsDeleted", true));
-        assertEquals(200, controller.deleteDatabase(id, null, null, user).getStatusCode().value());
+        assertEquals(200, controller.deleteDatabase(id, null, null, "Bearer mine", user).getStatusCode().value());
         verify(deployments).deleteDatabase(id);
     }
 }

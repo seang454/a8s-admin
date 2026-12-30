@@ -201,6 +201,20 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
     }
 
     @Override
+    public Optional<Placement> findPlacement(boolean cluster, String namespace, Map<String, Object> payload) {
+        Map<String, Object> databaseMap = asMap(payload.get("database"));
+        String releaseName = cluster
+                ? sanitizeSlug(firstNonBlank(asString(payload.get("releaseName")), asString(asMap(payload.get("cluster")).get("name"))), "db-cluster")
+                : sanitizeSlug(firstNonBlank(asString(payload.get("releaseName")), asString(databaseMap.get("name"))), "db-single");
+        String engine = firstNonBlank(asString(databaseMap.get("engine")), "POSTGRESQL").toUpperCase(Locale.ROOT);
+        Placement place = new Placement(requireTargetCluster(findTargetCluster(payload).orElse(null)),
+                sanitizeSlug(namespace, "default"), releaseName, cluster ? engine : null);
+        return registry.findAll(cluster ? Kind.CLUSTER : Kind.SINGLE, place.namespace()).stream()
+                .anyMatch(entry -> entry.targetClusterName().equals(place.targetClusterName()) && entry.releaseName().equals(releaseName))
+                ? Optional.empty() : Optional.of(place);
+    }
+
+    @Override
     public Map<String, Object> deploySingleDatabase(String namespace, Map<String, Object> payload) {
         String normalizedNamespace = sanitizeSlug(namespace, "default");
         Map<String, Object> databaseMap = asMap(payload.get("database"));
@@ -392,6 +406,7 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
             gitOpsRepositoryPort.commitChanges(singleDbRepo, removal(matches.get(0)),
                     deleteMessage(normalizedNamespace, normalizedRelease));
             result.put("gitopsPath", matches.get(0));
+            result.put("placement", new Placement(matches.get(0).split("/")[2], normalizedNamespace, normalizedRelease, null));
         }
         return result;
     }
@@ -441,6 +456,8 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         result.put("namespace", entry.namespace());
         result.put("gitopsDeleted", true);
         result.put("gitopsPath", gitopsPath);
+        result.put("placement", new Placement(entry.targetClusterName(), entry.namespace(), entry.releaseName(),
+                entry.kind() == Kind.CLUSTER ? asString(entry.details().get("engine")) : null));
         return result;
     }
 

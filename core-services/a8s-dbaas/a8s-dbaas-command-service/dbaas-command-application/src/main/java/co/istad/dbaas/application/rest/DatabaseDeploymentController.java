@@ -4,6 +4,7 @@ import co.istad.a8scommonsecurity.util.PlanEntitlementGuard;
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.dbaas.application.dto.DatabaseDeploymentResponse;
 import co.istad.dbaas.application.dto.DeployDatabaseRequest;
+import co.istad.dbaas.application.service.DatabaseDiskService;
 import co.istad.dbaas.application.service.DatabaseRuntimeService;
 import co.istad.dbaas.domain.aggregate.DatabaseDeploymentAggregate;
 import co.istad.dbaas.domain.enums.DatabaseStatus;
@@ -28,6 +29,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @RestController
@@ -44,6 +46,7 @@ public class DatabaseDeploymentController {
     private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
     private final PlanEntitlementGuard planEntitlementGuard;
     private final DatabaseRuntimeService runtimeService;
+    private final DatabaseDiskService disks;
 
     @Autowired(required = false)
     private GitOpsDbClusterUseCase gitOpsDbClusterUseCase;
@@ -51,6 +54,7 @@ public class DatabaseDeploymentController {
     @PostMapping
     public ResponseEntity<?> deployDatabase(
             @Valid @RequestBody DeployDatabaseRequest request,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         if (!workspaceOwnershipGuard.canAccessWorkspace(request.workspaceId(), authentication)) {
@@ -90,6 +94,18 @@ public class DatabaseDeploymentController {
                 && !workspaceOwnershipGuard.canAccessNamespace(request.workspaceNamespace().trim(), authentication)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
                     "message", "You do not have access to this workspace namespace."));
+        }
+
+        if (useGitOps) {
+            String namespace = StringUtils.hasText(request.workspaceNamespace())
+                    ? request.workspaceNamespace().trim() : resolveNamespace(request.workspaceId(), authentication);
+            Optional<String> obstacle = gitOpsDbClusterUseCase.findPlacement(isCluster, namespace, Map.of(
+                    "releaseName", request.name(), "targetClusterName", targetCluster,
+                    "database", Map.of("engine", request.engine() != null ? request.engine().name() : "POSTGRESQL")
+            )).flatMap(place -> disks.findObstacle(place, authHeader));
+            if (obstacle.isPresent()) {
+                return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", obstacle.get()));
+            }
         }
 
         DeployDatabaseUseCase.DeployDatabaseCommand command = new DeployDatabaseUseCase.DeployDatabaseCommand(
@@ -245,6 +261,7 @@ public class DatabaseDeploymentController {
             @PathVariable UUID id,
             @RequestParam(required = false) String targetClusterName,
             @RequestParam(required = false) String workspaceNamespace,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             Authentication authentication
     ) {
         return getDatabaseDeploymentUseCase.getDatabaseById(id)
@@ -289,6 +306,8 @@ public class DatabaseDeploymentController {
                     response.put("name", db.getName());
                     response.put("status", "DELETED");
                     response.putAll(gitopsResult);
+                    response.remove("placement");
+                    response.put("disksDeleted", disks.delete(gitopsResult, authHeader));
                     return ResponseEntity.ok(response);
                 })
                 .orElse(ResponseEntity.notFound().build());
