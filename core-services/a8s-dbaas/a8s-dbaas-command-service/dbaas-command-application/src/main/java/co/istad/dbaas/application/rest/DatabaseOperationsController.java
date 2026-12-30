@@ -165,14 +165,17 @@ public class DatabaseOperationsController {
     @GetMapping(SINGLE + "/credentials")
     public ResponseEntity<?> getLogin(@PathVariable UUID id, Authentication user) {
         requireOwner(id, user);
-        Map<String, Object> database = requireSingle(id);
+        return ResponseEntity.ok(loginShown(requireSingle(id)));
+    }
+
+    private static Map<String, Object> loginShown(Map<String, Object> database) {
         Map<String, Object> login = new LinkedHashMap<>();
         for (String key : List.of("releaseName", "namespace", "engine", "databaseName", "username", "serviceHost", "servicePort")) {
             login.put(key, database.get(key));
         }
         login.put("engine", text(database, "engine").toLowerCase(Locale.ROOT));
         login.put("password", null);
-        return ResponseEntity.ok(login);
+        return login;
     }
 
     @PostMapping({SINGLE + "/console/test", SINGLE_ALIAS + "/console/test"})
@@ -212,6 +215,75 @@ public class DatabaseOperationsController {
     private Caller caller(UUID id, String authHeader, Authentication user) {
         requireOwner(id, user);
         return new Caller(id.toString(), requireSingle(id), authHeader);
+    }
+
+    /** What the console page shows about a cluster. */
+    @GetMapping(CLUSTER + "/console/deployment")
+    public ResponseEntity<?> getClusterForConsole(@PathVariable String namespace, @PathVariable String clusterId,
+                                                  @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                                  Authentication user) {
+        Map<String, Object> cluster = clusterCaller(namespace, clusterId, authHeader, user).database();
+        DatabaseRuntimeService.ClusterRuntime state = runtime.readCluster(cluster,
+                runtime.fetchPods(text(cluster, "namespace"), text(cluster, "targetClusterName"), authHeader), Instant.now());
+        Map<String, Object> shown = loginShown(cluster);
+        shown.remove("password");
+        shown.put("id", clusterId);
+        shown.put("projectName", cluster.getOrDefault("name", clusterId));
+        shown.put("deploymentMode", "cluster");
+        shown.put("version", cluster.get("version"));
+        shown.put("createdAt", cluster.get("createdAt"));
+        shown.put("status", state.runtime().state().name());
+        shown.put("statusMessage", state.runtime().message());
+        return ResponseEntity.ok(shown);
+    }
+
+    @GetMapping(CLUSTER + "/console/credentials")
+    public ResponseEntity<?> getClusterLogin(@PathVariable String namespace, @PathVariable String clusterId, Authentication user) {
+        return ResponseEntity.ok(loginShown(clusterCaller(namespace, clusterId, null, user).database()));
+    }
+
+    @PostMapping(CLUSTER + "/console/test")
+    public ResponseEntity<?> testClusterConsole(@PathVariable String namespace, @PathVariable String clusterId,
+                                                @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                                Authentication user) {
+        return ResponseEntity.ok(console.test(clusterCaller(namespace, clusterId, authHeader, user)));
+    }
+
+    @GetMapping(CLUSTER + "/console/namespaces")
+    public ResponseEntity<?> getClusterNamespaces(@PathVariable String namespace, @PathVariable String clusterId,
+                                                  @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                                  Authentication user) {
+        return ResponseEntity.ok(console.namespaces(clusterCaller(namespace, clusterId, authHeader, user)));
+    }
+
+    /** @param scope the schema or database inside; the address already holds the namespace of the cluster */
+    @GetMapping(CLUSTER + "/console/objects")
+    public ResponseEntity<?> getClusterObjects(@PathVariable String namespace, @PathVariable String clusterId,
+                                               @RequestParam(value = "namespace", required = false) String scope,
+                                               @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                               Authentication user) {
+        return ResponseEntity.ok(console.objects(clusterCaller(namespace, clusterId, authHeader, user), scope));
+    }
+
+    @GetMapping(CLUSTER + "/console/data")
+    public ResponseEntity<?> getClusterData(@PathVariable String namespace, @PathVariable String clusterId,
+                                            @RequestParam(value = "namespace", required = false) String scope, @RequestParam String objectName,
+                                            @RequestParam(required = false) String cursor, @RequestParam(required = false) Integer pageSize,
+                                            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                            Authentication user) {
+        return ResponseEntity.ok(console.data(clusterCaller(namespace, clusterId, authHeader, user), scope, objectName, cursor, pageSize));
+    }
+
+    @PostMapping(CLUSTER + "/console/query")
+    public ResponseEntity<?> runClusterQuery(@PathVariable String namespace, @PathVariable String clusterId, @RequestBody QueryRequest request,
+                                             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+                                             Authentication user) {
+        return ResponseEntity.ok(console.query(clusterCaller(namespace, clusterId, authHeader, user), request.query()));
+    }
+
+    private Caller clusterCaller(String namespace, String clusterId, String authHeader, Authentication user) {
+        requireNamespace(namespace, user);
+        return new Caller(Ref.cluster(namespace, clusterId), gitOps.getCluster(namespace, clusterId).orElseThrow(), authHeader);
     }
 
     @GetMapping(CLUSTER + "/logs")

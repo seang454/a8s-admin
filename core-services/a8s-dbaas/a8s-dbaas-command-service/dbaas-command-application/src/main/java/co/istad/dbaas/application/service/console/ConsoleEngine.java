@@ -1,6 +1,7 @@
 package co.istad.dbaas.application.service.console;
 
 import java.util.List;
+import java.util.Map;
 
 /** What one type of database needs, so that people can look into it. The scripts run in the pod of the database. */
 interface ConsoleEngine {
@@ -12,9 +13,20 @@ interface ConsoleEngine {
     record Answer(Grid grid, Integer affectedRows, String message) {}
 
     /** Who asks, and where. */
-    record Login(String username, String password, String database) {}
+    record Login(String username, String password, String database, boolean cluster) {}
 
     String container();
+
+    /** The container of a server when an operator runs the database as a cluster. */
+    String clusterContainer(String releaseName);
+
+    /** Whether this pod of a cluster is a server that can answer and accept changes, or knows who does. */
+    boolean isClusterServer(Map<String, Object> pod);
+
+    /** Whether each server of a cluster holds only a part of the data. */
+    default boolean isDataSpread() {
+        return false;
+    }
 
     String namespacesLabel();
 

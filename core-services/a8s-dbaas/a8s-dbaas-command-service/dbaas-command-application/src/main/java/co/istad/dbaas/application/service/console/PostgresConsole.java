@@ -16,12 +16,14 @@ final class PostgresConsole implements ConsoleEngine {
     private static final Pattern DONE = Pattern.compile("([A-Z]{2,}(?: [A-Z]+)*)(?: 0)?(?: (\\d+))?");
 
     private static String psql(Login login, String... statements) {
-        StringBuilder command = new StringBuilder("psql -X --csv -P null=" + quote(NULL) + " -v ON_ERROR_STOP=1 -v FETCH_COUNT=500 -U "
+        // In a cluster only the administrator may use the local socket, and only shared memory can be written to.
+        StringBuilder command = new StringBuilder("psql -X --csv -P null=" + quote(NULL) + " -v ON_ERROR_STOP=1 -v FETCH_COUNT=500 "
+                + (login.cluster() ? "-h 127.0.0.1 " : "") + "-U "
                 + quote(login.username()) + " -d " + quote(login.database()));
         for (String statement : statements) {
             command.append(" -c ").append(quote(statement));
         }
-        return Shell.run("export PGPASSWORD=" + quote(login.password()) + " PGOPTIONS='-c statement_timeout=20s' PGCLIENTENCODING=UTF8",
+        return Shell.run((login.cluster() ? "export TMPDIR=/dev/shm\n" : "") + "export PGPASSWORD=" + quote(login.password()) + " PGOPTIONS='-c statement_timeout=20s' PGCLIENTENCODING=UTF8",
                 command.toString());
     }
 
@@ -77,6 +79,14 @@ final class PostgresConsole implements ConsoleEngine {
     }
 
     @Override public String container() { return "postgresql"; }
+    @Override public String clusterContainer(String releaseName) { return "postgres"; }
+
+    /** Only the main server accepts changes. */
+    @Override
+    public boolean isClusterServer(Map<String, Object> pod) {
+        return pod.get("labels") instanceof Map<?, ?> labels && ("primary".equals(labels.get("cnpg.io/instanceRole")) || "primary".equals(labels.get("role")));
+    }
+
     @Override public String namespacesLabel() { return "Schemas"; }
     @Override public String objectsLabel() { return "Tables"; }
 

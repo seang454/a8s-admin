@@ -11,9 +11,11 @@ import co.istad.dbaas.service.port.input.ChangeDatabaseUseCase.Ref;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Stream;
 
 /**
  * Lets people look into their database. Everything runs in the pod of the database and with the rights of its own user,
@@ -46,7 +48,15 @@ public class DatabaseConsoleService {
                               Integer affectedRows, String message) {}
 
     /** @param database what is saved of it */
-    public record Caller(String id, Map<String, Object> database, String authHeader) {
+    public record Caller(Ref ref, Map<String, Object> database, String authHeader) {
+        public Caller(String id, Map<String, Object> database, String authHeader) {
+            this(Ref.single(id), database, authHeader);
+        }
+
+        private boolean isCluster() {
+            return ref.clusterId() != null;
+        }
+
         private String text(String key) {
             return database.get(key) == null ? "" : database.get(key).toString();
         }
@@ -75,8 +85,12 @@ public class DatabaseConsoleService {
     public Items objects(Caller caller, String namespace) {
         ConsoleEngine engine = engineOf(caller);
         String scope = namespace == null || namespace.isBlank() ? defaultNamespace(caller) : namespace;
-        return new Items(caller.engine(), scope, engine.objectsLabel(),
-                engine.readObjects(scope, run(caller, engine, engine.objects(loginOf(caller), scope))));
+        String script = engine.objects(loginOf(caller), scope);
+        List<Map<String, Object>> servers = serversOf(caller, engine);
+        List<Item> found = (engine.isDataSpread() ? servers : servers.subList(0, 1)).stream()
+                .flatMap(server -> engine.readObjects(scope, run(caller, engine, server, script)).stream()).toList();
+        return new Items(caller.engine(), scope, engine.objectsLabel(), caller.isCluster() && engine.isDataSpread()
+                ? found.stream().sorted(Comparator.comparing(Item::label)).limit(MAX_ROWS).toList() : found);
     }
 
     public Data data(Caller caller, String namespace, String object, String cursor, Integer pageSize) {
@@ -110,7 +124,12 @@ public class DatabaseConsoleService {
     }
 
     private static String defaultNamespace(Caller caller) {
-        return caller.text("engine").equals("POSTGRESQL") ? "public" : caller.text("databaseName");
+        return caller.text("engine").equals("POSTGRESQL") ? "public" : databaseName(caller);
+    }
+
+    private static String databaseName(Caller caller) {
+        // a Redis cluster has only this one
+        return caller.isCluster() && caller.text("engine").equals("REDIS") ? "0" : caller.text("databaseName");
     }
 
     private static ConsoleEngine engineOf(Caller caller) {
@@ -123,7 +142,7 @@ public class DatabaseConsoleService {
 
     private Login loginOf(Caller caller) {
         try {
-            return new Login(caller.text("username"), databases.currentPassword(Ref.single(caller.id())), caller.text("databaseName"));
+            return new Login(caller.text("username"), databases.currentPassword(caller.ref()), databaseName(caller), caller.isCluster());
         } catch (IllegalStateException ex) {
             // GitHub, where the password is kept, did not answer
             throw new DatabaseCommandException("A8S cannot read the login of this database right now. Please try again.");
@@ -131,16 +150,32 @@ public class DatabaseConsoleService {
     }
 
     private String run(Caller caller, ConsoleEngine engine, String script) {
+        return run(caller, engine, serversOf(caller, engine).getFirst(), script);
+    }
+
+    /** Never empty. A single database has one; of a cluster, those that can answer. */
+    private List<Map<String, Object>> serversOf(Caller caller, ConsoleEngine engine) {
+        List<Map<String, Object>> found = runtime.fetchPods(caller.text("namespace"), caller.text("targetClusterName"), caller.authHeader());
+        List<Map<String, Object>> servers = List.of();
+        if (found != null && caller.isCluster()) {
+            servers = runtime.findServers(caller.database(), found).stream().filter(engine::isClusterServer).toList();
+        } else if (found != null) {
+            servers = Stream.ofNullable(runtime.findPod(caller.database(), found)).toList();
+        }
+        servers = servers.stream().filter(pod -> Boolean.TRUE.equals(pod.get("ready"))).toList();
+        if (servers.isEmpty()) {
+            throw new DatabaseCommandException("The database must be running to look into it.");
+        }
+        return servers;
+    }
+
+    private String run(Caller caller, ConsoleEngine engine, Map<String, Object> pod, String script) {
         if (script.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_SCRIPT) {
             throw new IllegalArgumentException("This query is too long.");
         }
-        List<Map<String, Object>> found = runtime.fetchPods(caller.text("namespace"), caller.text("targetClusterName"), caller.authHeader());
-        Map<String, Object> pod = found == null ? null : runtime.findPod(caller.database(), found);
-        if (pod == null || !Boolean.TRUE.equals(pod.get("ready"))) {
-            throw new DatabaseCommandException("The database must be running to look into it.");
-        }
+        String container = caller.isCluster() ? engine.clusterContainer(caller.text("releaseName")) : engine.container();
         try {
-            return pods.run(caller.text("targetClusterName"), caller.text("namespace"), String.valueOf(pod.get("name")), engine.container(),
+            return pods.run(caller.text("targetClusterName"), caller.text("namespace"), String.valueOf(pod.get("name")), container,
                     script, caller.authHeader());
         } catch (DatabaseCommandException ex) {
             throw new DatabaseCommandException(engine.readError(ex.getMessage()));

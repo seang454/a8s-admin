@@ -87,11 +87,34 @@ class DatabaseOperationsControllerTest {
                 get("/api/v1/databases/" + id + "/logs"), get(CLUSTER + "/logs"), get("/api/v1/databases/" + id + "/credentials"),
                 post(single + "/console/query"), post(single + "/console/test"), get("/api/v1/databases/" + id + "/console/namespaces"),
                 get("/api/v1/databases/" + id + "/console/objects"), get("/api/v1/databases/" + id + "/console/data?objectName=t"),
+                get(CLUSTER + "/console/deployment"), get(CLUSTER + "/console/credentials"), post(CLUSTER + "/console/test"),
+                get(CLUSTER + "/console/namespaces"), get(CLUSTER + "/console/objects"), get(CLUSTER + "/console/data?objectName=t"),
+                post(CLUSTER + "/console/query"),
                 patch(CLUSTER), post(CLUSTER + "/rotate-password"), patch(CLUSTER + "/settings"), get(CLUSTER + "/metrics")));
         for (MockHttpServletRequestBuilder request : requests) {
             http.perform(as(request, "{\"version\":\"8.4\"}")).andExpect(status().isForbidden());
         }
         verifyNoInteractions(changes, pods);
+    }
+
+    @Test
+    void opensTheConsoleOfACluster() throws Exception {
+        Ref ref = Ref.cluster("ws-mine", "c1");
+        when(gitOps.getCluster("ws-mine", "c1")).thenReturn(Optional.of(Map.of("releaseName", "shop", "name", "My shop", "engine", "MYSQL",
+                "namespace", "ws-mine", "targetClusterName", "cluster-1", "username", "root", "databaseName", "shop", "instances", 1)));
+        when(changes.currentPassword(ref)).thenReturn("Secret-Pass-1");
+        servers(Map.of("name", "shop-mysql-pxc-0", "ready", true, "status", "Running", "labels", Map.of()));
+        when(pods.run(eq("cluster-1"), eq("ws-mine"), eq("shop-mysql-pxc-0"), eq("pxc"), any(), eq("Bearer t")))
+                .thenReturn("<resultset x>\n<row>\n<field name=\"a\">shop</field>\n</row>\n</resultset>");
+        String address = "/api/v1/cluster/namespaces/ws-mine/clusters/c1/console";
+        http.perform(as(get(address + "/deployment"), "")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value("c1")).andExpect(jsonPath("$.projectName").value("My shop"))
+                .andExpect(jsonPath("$.deploymentMode").value("cluster")).andExpect(jsonPath("$.status").value("RUNNING"))
+                .andExpect(jsonPath("$.password").doesNotExist());
+        http.perform(as(get(address + "/credentials"), "")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.username").value("root")).andExpect(jsonPath("$.password").isEmpty());
+        http.perform(as(get(address + "/namespaces"), "")).andExpect(status().isOk()).andExpect(jsonPath("$.items[0].id").value("shop"));
+        http.perform(as(post(address + "/query"), "{\"query\":\"select 1\"}")).andExpect(status().isOk());
     }
 
     @Test

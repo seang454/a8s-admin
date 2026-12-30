@@ -4,6 +4,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,6 +29,12 @@ final class MongoConsole implements ConsoleEngine {
     }
 
     private static String command(Login login) {
+        if (login.cluster()) {
+            // With the name of the replica set the client itself goes on to the server that accepts changes.
+            return "mongosh " + quote("mongodb://localhost:27017/" + URLEncoder.encode(login.database(), StandardCharsets.UTF_8)
+                    + "?replicaSet=rs0&authSource=admin&serverSelectionTimeoutMS=10000")
+                    + " --quiet --norc --json=relaxed -u " + quote(login.username()) + " -p " + quote(login.password());
+        }
         return "mongosh --quiet --norc --json=relaxed -u " + quote(login.username()) + " -p " + quote(login.password())
                 + " --authenticationDatabase " + quote(login.database()) + " " + quote(login.database());
     }
@@ -77,6 +85,8 @@ final class MongoConsole implements ConsoleEngine {
     }
 
     @Override public String container() { return "mongodb"; }
+    @Override public String clusterContainer(String releaseName) { return "mongod"; }
+    @Override public boolean isClusterServer(Map<String, Object> pod) { return String.valueOf(pod.get("name")).contains("-mongodb-rs0-"); }
     @Override public String namespacesLabel() { return "Databases"; }
     @Override public String objectsLabel() { return "Collections"; }
 

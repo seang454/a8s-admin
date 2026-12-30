@@ -54,7 +54,8 @@ final class RedisConsole implements ConsoleEngine {
 
     private static String redis(Login login, String before, String arguments) {
         return Shell.run("export REDISCLI_AUTH=" + quote(login.password()),
-                before + "redis-cli -e --json --no-auth-warning --user " + quote(login.username()) + " -n " + Integer.parseInt(login.database())
+                // -c goes on to the server that holds the key
+                before + "redis-cli " + (login.cluster() ? "-c " : "") + "-e --json --no-auth-warning --user " + quote(login.username()) + " -n " + Integer.parseInt(login.database())
                         + " " + arguments);
     }
 
@@ -71,6 +72,9 @@ final class RedisConsole implements ConsoleEngine {
     }
 
     @Override public String container() { return "redis"; }
+    @Override public String clusterContainer(String releaseName) { return releaseName + "-redis-leader"; }
+    @Override public boolean isClusterServer(Map<String, Object> pod) { return String.valueOf(pod.get("name")).contains("-redis-leader-"); }
+    @Override public boolean isDataSpread() { return true; }
     @Override public String namespacesLabel() { return "Databases"; }
     @Override public String objectsLabel() { return "Keys"; }
 

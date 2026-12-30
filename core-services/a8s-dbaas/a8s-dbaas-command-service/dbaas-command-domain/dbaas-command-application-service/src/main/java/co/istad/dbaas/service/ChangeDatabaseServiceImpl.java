@@ -102,6 +102,7 @@ public class ChangeDatabaseServiceImpl implements ChangeDatabaseUseCase {
             if (entry.kind() == Kind.CLUSTER) {
                 clusterPassword(values, engine, password);
                 commit(entry, values, "change the password of");
+                passwords.remove(ref.toString());
                 return new NewPassword(username, password);
             }
 
@@ -131,10 +132,16 @@ public class ChangeDatabaseServiceImpl implements ChangeDatabaseUseCase {
     @Override
     public String currentPassword(Ref ref) {
         Entry entry = find(ref);
-        if (entry.kind() != Kind.SINGLE) {
-            throw new IllegalArgumentException("A8S cannot open database clusters yet.");
-        }
-        return passwords.computeIfAbsent(ref.toString(), key -> String.valueOf(section(readValues(entry), "auth").get("password")));
+        return passwords.computeIfAbsent(ref.toString(), key -> {
+            Map<String, Object> values = readValues(entry);
+            if (entry.kind() == Kind.SINGLE) {
+                return String.valueOf(section(values, "auth").get("password"));
+            }
+            String engine = text(entry, "engine");
+            Map<String, Object> settings = section(values, engine.toLowerCase(Locale.ROOT));
+            return String.valueOf(engine.equals("REDIS") ? section(settings, "auth").get("password")
+                    : section(settings, "credentials").get(clusterPasswordKey(engine)));
+        });
     }
 
     @Override
@@ -177,16 +184,19 @@ public class ChangeDatabaseServiceImpl implements ChangeDatabaseUseCase {
 
     private static void clusterPassword(Map<String, Object> values, String engine, String password) {
         Map<String, Object> settings = section(values, engine.toLowerCase(Locale.ROOT));
-        String key = switch (engine) {
+        if (password.equals(section(settings, "credentials").put(clusterPasswordKey(engine), password))) {
+            throw new IllegalArgumentException("This is already the password. Choose another one.");
+        }
+    }
+
+    private static String clusterPasswordKey(String engine) {
+        return switch (engine) {
             case "POSTGRESQL" -> "admin";
             case "MYSQL" -> "rootPassword";
             case "MONGODB" -> "databaseAdminPassword";
             // Their operators read the password only when the cluster is created.
             default -> throw new IllegalArgumentException("The password of this database cluster cannot be changed yet.");
         };
-        if (password.equals(section(settings, "credentials").put(key, password))) {
-            throw new IllegalArgumentException("This is already the password. Choose another one.");
-        }
     }
 
     private Map<String, Object> readValues(Entry entry) {

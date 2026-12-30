@@ -113,6 +113,68 @@ class DatabaseConsoleServiceTest {
                 () -> console.query(caller("REDIS", "error:\"ERR unknown\""), "WRONG")).getMessage());
     }
 
+    private static Map<String, Object> server(String name, boolean ready, String role) {
+        return Map.of("name", name, "ready", ready, "labels", Map.of("cnpg.io/instanceRole", role));
+    }
+
+    private Caller clusterCaller(String engine, String output, Map<String, Object>... servers) {
+        Ref ref = Ref.cluster("ws", "shop");
+        when(databases.currentPassword(ref)).thenReturn("it's");
+        when(runtime.fetchPods("ws", "cluster", "Bearer t")).thenReturn(List.of(Map.of()));
+        when(runtime.findServers(any(), any())).thenReturn(List.of(servers));
+        when(pods.run(any(), any(), any(), any(), any(), any())).thenReturn(output);
+        return new Caller(ref, Map.of("engine", engine, "releaseName", "shop", "namespace", "ws", "targetClusterName", "cluster",
+                "username", "admin", "databaseName", "shop"), "Bearer t");
+    }
+
+    private void ranOnlyIn(String pod, String container) {
+        verify(pods).run(any(), any(), any(), any(), any(), any());
+        verify(pods).run(any(), any(), eq(pod), eq(container), any(), any());
+    }
+
+    @Test
+    void asksTheMainServerOfAPostgresCluster() {
+        console.query(clusterCaller("POSTGRESQL", "INSERT 0 1\n", server("shop-postgresql-1", true, "replica"),
+                server("shop-postgresql-2", true, "primary")), "insert");
+        ranOnlyIn("shop-postgresql-2", "postgres");
+        assertTrue(script().contains("-h 127.0.0.1 -U 'admin'"));
+        assertTrue(script().contains("TMPDIR=/dev/shm"));
+    }
+
+    @Test
+    void asksADatabaseServerAndNoProxy() {
+        console.namespaces(clusterCaller("MYSQL", "", server("shop-mysql-haproxy-0", true, ""), server("shop-mysql-pxc-0", false, ""),
+                server("shop-mysql-pxc-1", true, "")));
+        ranOnlyIn("shop-mysql-pxc-1", "pxc");
+        assertTrue(script().contains("CREATE DATABASE IF NOT EXISTS `shop`"));
+    }
+
+    @Test
+    void letsTheMongoClientFindTheMainServer() {
+        console.namespaces(clusterCaller("MONGODB", "shop", server("shop-mongodb-public-x", true, ""), server("shop-mongodb-rs0-0", true, "")));
+        ranOnlyIn("shop-mongodb-rs0-0", "mongod");
+        assertTrue(script().contains("/shop?replicaSet=rs0&authSource=admin"));
+    }
+
+    @Test
+    void collectsTheKeysOfAllRedisServers() {
+        Caller caller = clusterCaller("REDIS", "", server("shop-redis-follower-0", true, ""), server("shop-redis-leader-0", true, ""),
+                server("shop-redis-leader-1", true, ""));
+        when(pods.run(any(), any(), eq("shop-redis-leader-0"), eq("shop-redis-leader"), any(), any())).thenReturn("[[\"z\",\"hash\"]]");
+        when(pods.run(any(), any(), eq("shop-redis-leader-1"), eq("shop-redis-leader"), any(), any())).thenReturn("[[\"a\",\"string\"]]");
+        assertEquals(List.of("a", "z"), console.objects(caller, null).items().stream().map(ConsoleEngine.Item::label).toList());
+        verify(pods, times(2)).run(any(), any(), any(), any(), any(), any());
+        verify(pods, times(2)).run(any(), any(), any(), any(), org.mockito.ArgumentMatchers.contains("redis-cli -c -e --json --no-auth-warning --user 'admin' -n 0"), any());
+    }
+
+    @Test
+    void needsAServerOfTheClusterThatRuns() {
+        assertThrows(DatabaseCommandException.class, () -> console.namespaces(
+                clusterCaller("POSTGRESQL", "", server("shop-postgresql-1", true, "replica"))));
+        assertThrows(IllegalArgumentException.class, () -> console.namespaces(clusterCaller("CASSANDRA", "")));
+        verify(pods, never()).run(any(), any(), any(), any(), any(), any());
+    }
+
     @Test
     void neverRunsACommandOfTheClient() {
         assertThrows(IllegalArgumentException.class, () -> console.query(caller("POSTGRESQL", ""), " \\\\! id"));

@@ -18,7 +18,13 @@ final class MySqlConsole implements ConsoleEngine {
     private static final Pattern FIELD = Pattern.compile("<field name=\"([^\"]*)\"(?: xsi:nil=\"true\" />|>(.*?)</field>)", Pattern.DOTALL);
 
     private static String mysql(Login login, String statements) {
-        return Shell.run("export MYSQL_PWD=" + quote(login.password()),
+        String prepare = "export MYSQL_PWD=" + quote(login.password());
+        if (login.cluster()) {
+            // The operator starts a cluster without the database its owner asked for.
+            prepare += "\nmysql --protocol=tcp -h127.0.0.1 -u " + quote(login.username()) + " -e "
+                    + quote("CREATE DATABASE IF NOT EXISTS " + name(login.database())) + " >/dev/null 2>&1 || true";
+        }
+        return Shell.run(prepare,
                 "mysql --xml --quick --default-character-set=utf8mb4 --protocol=tcp -h127.0.0.1 -u " + quote(login.username())
                         + " -e " + quote("SET SESSION max_execution_time=20000; " + statements) + " " + quote(login.database()));
     }
@@ -67,6 +73,9 @@ final class MySqlConsole implements ConsoleEngine {
     }
 
     @Override public String container() { return "mysql"; }
+    @Override public String clusterContainer(String releaseName) { return "pxc"; }
+    /** Every server accepts changes; the others are proxies. */
+    @Override public boolean isClusterServer(Map<String, Object> pod) { return String.valueOf(pod.get("name")).contains("-mysql-pxc-"); }
     @Override public String namespacesLabel() { return "Databases"; }
     @Override public String objectsLabel() { return "Tables"; }
 
