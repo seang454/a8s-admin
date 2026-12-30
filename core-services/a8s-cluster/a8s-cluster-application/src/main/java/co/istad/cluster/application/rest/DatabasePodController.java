@@ -1,11 +1,8 @@
 package co.istad.cluster.application.rest;
 
-import co.istad.a8scommonsecurity.util.TenantSecurityUtils;
-import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
+import co.istad.cluster.application.agent.DatabaseAccess;
 import co.istad.cluster.application.agent.DatabasePodService;
 import co.istad.cluster.application.agent.PodCommandRunner;
-import co.istad.cluster.domain.aggregate.ClusterAggregate;
-import co.istad.cluster.service.port.input.GetClusterUseCase;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -36,10 +33,9 @@ public class DatabasePodController {
 
     private static final Logger AUDIT = LoggerFactory.getLogger("k8s-audit");
     /** Becomes part of a Kubernetes address. */
-    private static final String NAME = "[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?";
+    static final String NAME = "[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?";
 
-    private final GetClusterUseCase clusters;
-    private final WorkspaceOwnershipGuard workspaces;
+    private final DatabaseAccess access;
     private final DatabasePodService databases;
 
     public record PodRequest(
@@ -60,7 +56,7 @@ public class DatabasePodController {
     public ResponseEntity<Map<String, Object>> getUsage(
             @RequestParam UUID clusterId, @RequestParam String namespace, Authentication authentication
     ) {
-        if (!namespace.matches(NAME) || !mayUse(clusterId, namespace, authentication)) {
+        if (!namespace.matches(NAME) || !access.mayUse(clusterId, namespace, authentication)) {
             return ResponseEntity.ok(Map.of("reachable", false, "pods", List.of()));
         }
         return ResponseEntity.ok(databases.usage(clusterId, namespace));
@@ -97,20 +93,9 @@ public class DatabasePodController {
     }
 
     private HttpStatus refusal(UUID clusterId, String namespace, String pod, Authentication authentication) {
-        if (!mayUse(clusterId, namespace, authentication)) {
+        if (!access.mayUse(clusterId, namespace, authentication)) {
             return HttpStatus.FORBIDDEN;
         }
         return databases.isDatabase(clusterId, namespace, pod) ? null : HttpStatus.NOT_FOUND;
-    }
-
-    /** On their own cluster everything is theirs. On a shared one the namespace must belong to one of their workspaces. */
-    private boolean mayUse(UUID clusterId, String namespace, Authentication authentication) {
-        ClusterAggregate cluster = clusters.getClusterById(clusterId).orElse(null);
-        if (cluster == null) {
-            return false;
-        }
-        return "MANAGED".equalsIgnoreCase(cluster.getOwnershipType())
-                ? workspaces.canAccessNamespace(namespace, authentication)
-                : TenantSecurityUtils.canAccessOwner(cluster.getWorkspaceId(), authentication);
     }
 }

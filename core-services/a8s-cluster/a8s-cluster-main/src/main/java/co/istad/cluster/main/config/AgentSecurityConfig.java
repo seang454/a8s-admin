@@ -55,6 +55,9 @@ public class AgentSecurityConfig {
                                 "/api/v1/clusters/install-agent.yaml",
                                 "/api/v1/clusters/agent/ws",
                                 "/api/v1/clusters/exec/ws",
+                                // checks a permit itself, see DatabaseBackupJobController
+                                "/api/v1/clusters/database-backups/jobs/**",
+                                "/api/v1/clusters/database-backups/jobs",
                                 "/api/v1/agent/connect"
                         ).permitAll()
                         .requestMatchers("/actuator/**").hasAnyRole("ADMIN", "SUPER_ADMIN")

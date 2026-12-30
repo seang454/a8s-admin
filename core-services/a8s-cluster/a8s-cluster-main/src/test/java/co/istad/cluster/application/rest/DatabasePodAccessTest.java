@@ -2,6 +2,8 @@ package co.istad.cluster.application.rest;
 
 import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
 import co.istad.cluster.application.agent.AgentSessionRegistry;
+import co.istad.cluster.application.agent.DatabaseAccess;
+import co.istad.cluster.application.agent.DatabaseJobService;
 import co.istad.cluster.application.agent.DatabasePodService;
 import co.istad.cluster.application.agent.PodCommandRunner;
 import co.istad.cluster.domain.aggregate.ClusterAggregate;
@@ -43,7 +45,7 @@ class DatabasePodAccessTest {
     private final AgentSessionRegistry agent = mock(AgentSessionRegistry.class);
     private final PodCommandRunner commands = mock(PodCommandRunner.class);
     private final DatabasePodController controller =
-            new DatabasePodController(clusters, workspaces, new DatabasePodService(agent, commands));
+            new DatabasePodController(new DatabaseAccess(clusters, workspaces), new DatabasePodService(agent, commands));
     private final UUID annasId = UUID.randomUUID();
     private final Authentication anna = caller(annasId);
     private final Authentication ben = caller(UUID.randomUUID());
@@ -60,6 +62,7 @@ class DatabasePodAccessTest {
         cluster.setId(UUID.randomUUID());
         cluster.setOwnershipType(ownership);
         cluster.setWorkspaceId(owner);
+        cluster.setAgentToken("key-of-" + cluster.getId());
         when(clusters.getClusterById(cluster.getId())).thenReturn(Optional.of(cluster));
         return cluster.getId();
     }
@@ -95,6 +98,25 @@ class DatabasePodAccessTest {
 
         assertThat(run(shared, "shop-0", anna)).isEqualTo(HttpStatus.OK);
         assertThat(run(annas, "shop-0", anna)).isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    void aPermitIsGoodForOneDatabaseOnly() {
+        DatabaseAccess access = new DatabaseAccess(clusters, workspaces);
+        DatabaseBackupJobController backups = new DatabaseBackupJobController(access, mock(DatabaseJobService.class));
+        assertThat(backups.permit(new DatabaseBackupJobController.Database(shared, "ws-anna", "shop-0"), ben).getStatusCode())
+                .isEqualTo(HttpStatus.FORBIDDEN);
+        String permit = access.permit(shared, "ws-anna", "shop-0");
+        String job = "a8s-backup-" + "a".repeat(32);
+        assertThat(backups.status(job, shared, "ws-anna", "shop-0", permit).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(backups.status(job, shared, "ws-anna", "shop-0", null).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(backups.status(job, shared, "ws-anna", "other-0", permit).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(backups.status(job, shared, "ws-ben", "shop-0", permit).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(backups.status(job, annas, "ws-anna", "shop-0", permit).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(backups.stop("somebody-elses-job", shared, "ws-anna", "shop-0", permit).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(backups.start(new DatabaseBackupJobController.JobRequest(
+                new DatabaseBackupJobController.Database(shared, "ws-anna", "shop-0"), job, true, "https://s"), "x").getStatusCode())
+                .isEqualTo(HttpStatus.FORBIDDEN);
     }
 
     @Test

@@ -160,6 +160,15 @@ class ChangeDatabaseServiceImplTest {
         }
     }
 
+    @Test
+    void refusesAMySqlPasswordThatWouldCreateNoUser() {
+        Ref ref = single("MYSQL", false);
+        for (String wrong : List.of("It's-wrong-123", "Back\\slash-123")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> changes.changePassword(ref, wrong, (database, container, script) -> fail("must not run")), wrong);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"POSTGRESQL", "MYSQL", "MONGODB"})
     void changesAClusterThroughItsFile(String engine) {

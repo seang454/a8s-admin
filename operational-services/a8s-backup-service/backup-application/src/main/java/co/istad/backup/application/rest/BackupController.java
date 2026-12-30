@@ -1,70 +1,124 @@
 package co.istad.backup.application.rest;
 
-import co.istad.a8scommonsecurity.util.WorkspaceOwnershipGuard;
-import co.istad.backup.application.dto.DatabaseBackupResponse;
-import co.istad.backup.application.dto.InitiateBackupRequest;
-import co.istad.backup.domain.aggregate.DatabaseBackupAggregate;
-import co.istad.backup.service.port.input.GetBackupUseCase;
-import co.istad.backup.service.port.input.InitiateBackupUseCase;
-import jakarta.validation.Valid;
+import co.istad.backup.application.dto.BackupResponses.Restore;
+import co.istad.backup.application.dto.BackupResponses.Run;
+import co.istad.backup.application.dto.BackupResponses.Settings;
+import co.istad.backup.application.dto.BackupResponses.Started;
+import co.istad.backup.domain.BackupRun;
+import co.istad.backup.service.BackupException;
+import co.istad.backup.service.BackupException.Reason;
+import co.istad.backup.service.BackupService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.core.io.InputStreamResource;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.security.core.Authentication;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
 
-import java.util.List;
+import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 
+/** The database service decides who may see a database, so each call goes on with the token of the caller. */
 @RestController
-@RequestMapping("/api/v1/backups")
+@RequestMapping("/api/backups")
 @RequiredArgsConstructor
 public class BackupController {
 
-    private final InitiateBackupUseCase initiateBackupUseCase;
-    private final GetBackupUseCase getBackupUseCase;
-    private final WorkspaceOwnershipGuard workspaceOwnershipGuard;
+    private final BackupService backups;
 
-    @PostMapping
-    public ResponseEntity<DatabaseBackupResponse> initiateBackup(
-            @Valid @RequestBody InitiateBackupRequest request,
-            Authentication authentication
-    ) {
-        if (!workspaceOwnershipGuard.canAccessWorkspace(request.workspaceId(), authentication)) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+    public record SettingsRequest(Boolean enabled, String retentionPolicy, String schedule, Instant scheduleStartAt) {}
+
+    @GetMapping("/settings/{type}/{id}")
+    public Settings settings(@PathVariable String type, @PathVariable UUID id, @RequestHeader(HttpHeaders.AUTHORIZATION) String caller) {
+        requireSingle(type);
+        return Settings.of(backups.overview(id, caller));
+    }
+
+    @PostMapping("/settings/{type}/{id}")
+    public Settings saveSettings(@PathVariable String type, @PathVariable UUID id, @RequestBody SettingsRequest request,
+                                 @RequestHeader(HttpHeaders.AUTHORIZATION) String caller) {
+        requireSingle(type);
+        String keep = request.retentionPolicy() == null || request.retentionPolicy().isBlank() ? "5" : request.retentionPolicy().trim();
+        if (!keep.matches("[0-9]{1,3}")) {
+            throw new BackupException(Reason.INVALID, "Keep between 1 and 100 backups.");
         }
-        InitiateBackupUseCase.InitiateBackupCommand cmd = new InitiateBackupUseCase.InitiateBackupCommand(
-                request.databaseId(),
-                request.workspaceId(),
-                request.name(),
-                request.type()
-        );
-        DatabaseBackupAggregate initiated = initiateBackupUseCase.initiateBackup(cmd);
-        return ResponseEntity.status(HttpStatus.CREATED).body(DatabaseBackupResponse.fromDomain(initiated));
+        return Settings.of(backups.savePlan(id, Boolean.TRUE.equals(request.enabled()), request.schedule(), request.scheduleStartAt(),
+                Integer.parseInt(keep), caller));
     }
 
-    @GetMapping("/{id}")
-    public ResponseEntity<DatabaseBackupResponse> getBackup(@PathVariable UUID id, Authentication authentication) {
-        return getBackupUseCase.getBackupById(id)
-                .map(backup -> {
-                    if (!workspaceOwnershipGuard.canAccessWorkspace(backup.getWorkspaceId(), authentication)) {
-                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<DatabaseBackupResponse>build();
-                    }
-                    return ResponseEntity.ok(DatabaseBackupResponse.fromDomain(backup));
-                })
-                .orElse(ResponseEntity.notFound().build());
+    @PostMapping("/trigger/{type}/{id}")
+    public ResponseEntity<Started> backUp(@PathVariable String type, @PathVariable UUID id,
+                                          @RequestHeader(HttpHeaders.AUTHORIZATION) String caller) {
+        requireSingle(type);
+        BackupRun run = backups.backUp(id, caller);
+        return ResponseEntity.accepted().body(new Started(id, run.getStatus().name(), "The backup is running.", Run.of(run)));
     }
 
-    @GetMapping("/database/{databaseId}")
-    public ResponseEntity<List<DatabaseBackupResponse>> getByDatabaseId(
-            @PathVariable UUID databaseId,
-            Authentication authentication
-    ) {
-        List<DatabaseBackupResponse> list = getBackupUseCase.getBackupsByDatabaseId(databaseId)
-                .stream()
-                .filter(backup -> workspaceOwnershipGuard.canAccessWorkspace(backup.getWorkspaceId(), authentication))
-                .map(DatabaseBackupResponse::fromDomain)
-                .toList();
-        return ResponseEntity.ok(list);
+    @PostMapping("/restore/{type}/{id}/{runId}")
+    public ResponseEntity<Restore> restore(@PathVariable String type, @PathVariable UUID id, @PathVariable UUID runId,
+                                           @RequestHeader(HttpHeaders.AUTHORIZATION) String caller) {
+        requireSingle(type);
+        return ResponseEntity.accepted().body(answer(backups.restore(id, runId, caller), "The restore is running."));
+    }
+
+    @PostMapping("/restore/{type}/{id}/{runId}/cancel")
+    public Restore cancelRestore(@PathVariable String type, @PathVariable UUID id, @PathVariable UUID runId,
+                                 @RequestHeader(HttpHeaders.AUTHORIZATION) String caller) {
+        requireSingle(type);
+        BackupRun run = backups.cancelRestore(id, runId, caller);
+        return answer(run, run.getRestoreMessage());
+    }
+
+    private static Restore answer(BackupRun run, String message) {
+        return new Restore(run.getTarget().databaseId(), run.getId(), run.getRestoreStatus().name(), message, run.getRestoreCompletedAt());
+    }
+
+    @DeleteMapping("/{type}/{id}/{runId}")
+    public ResponseEntity<Void> delete(@PathVariable String type, @PathVariable UUID id, @PathVariable UUID runId,
+                                       @RequestHeader(HttpHeaders.AUTHORIZATION) String caller) {
+        requireSingle(type);
+        backups.delete(id, runId, caller);
+        return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping("/download/{type}/{id}/{runId}")
+    public ResponseEntity<InputStreamResource> download(@PathVariable String type, @PathVariable UUID id, @PathVariable UUID runId,
+                                                        @RequestHeader(HttpHeaders.AUTHORIZATION) String caller) {
+        requireSingle(type);
+        BackupService.File file = backups.download(id, runId, caller);
+        return ResponseEntity.ok()
+                .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .contentLength(file.size())
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename(file.name()).build().toString())
+                .body(new InputStreamResource(file.content()));
+    }
+
+    private static void requireSingle(String type) {
+        if (!"SINGLE".equalsIgnoreCase(type)) {
+            throw new BackupException(Reason.INVALID, "A8S cannot back up database clusters yet.");
+        }
+    }
+
+    @ExceptionHandler
+    ResponseEntity<?> handle(BackupException ex) {
+        HttpStatus status = switch (ex.getReason()) {
+            case INVALID -> HttpStatus.BAD_REQUEST;
+            case FORBIDDEN -> HttpStatus.FORBIDDEN;
+            case NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case CONFLICT -> HttpStatus.CONFLICT;
+            case UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE;
+        };
+        return ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).body(Map.of("message", ex.getMessage()));
     }
 }

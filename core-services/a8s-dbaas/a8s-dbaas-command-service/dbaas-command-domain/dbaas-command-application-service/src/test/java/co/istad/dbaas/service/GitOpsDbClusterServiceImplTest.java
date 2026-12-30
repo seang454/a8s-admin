@@ -45,10 +45,15 @@ class GitOpsDbClusterServiceImplTest {
         return new GitOpsDbClusterServiceImpl(new FakeRepository(), registry);
     }
 
+    /** MySQL cannot start with a backslash in it. */
+    private static String passwordFor(String engine) {
+        return engine.equals("MYSQL") ? "Pa\"ssword1" : "Pa\"ss\\word1";
+    }
+
     private static Map<String, Object> singlePayload(String engine) {
         Map<String, Object> database = new HashMap<>(Map.of(
                 "engine", engine, "version", "8.0", "storageSize", "20Gi", "databaseName", "shop",
-                "username", "shop_user", "password", "Pa\"ss\\word1", "profile", "MEDIUM_2C_4G"));
+                "username", "shop_user", "password", passwordFor(engine), "profile", "MEDIUM_2C_4G"));
         return new HashMap<>(Map.of("deploymentId", "id-" + engine, "releaseName", "shop-" + engine.toLowerCase(),
                 "targetClusterName", CLUSTER, "database", database));
     }
@@ -91,7 +96,7 @@ class GitOpsDbClusterServiceImplTest {
         Properties values = committed(service.deploySingleDatabase(NAMESPACE, singlePayload(engine)));
 
         assertEquals("shop_user", values.getProperty("auth.username"));
-        assertEquals("Pa\"ss\\word1", values.getProperty("auth.password"));
+        assertEquals(passwordFor(engine), values.getProperty("auth.password"));
         assertEquals("20Gi", values.getProperty("persistence.size"));
         assertEquals("4Gi", values.getProperty("resources.limits.memory"));
         boolean needsAdministrator = List.of("MYSQL", "MONGODB", "CASSANDRA", "SQLSERVER").contains(engine);

@@ -1,73 +1,106 @@
 package co.istad.backup.infrastructure.s3.adapter;
 
-import co.istad.backup.service.port.output.StoragePort;
-import io.minio.*;
+import co.istad.backup.service.BackupException;
+import co.istad.backup.service.port.StoragePort;
+import io.minio.BucketExistsArgs;
+import io.minio.GetObjectArgs;
+import io.minio.GetPresignedObjectUrlArgs;
+import io.minio.MakeBucketArgs;
+import io.minio.MinioClient;
+import io.minio.RemoveObjectArgs;
+import io.minio.StatObjectArgs;
+import io.minio.errors.ErrorResponseException;
+import io.minio.http.Method;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Component
 public class MinioStorageAdapter implements StoragePort {
 
-    private final MinioClient minioClient;
+    /** A little more than a job may take. */
+    private static final int LINK_HOURS = 4;
+
+    private final MinioClient minio;
+    private final String bucket;
+    private volatile boolean bucketExists;
+
+    @FunctionalInterface
+    private interface Request<T> {
+        T send() throws Exception;
+    }
 
     public MinioStorageAdapter(
-            @Value("${a8s.minio.endpoint:http://localhost:9000}") String endpoint,
-            @Value("${a8s.minio.access-key:minioadmin}") String accessKey,
-            @Value("${a8s.minio.secret-key:minioadmin}") String secretKey
+            @Value("${minio.endpoint:http://localhost:9000}") String endpoint,
+            @Value("${minio.access-key:}") String accessKey,
+            @Value("${minio.secret-key:}") String secretKey,
+            @Value("${minio.bucket-name:a8s-database-backups}") String bucket
     ) {
-        this.minioClient = MinioClient.builder()
-                .endpoint(endpoint)
-                .credentials(accessKey, secretKey)
-                .build();
+        this.minio = MinioClient.builder().endpoint(endpoint).credentials(accessKey, secretKey).build();
+        this.bucket = bucket;
     }
 
     @Override
-    public void uploadBackupArtifact(String bucket, String objectKey, byte[] data) {
-        try {
-            boolean found = minioClient.bucketExists(BucketExistsArgs.builder().bucket(bucket).build());
-            if (!found) {
-                minioClient.makeBucket(MakeBucketArgs.builder().bucket(bucket).build());
+    public String uploadLink(String file) {
+        return send(() -> {
+            if (!bucketExists) {
+                if (!minio.bucketExists(BucketExistsArgs.builder().bucket(bucket).build())) {
+                    minio.makeBucket(MakeBucketArgs.builder().bucket(bucket).build());
+                }
+                bucketExists = true;
             }
-            try (ByteArrayInputStream bais = new ByteArrayInputStream(data)) {
-                minioClient.putObject(
-                        PutObjectArgs.builder()
-                                .bucket(bucket)
-                                .object(objectKey)
-                                .stream(bais, data.length, -1)
-                                .contentType("application/octet-stream")
-                                .build()
-                );
+            return link(Method.PUT, file);
+        });
+    }
+
+    @Override
+    public String downloadLink(String file) {
+        return send(() -> link(Method.GET, file));
+    }
+
+    private String link(Method method, String file) throws Exception {
+        return minio.getPresignedObjectUrl(GetPresignedObjectUrlArgs.builder()
+                .method(method).bucket(bucket).object(file).expiry(LINK_HOURS, TimeUnit.HOURS).build());
+    }
+
+    @Override
+    public Optional<Long> size(String file) {
+        return send(() -> {
+            try {
+                return Optional.of(minio.statObject(StatObjectArgs.builder().bucket(bucket).object(file).build()).size());
+            } catch (ErrorResponseException ex) {
+                if ("NoSuchKey".equals(ex.errorResponse().code())) {
+                    return Optional.empty();
+                }
+                throw ex;
             }
-            log.info("Successfully uploaded backup artifact to s3://{}/{}", bucket, objectKey);
-        } catch (Exception e) {
-            log.error("Failed to upload to S3/MinIO: bucket={}, key={}", bucket, objectKey, e);
-            throw new RuntimeException("S3 upload failed", e);
-        }
+        });
     }
 
     @Override
-    public byte[] downloadBackupArtifact(String bucket, String objectKey) {
-        try (InputStream stream = minioClient.getObject(
-                GetObjectArgs.builder().bucket(bucket).object(objectKey).build())) {
-            return stream.readAllBytes();
-        } catch (Exception e) {
-            log.error("Failed to download from S3/MinIO: bucket={}, key={}", bucket, objectKey, e);
-            throw new RuntimeException("S3 download failed", e);
-        }
+    public InputStream open(String file) {
+        return send(() -> minio.getObject(GetObjectArgs.builder().bucket(bucket).object(file).build()));
     }
 
     @Override
-    public boolean artifactExists(String bucket, String objectKey) {
+    public void delete(String file) {
+        send(() -> {
+            minio.removeObject(RemoveObjectArgs.builder().bucket(bucket).object(file).build());
+            return null;
+        });
+    }
+
+    private static <T> T send(Request<T> request) {
         try {
-            minioClient.statObject(StatObjectArgs.builder().bucket(bucket).object(objectKey).build());
-            return true;
-        } catch (Exception e) {
-            return false;
+            return request.send();
+        } catch (Exception ex) {
+            log.error("The backup storage did not answer as expected: {}", ex.getMessage());
+            throw new BackupException(BackupException.Reason.UNAVAILABLE, "The backup storage cannot be reached right now. Please try again.");
         }
     }
 }

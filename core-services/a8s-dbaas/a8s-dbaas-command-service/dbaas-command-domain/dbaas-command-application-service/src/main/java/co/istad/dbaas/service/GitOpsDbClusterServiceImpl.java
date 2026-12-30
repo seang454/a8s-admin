@@ -523,6 +523,10 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
     /** What SQL Server and Oracle refuse would only show up as a database that never becomes ready. */
     static void requireValidLogin(String engine, String databaseName, String username, String password) {
+        // The MySQL image puts it into its SQL as it is, and then creates no user.
+        if (engine.equals("MYSQL") && password.matches("(?s).*['\\\\].*")) {
+            throw new IllegalArgumentException("A MySQL password cannot contain ' or \\.");
+        }
         if (!engine.equals("SQLSERVER") && !engine.equals("ORACLE")) {
             return;
         }
