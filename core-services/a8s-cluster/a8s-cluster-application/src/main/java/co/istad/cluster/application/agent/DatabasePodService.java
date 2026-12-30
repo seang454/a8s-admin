@@ -141,6 +141,7 @@ public class DatabasePodService {
         String app = labels.path("app").asText();
         return OPERATORS.contains(labels.path("app.kubernetes.io/managed-by").asText()) && instance.equals(database)
                 || labels.path("cnpg.io/cluster").asText().equals(database)
+                || labels.path("cassandra.datastax.com/cluster").asText().equals(database)
                 || labels.has("redis_setup_type") && (app.equals(database + "-leader") || app.equals(database + "-follower"));
     }
 

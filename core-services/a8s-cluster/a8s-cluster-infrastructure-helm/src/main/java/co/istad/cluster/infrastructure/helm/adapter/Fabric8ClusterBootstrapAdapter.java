@@ -650,6 +650,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
         ensureCrd(client, "reapers.reaper.k8ssandra.io", "reaper.k8ssandra.io", "Reaper", "reapers", "reaper", "v1alpha1");
         ensureCrd(client, "stargates.stargate.k8ssandra.io", "stargate.k8ssandra.io", "Stargate", "stargates", "stargate", "v1alpha1");
         ensureCrd(client, "cassandratasks.control.k8ssandra.io", "control.k8ssandra.io", "CassandraTask", "cassandratasks", "cassandratask", "v1alpha1");
+        ensureCrd(client, "k8ssandratasks.control.k8ssandra.io", "control.k8ssandra.io", "K8ssandraTask", "k8ssandratasks", "k8ssandratask", "v1alpha1");
 
         log.info("All database CRDs registered. Allowing kube-apiserver discovery aggregator to synchronize...");
         try {
@@ -1458,6 +1459,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
             ensureCrd(client, "reapers.reaper.k8ssandra.io", "reaper.k8ssandra.io", "Reaper", "reapers", "reaper", "v1alpha1");
             ensureCrd(client, "stargates.stargate.k8ssandra.io", "stargate.k8ssandra.io", "Stargate", "stargates", "stargate", "v1alpha1");
             ensureCrd(client, "cassandratasks.control.k8ssandra.io", "control.k8ssandra.io", "CassandraTask", "cassandratasks", "cassandratask", "v1alpha1");
+            ensureCrd(client, "k8ssandratasks.control.k8ssandra.io", "control.k8ssandra.io", "K8ssandraTask", "k8ssandratasks", "k8ssandratask", "v1alpha1");
 
             // 1. k8ssandra-operator RBAC & Deployment
             ServiceAccount k8ssSa = new ServiceAccountBuilder()
@@ -1505,6 +1507,8 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .withName("k8ssandra-operator")
                     .withImage("cr.k8ssandra.io/k8ssandra/k8ssandra-operator:v1.14.0")
                     .addNewEnv().withName("WATCH_NAMESPACE").withValue("").endEnv()
+                    // Without it the operator ignores every Cassandra cluster and leaves them to another Kubernetes cluster.
+                    .addNewEnv().withName("K8SSANDRA_CONTROL_PLANE").withValue("true").endEnv()
                     .addNewVolumeMount()
                     .withName("webhook-cert")
                     .withMountPath("/tmp/k8s-webhook-server/serving-certs")
@@ -1550,6 +1554,32 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .build();
             client.rbac().clusterRoleBindings().resource(cassCrb).serverSideApply();
 
+            // Without a list of images the operator stops at the first Cassandra database.
+            client.configMaps().inNamespace("databases").resource(new ConfigMapBuilder()
+                    .withNewMetadata().withName("cass-operator-config").withNamespace("databases")
+                    .addToLabels("app.kubernetes.io/part-of", "a8s-platform").endMetadata()
+                    .addToData("controller_manager_config.yaml", """
+                            apiVersion: config.k8ssandra.io/v1beta1
+                            kind: OperatorConfig
+                            metadata:
+                              name: operator-config
+                            imageConfigFile: /configs/image_config.yaml
+                            """)
+                    .addToData("image_config.yaml", """
+                            apiVersion: config.k8ssandra.io/v1beta1
+                            kind: ImageConfig
+                            metadata:
+                              name: image-config
+                            images:
+                              system-logger: cr.k8ssandra.io/k8ssandra/system-logger:v1.19.0
+                              config-builder: cr.dtsx.io/datastax/cass-config-builder:1.0-ubi8
+                              k8ssandra-client: cr.k8ssandra.io/k8ssandra/k8ssandra-client:v0.2.2
+                            defaults:
+                              cassandra:
+                                repository: cr.k8ssandra.io/k8ssandra/cass-management-api
+                            """)
+                    .build()).serverSideApply();
+
             Map<String, String> cassLabels = Map.of("app.kubernetes.io/name", "cass-operator", "app.kubernetes.io/part-of", "a8s-platform");
             Deployment cassDep = new DeploymentBuilder()
                     .withNewMetadata().withName("cass-operator").withNamespace("databases").withLabels(cassLabels).endMetadata()
@@ -1572,7 +1602,13 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .addNewContainer()
                     .withName("cass-operator")
                     .withImage("cr.k8ssandra.io/k8ssandra/cass-operator:v1.19.0")
+                    .withArgs("--config=/configs/controller_manager_config.yaml")
                     .addNewEnv().withName("WATCH_NAMESPACE").withValue("").endEnv()
+                    .addNewVolumeMount()
+                    .withName("config")
+                    .withMountPath("/configs")
+                    .withReadOnly(true)
+                    .endVolumeMount()
                     .addNewVolumeMount()
                     .withName("webhook-cert")
                     .withMountPath("/tmp/k8s-webhook-server/serving-certs")
@@ -1585,6 +1621,10 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .addToLimits("memory", new Quantity("512Mi"))
                     .endResources()
                     .endContainer()
+                    .addNewVolume()
+                    .withName("config")
+                    .withNewConfigMap().withName("cass-operator-config").endConfigMap()
+                    .endVolume()
                     .addNewVolume()
                     .withName("webhook-cert")
                     .withNewEmptyDir().endEmptyDir()

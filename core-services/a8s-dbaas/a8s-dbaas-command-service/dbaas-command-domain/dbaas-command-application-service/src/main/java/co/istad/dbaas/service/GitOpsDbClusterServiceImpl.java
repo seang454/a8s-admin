@@ -71,6 +71,12 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         requireNewDatabase(Kind.CLUSTER, targetClusterName, normalizedNamespace, releaseName);
 
         String engine = firstNonBlank(asString(databaseMap.get("engine")), "POSTGRESQL").toUpperCase(Locale.ROOT);
+        if (engine.equals("CASSANDRA") && registry.findAll(Kind.CLUSTER, normalizedNamespace).stream().anyMatch(entry ->
+                entry.targetClusterName().equals(targetClusterName) && "CASSANDRA".equals(entry.details().get("engine")))) {
+            // Its operator names the data center "dc1", and a second one would take over the first.
+            throw new IllegalArgumentException(
+                    "This workspace already has a Cassandra cluster there, and only one fits. Delete it first, or create a single Cassandra database.");
+        }
         int instances = asInt(databaseMap.get("instances"), 3);
         String storageSize = firstNonBlank(asString(databaseMap.get("storageSize")), "10Gi");
         String storageClass = firstNonBlank(asString(databaseMap.get("storageClass")), "longhorn");

@@ -391,6 +391,17 @@ class GitOpsDbClusterServiceImplTest {
     }
 
     @Test
+    void aSecondCassandraClusterWouldTakeOverTheFirst() {
+        service.deployClusterDatabase(NAMESPACE, clusterPayload("CASSANDRA"));
+        Map<String, Object> second = clusterPayload("CASSANDRA");
+        second.put("releaseName", "other");
+        assertThrows(IllegalArgumentException.class, () -> service.deployClusterDatabase(NAMESPACE, second));
+        service.deployClusterDatabase("ws-someone-else", second);
+        service.deleteClusterDatabase(NAMESPACE, "ha-cassandra", null);
+        service.deployClusterDatabase(NAMESPACE, second);
+    }
+
+    @Test
     void aFailedDeleteCanBeRetried() {
         service.deploySingleDatabase(NAMESPACE, singlePayload("REDIS"));
 

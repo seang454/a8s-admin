@@ -36,6 +36,23 @@ class DatabaseTypesTest {
         k8s.deployment("cnpg-system", "cnpg-controller-manager", "fabric8");
     }
 
+    @Test
+    void theCassandraOperatorsGetWhatTheyNeedToWork() {
+        var adapter = new Fabric8ClusterBootstrapAdapter(new PlatformTelemetryProperties(), k8s, new ArgoCdProperties());
+        try (KubernetesClient client = new KubernetesClientBuilder()
+                .withConfig(new ConfigBuilder(Config.empty()).withMasterUrl("https://kubernetes.default.svc").withHttp2Disable(true).build())
+                .withHttpClientFactory(new AgentProxyHttpClientFactory(UUID.randomUUID(), k8s)).build()) {
+            ReflectionTestUtils.invokeMethod(adapter, "deployK8ssandraOperator", client, java.util.Map.of());
+        }
+        assertThat(k8s.has("/k8ssandratasks.control.k8ssandra.io")).isTrue();
+        assertThat(k8s.get("/deployments/k8ssandra-operator").toString()).contains("{\"name\":\"K8SSANDRA_CONTROL_PLANE\",\"value\":\"true\"}");
+        String operator = k8s.get("/deployments/cass-operator").toString();
+        assertThat(operator).contains("--config=/configs/controller_manager_config.yaml", "\"mountPath\":\"/configs\"", "\"name\":\"cass-operator-config\"");
+        assertThat(k8s.get("/configmaps/cass-operator-config").at("/data/controller_manager_config.yaml").asText())
+                .contains("imageConfigFile: /configs/image_config.yaml");
+        assertThat(k8s.get("/configmaps/cass-operator-config").at("/data/image_config.yaml").asText()).contains("config-builder: ", "system-logger: ");
+    }
+
     private String postgresScope() {
         return k8s.get(POSTGRES).at("/spec/scope").asText();
     }

@@ -130,6 +130,7 @@ class DatabasePodAccessTest {
                 disk("mongod-1", instance, "shop-mongodb", operator, mongo),
                 disk("mongod-other", instance, "shop-2-mongodb", operator, mongo),
                 disk("pg-1", "cnpg.io/cluster", "shop-postgresql"),
+                disk("cass-1", "cassandra.datastax.com/cluster", "shop-cassandra"),
                 disk("redis-0", "app", "shop-redis-leader", "redis_setup_type", "cluster"),
                 disk("not-redis", "app", "shop-redis-leader"),
                 "{\"metadata\":{\"name\":\"bare\"}}") + "]}"));
@@ -141,6 +142,7 @@ class DatabasePodAccessTest {
         assertThat(deletedDisks("shop", null)).containsExactly("data-shop-0");
         assertThat(deletedDisks("shop", "POSTGRESQL")).containsExactly("pg-1");
         assertThat(deletedDisks("shop", "REDIS")).containsExactly("redis-0");
+        assertThat(deletedDisks("shop", "CASSANDRA")).containsExactly("cass-1");
         assertThat(deletedDisks("sho", null)).isEmpty();
         assertThat(deletedDisks("shop", "MONGODB")).containsExactly("mongod-0", "mongod-1");
         // the operator's own passwords go with the disk
