@@ -31,5 +31,8 @@ public interface GitOpsDeploymentRegistryPort {
 
     List<Entry> findAll(Kind kind, String namespace);
 
+    /** Every database on one cluster, of all workspaces. */
+    List<Entry> findAllOnCluster(String targetClusterName);
+
     void delete(Entry entry);
 }

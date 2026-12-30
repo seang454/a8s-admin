@@ -52,6 +52,11 @@ public class GitOpsDeploymentRegistryAdapter implements GitOpsDeploymentRegistry
     }
 
     @Override
+    public List<Entry> findAllOnCluster(String targetClusterName) {
+        return repository.findAllByTargetClusterName(targetClusterName).stream().map(this::toEntry).toList();
+    }
+
+    @Override
     public void delete(Entry entry) {
         repository.deleteById(idOf(entry));
     }

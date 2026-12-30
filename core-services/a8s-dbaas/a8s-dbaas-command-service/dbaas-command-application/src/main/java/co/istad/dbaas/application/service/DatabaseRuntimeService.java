@@ -14,10 +14,13 @@ import org.springframework.web.util.UriComponentsBuilder;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
@@ -157,6 +160,10 @@ public class DatabaseRuntimeService {
         if (reason.equals("Unschedulable") && isOlderThanPatience(text(pod.get("creationTimestamp")), now)) {
             return new Runtime(State.FAILED, "The cluster has no room for the database. It needs more free CPU, memory or storage.", reason);
         }
+        if (reason.equals("ContainerCreating") && isOlderThanPatience(text(pod.get("creationTimestamp")), now)) {
+            return new Runtime(State.PROVISIONING,
+                    "The database is still waiting for its disk, its download or the certificate of its internet address.", reason);
+        }
         return reason.isEmpty() ? STARTING : new Runtime(STARTING.state(), STARTING.message(), reason);
     }
 
@@ -165,6 +172,12 @@ public class DatabaseRuntimeService {
         try (Socket plain = new Socket()) {
             plain.connect(new InetSocketAddress(host, port), PUBLIC_CHECK_TIMEOUT_MS);
             plain.setSoTimeout(PUBLIC_CHECK_TIMEOUT_MS);
+            if ("SQLSERVER".equals(engine)) {
+                return insistsOnEncryption(plain);
+            }
+            if ("MYSQL".equals(engine)) {
+                askMySqlForEncryption(plain);
+            }
             try (SSLSocket encrypted = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault()).createSocket(plain, host, port, true)) {
                 SSLParameters parameters = encrypted.getSSLParameters();
                 parameters.setEndpointIdentificationAlgorithm("HTTPS");
@@ -179,6 +192,44 @@ public class DatabaseRuntimeService {
             log.info("The public address {}:{} does not work yet: {}", host, port, ex.getMessage());
             return false;
         }
+    }
+
+    /** A MySQL server speaks first; only then can a client ask to go on encrypted. */
+    private static void askMySqlForEncryption(Socket socket) throws IOException {
+        DataInputStream in = new DataInputStream(socket.getInputStream());
+        int length = in.readUnsignedByte() | in.readUnsignedByte() << 8 | in.readUnsignedByte() << 16;
+        in.readUnsignedByte();
+        if (length > 4096 || in.readNBytes(length).length != length) {
+            throw new IOException("This is not a MySQL server.");
+        }
+        ByteBuffer request = ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN);
+        request.putInt(32 | 1 << 24); // 32 bytes, second message of the conversation
+        request.putInt(0x0000_8A00); // protocol 4.1, encryption, secure password
+        request.putInt(1 << 24).put((byte) 45);
+        socket.getOutputStream().write(request.array());
+    }
+
+    /**
+     * SQL Server hides its encryption inside its own messages, so ask only whether it insists on it. Its
+     * certificate is certain: the pod does not start without one.
+     */
+    private static boolean insistsOnEncryption(Socket socket) throws IOException {
+        socket.getOutputStream().write(new byte[]{
+                0x12, 1, 0, 26, 0, 0, 1, 0, // first message, 26 bytes
+                0, 0, 11, 0, 6, 1, 0, 17, 0, 1, (byte) 0xFF, // where to find version and encryption
+                0, 0, 0, 0, 0, 0, 0}); // no version, and rather no encryption
+        DataInputStream in = new DataInputStream(socket.getInputStream());
+        byte[] header = new byte[8];
+        in.readFully(header);
+        byte[] answer = new byte[Math.max(0, ByteBuffer.wrap(header).getShort(2) - 8)];
+        in.readFully(answer);
+        for (int i = 0; i + 5 <= answer.length && answer[i] != (byte) 0xFF; i += 5) {
+            int offset = ByteBuffer.wrap(answer).getShort(i + 1);
+            if (answer[i] == 1 && offset >= 0 && offset < answer.length) {
+                return answer[offset] == 3; // "encryption is required"
+            }
+        }
+        return false;
     }
 
     private static boolean isOlderThanPatience(String timestamp, Instant now) {

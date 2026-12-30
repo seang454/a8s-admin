@@ -13,6 +13,7 @@ import org.springframework.util.StringUtils;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Application Service implementing GitOpsDbClusterUseCase.
@@ -25,10 +26,11 @@ import java.util.*;
 public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
     /** Their encrypted connections can share port 443 with the websites, so no other port has to be opened. */
-    private static final Set<String> PUBLIC_SINGLE_ENGINES = Set.of("POSTGRESQL", "MONGODB", "REDIS");
-    /** Clients of the other clusters also have to reach every single server of them. */
-    private static final Set<String> PUBLIC_CLUSTER_ENGINES = Set.of("POSTGRESQL");
-    private static final int PUBLIC_PORT = 443;
+    private static final Set<String> SHARED_PORT_ENGINES = Set.of("POSTGRESQL", "MONGODB", "REDIS");
+    private static final int SHARED_PORT = 443;
+    /** Every other public database gets a port of its own from this range, which the firewall must let through. */
+    private static final int FIRST_OWN_PORT = 31000;
+    private static final int LAST_OWN_PORT = 31100;
     private static final Set<String> RESERVED_LOGINS =
             Set.of("SA", "DBO", "GUEST", "PUBLIC", "SYS", "SYSTEM", "PDBADMIN", "DBSNMP", "OUTLN", "XDB", "ADMIN");
     private static final Set<String> RESERVED_DATABASES =
@@ -36,6 +38,8 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
 
     private final GitOpsRepositoryPort gitOpsRepositoryPort;
     private final GitOpsDeploymentRegistryPort registry;
+    /** Ports of databases that are being created right now, so that two of them never get the same one. */
+    private final Set<String> portsInCreation = ConcurrentHashMap.newKeySet();
 
     @Override
     public Optional<String> findTargetCluster(Map<String, Object> payload) {
@@ -100,100 +104,100 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
                 payload.get("externalAccess") != null ? payload.get("externalAccess") : databaseMap.get("externalAccess"),
                 false
         );
-        String externalHost = null;
-        if (externalAccess) {
-            if (!PUBLIC_CLUSTER_ENGINES.contains(engine)) {
-                throw new IllegalArgumentException("Internet access is available for PostgreSQL clusters.");
-            }
-            externalHost = publicHost(releaseName + "-cluster-" + normalizedNamespace,
-                    resolveClusterDomain(targetClusterName, baseDomain), username, password);
+        String externalHost = externalAccess
+                ? publicHost(releaseName + "-cluster-" + normalizedNamespace,
+                        resolveClusterDomain(targetClusterName, baseDomain), username, password)
+                : null;
+        Integer externalPort = externalAccess ? takePublicPort(engine, targetClusterName) : null;
+        try {
+            String valuesYaml = DatabaseValuesRenderer.renderCluster(new DatabaseValuesRenderer.Cluster(
+                    engine, releaseName, asString(databaseMap.get("version")), instances, databaseName, username, password,
+                    storageSize, storageClass, resources,
+                    asBoolean(asMap(databaseMap.get("postgresql")).get("walEnabled"), false),
+                    asInt(asMap(databaseMap.get("mysql")).get("haproxySize"), 2),
+                    asBoolean(backupMap.get("enabled"), false),
+                    asString(backupMap.get("schedule")),
+                    externalHost, externalPort
+            ));
+
+            String gitopsPath = String.format(
+                    "db-cluster/clusters/%s/%s/%s/values.yaml",
+                    targetClusterName, normalizedNamespace, releaseName
+            );
+            String applicationPath = applicationPathFor(gitopsPath);
+            String commitSha = gitOpsRepositoryPort.commitChanges(
+                    gitOpsRepositoryPort.getRepoUrl(),
+                    databaseFiles(gitopsPath, valuesYaml, applicationPath, new DatabaseValuesRenderer.Application(
+                            applicationName(gitopsPath, normalizedNamespace, releaseName),
+                            targetClusterName, normalizedNamespace, releaseName,
+                            gitOpsRepositoryPort.getRepoUrl(), "db-cluster/default/values.yaml", gitopsPath,
+                            gitOpsRepositoryPort.getBlueprintsRepoUrl(), gitOpsRepositoryPort.getHaDbChartPath(),
+                            gitOpsRepositoryPort.getDefaultRevision())),
+                    String.format("feat(dbaas): deploy %s cluster %s/%s on %s",
+                            engine.toLowerCase(Locale.ROOT), normalizedNamespace, releaseName, targetClusterName)
+            );
+
+            int port = defaultPortForEngine(engine);
+            String internalHost = clusterServiceName(engine, releaseName) + "." + normalizedNamespace + ".svc";
+
+            Map<String, Object> dbSummary = new LinkedHashMap<>();
+            dbSummary.put("engine", engine);
+            dbSummary.put("instances", instances);
+            dbSummary.put("storageSize", storageSize);
+            dbSummary.put("storageClass", storageClass);
+            dbSummary.put("databaseName", databaseName);
+            dbSummary.put("username", username);
+            dbSummary.put("port", port);
+            dbSummary.put("internalHost", internalHost);
+            dbSummary.put("externalAccess", externalAccess);
+            dbSummary.put("externalHost", externalHost);
+            dbSummary.put("externalPort", externalPort);
+            dbSummary.put("publicHostnames", externalAccess ? List.of(externalHost) : List.of());
+
+            Map<String, Object> record = new LinkedHashMap<>();
+            record.put("clusterId", releaseName);
+            record.put("name", rawName);
+            record.put("releaseName", releaseName);
+            record.put("namespace", normalizedNamespace);
+            record.put("targetClusterName", targetClusterName);
+            record.put("engine", engine);
+            record.put("status", "SYNCING");
+            record.put("successful", true);
+            record.put("statusMessage",
+                    "Committed GitOps values to " + gitopsPath + " (commit " + shortSha(commitSha)
+                            + "). Argo CD will deploy it to " + targetClusterName + ".");
+            record.put("readyPods", 0);
+            record.put("totalPods", instances);
+            record.put("servicePort", port);
+            record.put("serviceHost", internalHost);
+            record.put("internalHost", internalHost);
+            record.put("databaseName", databaseName);
+            record.put("username", username);
+            record.put("version", asString(databaseMap.get("version")));
+            record.put("storage", storageSize);
+            record.put("storageType", storageClass);
+            record.put("instances", instances);
+            record.put("externalAccess", externalAccess);
+            record.put("externalHost", externalHost);
+            record.put("externalPort", externalPort);
+            record.put("publicHostnames", externalAccess ? List.of(externalHost) : List.of());
+            record.put("publicPort", externalPort);
+            record.put("gitopsRepo", gitOpsRepositoryPort.getRepoUrl());
+            record.put("gitopsBranch", gitOpsRepositoryPort.getDefaultRevision());
+            record.put("gitopsPath", gitopsPath);
+            record.put("applicationPath", applicationPath);
+            record.put("gitopsCommitSha", commitSha);
+            record.put("blueprintsRepo", gitOpsRepositoryPort.getBlueprintsRepoUrl());
+            record.put("blueprintsChartPath", gitOpsRepositoryPort.getHaDbChartPath());
+            record.put("createdAt", Instant.now().toString());
+            record.put("database", dbSummary);
+
+            registry.save(new Entry(Kind.CLUSTER, asString(payload.get("deploymentId")), targetClusterName,
+                    normalizedNamespace, releaseName, record));
+            return record;
+        } finally {
+            portsInCreation.remove(targetClusterName + ":" + externalPort);
         }
-
-        String valuesYaml = DatabaseValuesRenderer.renderCluster(new DatabaseValuesRenderer.Cluster(
-                engine, releaseName, asString(databaseMap.get("version")), instances, databaseName, username, password,
-                storageSize, storageClass, resources,
-                asBoolean(asMap(databaseMap.get("postgresql")).get("walEnabled"), false),
-                asInt(asMap(databaseMap.get("mysql")).get("haproxySize"), 2),
-                asBoolean(backupMap.get("enabled"), false),
-                asString(backupMap.get("schedule")),
-                externalHost
-        ));
-
-        String gitopsPath = String.format(
-                "db-cluster/clusters/%s/%s/%s/values.yaml",
-                targetClusterName, normalizedNamespace, releaseName
-        );
-        String applicationPath = applicationPathFor(gitopsPath);
-        String commitSha = gitOpsRepositoryPort.commitChanges(
-                gitOpsRepositoryPort.getRepoUrl(),
-                databaseFiles(gitopsPath, valuesYaml, applicationPath, new DatabaseValuesRenderer.Application(
-                        applicationName(gitopsPath, normalizedNamespace, releaseName),
-                        targetClusterName, normalizedNamespace, releaseName,
-                        gitOpsRepositoryPort.getRepoUrl(), "db-cluster/default/values.yaml", gitopsPath,
-                        gitOpsRepositoryPort.getBlueprintsRepoUrl(), gitOpsRepositoryPort.getHaDbChartPath(),
-                        gitOpsRepositoryPort.getDefaultRevision())),
-                String.format("feat(dbaas): deploy %s cluster %s/%s on %s",
-                        engine.toLowerCase(Locale.ROOT), normalizedNamespace, releaseName, targetClusterName)
-        );
-
-        int port = defaultPortForEngine(engine);
-        String internalHost = clusterServiceName(engine, releaseName) + "." + normalizedNamespace + ".svc";
-
-        Map<String, Object> dbSummary = new LinkedHashMap<>();
-        dbSummary.put("engine", engine);
-        dbSummary.put("instances", instances);
-        dbSummary.put("storageSize", storageSize);
-        dbSummary.put("storageClass", storageClass);
-        dbSummary.put("databaseName", databaseName);
-        dbSummary.put("username", username);
-        dbSummary.put("port", port);
-        dbSummary.put("internalHost", internalHost);
-        dbSummary.put("externalAccess", externalAccess);
-        dbSummary.put("externalHost", externalHost);
-        dbSummary.put("externalPort", externalAccess ? PUBLIC_PORT : null);
-        dbSummary.put("publicHostnames", externalAccess ? List.of(externalHost) : List.of());
-
-        Map<String, Object> record = new LinkedHashMap<>();
-        record.put("clusterId", releaseName);
-        record.put("name", rawName);
-        record.put("releaseName", releaseName);
-        record.put("namespace", normalizedNamespace);
-        record.put("targetClusterName", targetClusterName);
-        record.put("engine", engine);
-        record.put("status", "SYNCING");
-        record.put("successful", true);
-        record.put("statusMessage",
-                "Committed GitOps values to " + gitopsPath + " (commit " + shortSha(commitSha)
-                        + "). Argo CD will deploy it to " + targetClusterName + ".");
-        record.put("readyPods", 0);
-        record.put("totalPods", instances);
-        record.put("servicePort", port);
-        record.put("serviceHost", internalHost);
-        record.put("internalHost", internalHost);
-        record.put("databaseName", databaseName);
-        record.put("username", username);
-        record.put("version", asString(databaseMap.get("version")));
-        record.put("storage", storageSize);
-        record.put("storageType", storageClass);
-        record.put("instances", instances);
-        record.put("externalAccess", externalAccess);
-        record.put("externalHost", externalHost);
-        record.put("externalPort", externalAccess ? PUBLIC_PORT : null);
-        record.put("publicHostnames", externalAccess ? List.of(externalHost) : List.of());
-        record.put("publicPort", externalAccess ? PUBLIC_PORT : null);
-        record.put("gitopsRepo", gitOpsRepositoryPort.getRepoUrl());
-        record.put("gitopsBranch", gitOpsRepositoryPort.getDefaultRevision());
-        record.put("gitopsPath", gitopsPath);
-        record.put("applicationPath", applicationPath);
-        record.put("gitopsCommitSha", commitSha);
-        record.put("blueprintsRepo", gitOpsRepositoryPort.getBlueprintsRepoUrl());
-        record.put("blueprintsChartPath", gitOpsRepositoryPort.getHaDbChartPath());
-        record.put("createdAt", Instant.now().toString());
-        record.put("database", dbSummary);
-
-        registry.save(new Entry(Kind.CLUSTER, asString(payload.get("deploymentId")), targetClusterName,
-                normalizedNamespace, releaseName, record));
-        return record;
     }
 
     @Override
@@ -226,63 +230,64 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         }
         String password = resolvePassword(engine, rawString(databaseMap.get("password")));
         requireValidLogin(engine, databaseName, username, password);
-        String externalHost = null;
-        if (asBoolean(payload.get("externalAccess"), false)) {
-            if (!PUBLIC_SINGLE_ENGINES.contains(engine)) {
-                throw new IllegalArgumentException("Internet access is available for PostgreSQL, MongoDB and Redis.");
-            }
-            externalHost = publicHost(releaseName + "-db-" + normalizedNamespace,
-                    resolveClusterDomain(targetClusterName, null), username, password);
+        boolean externalAccess = asBoolean(payload.get("externalAccess"), false);
+        String externalHost = externalAccess
+                ? publicHost(releaseName + "-db-" + normalizedNamespace,
+                        resolveClusterDomain(targetClusterName, null), username, password)
+                : null;
+        Integer externalPort = externalAccess ? takePublicPort(engine, targetClusterName) : null;
+        try {
+            String valuesYaml = DatabaseValuesRenderer.renderSingle(new DatabaseValuesRenderer.Single(
+                    engine, releaseName, version, databaseName, username, password, storageSize,
+                    asString(databaseMap.get("storageClass")),
+                    DatabaseValuesRenderer.Resources.forSingle(engine, asString(databaseMap.get("profile"))),
+                    externalHost, externalPort
+            ));
+
+            String gitopsPath = String.format(
+                    "db-single/clusters/%s/%s/%s/%s/values.yaml",
+                    targetClusterName, normalizedNamespace, chartName, releaseName
+            );
+            String applicationPath = applicationPathFor(gitopsPath);
+            String commitSha = gitOpsRepositoryPort.commitChanges(
+                    gitOpsRepositoryPort.getSingleDbRepoUrl(),
+                    databaseFiles(gitopsPath, valuesYaml, applicationPath, new DatabaseValuesRenderer.Application(
+                            applicationName(gitopsPath, normalizedNamespace, releaseName),
+                            targetClusterName, normalizedNamespace, releaseName,
+                            gitOpsRepositoryPort.getSingleDbRepoUrl(), "db-single/default/values.yaml", gitopsPath,
+                            gitOpsRepositoryPort.getBlueprintsRepoUrl(),
+                            gitOpsRepositoryPort.getSingleDbChartRoot() + "/" + chartName,
+                            gitOpsRepositoryPort.getDefaultRevision())),
+                    String.format("feat(dbaas): deploy single %s %s/%s on %s",
+                            engine.toLowerCase(Locale.ROOT), normalizedNamespace, releaseName, targetClusterName)
+            );
+
+            Map<String, Object> record = new LinkedHashMap<>();
+            record.put("releaseName", releaseName);
+            record.put("namespace", normalizedNamespace);
+            record.put("targetClusterName", targetClusterName);
+            record.put("chartName", chartName);
+            record.put("engine", engine);
+            record.put("databaseName", databaseName);
+            record.put("username", username);
+            record.put("serviceHost", releaseName + "." + normalizedNamespace + ".svc");
+            record.put("servicePort", defaultPortForEngine(engine));
+            record.put("externalAccess", externalHost != null);
+            record.put("externalHost", externalHost);
+            record.put("externalPort", externalPort);
+            record.put("createdAt", Instant.now().toString());
+            record.put("gitopsRepo", gitOpsRepositoryPort.getSingleDbRepoUrl());
+            record.put("gitopsPath", gitopsPath);
+            record.put("applicationPath", applicationPath);
+            record.put("gitopsCommitSha", commitSha);
+            record.put("status", "PROVISIONING");
+
+            registry.save(new Entry(Kind.SINGLE, asString(payload.get("deploymentId")), targetClusterName,
+                    normalizedNamespace, releaseName, record));
+            return record;
+        } finally {
+            portsInCreation.remove(targetClusterName + ":" + externalPort);
         }
-
-        String valuesYaml = DatabaseValuesRenderer.renderSingle(new DatabaseValuesRenderer.Single(
-                engine, releaseName, version, databaseName, username, password, storageSize,
-                asString(databaseMap.get("storageClass")),
-                DatabaseValuesRenderer.Resources.forSingle(engine, asString(databaseMap.get("profile"))),
-                externalHost
-        ));
-
-        String gitopsPath = String.format(
-                "db-single/clusters/%s/%s/%s/%s/values.yaml",
-                targetClusterName, normalizedNamespace, chartName, releaseName
-        );
-        String applicationPath = applicationPathFor(gitopsPath);
-        String commitSha = gitOpsRepositoryPort.commitChanges(
-                gitOpsRepositoryPort.getSingleDbRepoUrl(),
-                databaseFiles(gitopsPath, valuesYaml, applicationPath, new DatabaseValuesRenderer.Application(
-                        applicationName(gitopsPath, normalizedNamespace, releaseName),
-                        targetClusterName, normalizedNamespace, releaseName,
-                        gitOpsRepositoryPort.getSingleDbRepoUrl(), "db-single/default/values.yaml", gitopsPath,
-                        gitOpsRepositoryPort.getBlueprintsRepoUrl(),
-                        gitOpsRepositoryPort.getSingleDbChartRoot() + "/" + chartName,
-                        gitOpsRepositoryPort.getDefaultRevision())),
-                String.format("feat(dbaas): deploy single %s %s/%s on %s",
-                        engine.toLowerCase(Locale.ROOT), normalizedNamespace, releaseName, targetClusterName)
-        );
-
-        Map<String, Object> record = new LinkedHashMap<>();
-        record.put("releaseName", releaseName);
-        record.put("namespace", normalizedNamespace);
-        record.put("targetClusterName", targetClusterName);
-        record.put("chartName", chartName);
-        record.put("engine", engine);
-        record.put("databaseName", databaseName);
-        record.put("username", username);
-        record.put("serviceHost", releaseName + "." + normalizedNamespace + ".svc");
-        record.put("servicePort", defaultPortForEngine(engine));
-        record.put("externalAccess", externalHost != null);
-        record.put("externalHost", externalHost);
-        record.put("externalPort", externalHost != null ? PUBLIC_PORT : null);
-        record.put("createdAt", Instant.now().toString());
-        record.put("gitopsRepo", gitOpsRepositoryPort.getSingleDbRepoUrl());
-        record.put("gitopsPath", gitopsPath);
-        record.put("applicationPath", applicationPath);
-        record.put("gitopsCommitSha", commitSha);
-        record.put("status", "PROVISIONING");
-
-        registry.save(new Entry(Kind.SINGLE, asString(payload.get("deploymentId")), targetClusterName,
-                normalizedNamespace, releaseName, record));
-        return record;
     }
 
     @Override
@@ -290,6 +295,26 @@ public class GitOpsDbClusterServiceImpl implements GitOpsDbClusterUseCase {
         return registry.findByDeploymentId(deploymentId)
                 .filter(entry -> entry.kind() == Kind.SINGLE)
                 .map(Entry::details);
+    }
+
+    /** Port 443 where the database can share it, otherwise the first port no other database on this cluster has. */
+    private int takePublicPort(String engine, String targetClusterName) {
+        if (SHARED_PORT_ENGINES.contains(engine)) {
+            return SHARED_PORT;
+        }
+        for (int port = FIRST_OWN_PORT; port <= LAST_OWN_PORT; port++) {
+            if (!portsInCreation.add(targetClusterName + ":" + port)) {
+                continue;
+            }
+            // Asked only now: whoever had the port in creation before is registered by the time it is given back.
+            int candidate = port;
+            if (registry.findAllOnCluster(targetClusterName).stream().noneMatch(entry ->
+                    entry.details().get("externalPort") instanceof Number used && used.intValue() == candidate)) {
+                return port;
+            }
+            portsInCreation.remove(targetClusterName + ":" + port);
+        }
+        throw new IllegalArgumentException("This cluster has no free port for another public database. Delete one that is not needed.");
     }
 
     /**

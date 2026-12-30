@@ -51,13 +51,14 @@ final class DatabaseValuesRenderer {
 
     record Single(
             String engine, String releaseName, String version, String databaseName, String username, String password,
-            String storageSize, String storageClass, Resources resources, String externalHost
+            String storageSize, String storageClass, Resources resources, String externalHost, Integer externalPort
     ) {}
 
     record Cluster(
             String engine, String releaseName, String version, int instances, String databaseName, String username,
             String password, String storageSize, String storageClass, Resources resources, boolean walVolume,
-            int haproxySize, boolean backupEnabled, String backupSchedule, String externalHost
+            int haproxySize, boolean backupEnabled, String backupSchedule, String externalHost,
+            Integer externalPort
     ) {}
 
     record Application(
@@ -102,7 +103,7 @@ final class DatabaseValuesRenderer {
                 "resources", db.resources().toValues(),
                 "networkPolicy", map("enabled", false));
         if (db.externalHost() != null) {
-            values.put("externalAccess", map("enabled", true, "host", db.externalHost()));
+            values.put("externalAccess", map("enabled", true, "host", db.externalHost(), "port", db.externalPort()));
         }
         return toYaml("Managed by A8S (gitops-db-single)", values);
     }
@@ -172,7 +173,8 @@ final class DatabaseValuesRenderer {
         return toYaml("Managed by A8S (db-cluster-gitops)", map(
                 "ingress", map("className", "traefik"),
                 "traefikTcpGateway", map("enabled", false),
-                "publicAccess", map("enabled", db.externalHost() != null, "host", db.externalHost()),
+                "publicAccess", map(
+                        "enabled", db.externalHost() != null, "host", db.externalHost(), "port", db.externalPort()),
                 db.engine().toLowerCase(java.util.Locale.ROOT), engine));
     }
 

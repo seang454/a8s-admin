@@ -12,4 +12,6 @@ public interface GitOpsDeploymentJpaRepository extends JpaRepository<GitOpsDeplo
     Optional<GitOpsDeploymentJpaEntity> findFirstByDeploymentId(String deploymentId);
 
     List<GitOpsDeploymentJpaEntity> findAllByKindAndNamespaceOrderByCreatedAtDesc(String kind, String namespace);
+
+    List<GitOpsDeploymentJpaEntity> findAllByTargetClusterName(String targetClusterName);
 }

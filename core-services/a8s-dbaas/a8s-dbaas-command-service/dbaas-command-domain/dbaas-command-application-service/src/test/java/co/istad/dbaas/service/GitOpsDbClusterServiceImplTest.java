@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -178,9 +179,6 @@ class GitOpsDbClusterServiceImplTest {
         assertEquals(1433, service.deploySingleDatabase(NAMESPACE, singlePayload("SQLSERVER")).get("servicePort"));
 
         assertThrows(IllegalArgumentException.class, () -> service.deployClusterDatabase(NAMESPACE, clusterPayload("ORACLE")));
-        Map<String, Object> publicOne = publicPayload("SQLSERVER", "shop_user", "Long-Enough-2026");
-        publicOne.put("releaseName", "another");
-        assertThrows(IllegalArgumentException.class, () -> service.deploySingleDatabase(NAMESPACE, publicOne));
     }
 
     @ParameterizedTest
@@ -196,7 +194,7 @@ class GitOpsDbClusterServiceImplTest {
     }
 
     @Test
-    void onlyAPostgresClusterCanBePublic() throws Exception {
+    void everyClusterCanBePublic() throws Exception {
         Map<String, Object> payload = clusterPayload("POSTGRESQL");
         payload.put("externalAccess", true);
         payload.put("secrets", Map.of("pgPassword", "Long-Enough-2026"));
@@ -213,11 +211,16 @@ class GitOpsDbClusterServiceImplTest {
         assertEquals(443, record.get("publicPort"));
         assertEquals("shop_user", record.get("username"));
 
+        Map<String, Integer> ports = new LinkedHashMap<>();
         for (String engine : List.of("MYSQL", "MONGODB", "REDIS", "CASSANDRA")) {
             Map<String, Object> other = clusterPayload(engine);
             other.put("externalAccess", true);
-            assertThrows(IllegalArgumentException.class, () -> service.deployClusterDatabase(NAMESPACE, other));
+            other.put("secrets", Map.of(engine.toLowerCase().replace("mongodb", "mongo") + "Password", "Long-Enough-2026"));
+            Map<String, Object> created = service.deployClusterDatabase(NAMESPACE, other);
+            ports.put(engine, (Integer) created.get("publicPort"));
+            assertEquals(String.valueOf(created.get("publicPort")), committed(created).getProperty("publicAccess.port"));
         }
+        assertEquals(Map.of("MYSQL", 31000, "MONGODB", 443, "REDIS", 443, "CASSANDRA", 31001), ports);
         Map<String, Object> weak = clusterPayload("POSTGRESQL");
         weak.put("releaseName", "weak");
         weak.put("externalAccess", true);
@@ -233,14 +236,51 @@ class GitOpsDbClusterServiceImplTest {
         }
         assertThrows(IllegalArgumentException.class,
                 () -> service.deploySingleDatabase(NAMESPACE, publicPayload("REDIS", "x on nopass", "Long-Enough-2026")));
-        for (String engine : List.of("MYSQL", "CASSANDRA")) {
-            assertThrows(IllegalArgumentException.class,
-                    () -> service.deploySingleDatabase(NAMESPACE, publicPayload(engine, "shop_user", "Long-Enough-2026")));
-        }
         Map<String, Object> tooLong = publicPayload("POSTGRESQL", "shop_user", "Long-Enough-2026");
         tooLong.put("releaseName", "a".repeat(50));
         assertThrows(IllegalArgumentException.class, () -> service.deploySingleDatabase(NAMESPACE, tooLong));
         assertTrue(files.isEmpty());
+    }
+
+    private Map<String, Object> publicOne(String engine, String name) {
+        Map<String, Object> payload = publicPayload(engine, "shop_user", "Long-Enough-2026");
+        payload.put("releaseName", name);
+        payload.put("deploymentId", "id-" + name);
+        return payload;
+    }
+
+    @Test
+    void whatCannotShareThePortOfTheWebsitesGetsItsOwn() throws Exception {
+        assertEquals(443, service.deploySingleDatabase(NAMESPACE, publicOne("REDIS", "cache")).get("externalPort"));
+        Map<String, Object> first = service.deploySingleDatabase(NAMESPACE, publicOne("MYSQL", "one"));
+        assertEquals(31000, first.get("externalPort"));
+        assertEquals("31000", committed(first).getProperty("externalAccess.port"));
+        assertEquals(31001, service.deploySingleDatabase("ws-someone-else", publicOne("SQLSERVER", "two")).get("externalPort"));
+        assertEquals(31002, service.deploySingleDatabase(NAMESPACE, publicOne("CASSANDRA", "three")).get("externalPort"));
+
+        // another cluster has its own ports, and a deleted database gives its port back
+        Map<String, Object> elsewhere = publicOne("ORACLE", "four");
+        elsewhere.put("targetClusterName", "cluster-11111111-2222-3333-4444-555555555555");
+        assertEquals(31000, service.deploySingleDatabase(NAMESPACE, elsewhere).get("externalPort"));
+        service.deleteDatabaseDeployment("id-two", "ws-someone-else", "two", "SQLSERVER", null);
+        assertEquals(31001, service.deploySingleDatabase(NAMESPACE, publicOne("ORACLE", "five")).get("externalPort"));
+    }
+
+    @Test
+    void aFailedCreationDoesNotKeepItsPort() {
+        gitHubIsDown = true;
+        assertThrows(IllegalStateException.class, () -> service.deploySingleDatabase(NAMESPACE, publicOne("MYSQL", "one")));
+        gitHubIsDown = false;
+        assertEquals(31000, service.deploySingleDatabase(NAMESPACE, publicOne("MYSQL", "one")).get("externalPort"));
+    }
+
+    @Test
+    void publicDatabasesStopWhenAllPortsAreTaken() {
+        for (int i = 0; i <= 100; i++) {
+            service.deploySingleDatabase(NAMESPACE, publicOne("MYSQL", "db" + i));
+        }
+        assertThrows(IllegalArgumentException.class, () -> service.deploySingleDatabase(NAMESPACE, publicOne("MYSQL", "toomany")));
+        assertEquals(443, service.deploySingleDatabase(NAMESPACE, publicOne("MONGODB", "docs")).get("externalPort"));
     }
 
     @Test
@@ -394,6 +434,9 @@ class GitOpsDbClusterServiceImplTest {
         }
         @Override public List<Entry> findAll(Kind kind, String namespace) {
             return entries.stream().filter(e -> e.kind() == kind && e.namespace().equals(namespace)).toList();
+        }
+        @Override public List<Entry> findAllOnCluster(String targetClusterName) {
+            return entries.stream().filter(e -> e.targetClusterName().equals(targetClusterName)).toList();
         }
         @Override public void delete(Entry entry) { entries.remove(entry); }
     }

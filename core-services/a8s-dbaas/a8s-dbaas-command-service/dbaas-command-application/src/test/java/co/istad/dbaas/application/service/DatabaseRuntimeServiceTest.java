@@ -3,10 +3,18 @@ package co.istad.dbaas.application.service;
 import co.istad.dbaas.application.service.DatabaseRuntimeService.State;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -102,5 +110,39 @@ class DatabaseRuntimeServiceTest {
     @Test
     void anAddressNobodyListensOnIsNotReady() {
         assertFalse(service.acceptsPublicConnections("localhost", 1, "POSTGRESQL"));
+    }
+
+    /** Answers one connection with fixed bytes and keeps what it was asked. */
+    private byte[] ask(String engine, byte[] greeting, byte[] answer, boolean expected) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            CompletableFuture<byte[]> asked = CompletableFuture.supplyAsync(() -> {
+                try (Socket client = server.accept()) {
+                    client.getOutputStream().write(greeting);
+                    byte[] request = client.getInputStream().readNBytes(engine.equals("MYSQL") ? 36 : 26);
+                    client.getOutputStream().write(answer);
+                    return request;
+                } catch (IOException ex) {
+                    throw new UncheckedIOException(ex);
+                }
+            });
+            assertEquals(expected, service.acceptsPublicConnections("localhost", server.getLocalPort(), engine));
+            return asked.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void aSqlServerIsReadyOnlyWhenItInsistsOnEncryption() throws Exception {
+        byte[] required = {4, 1, 0, 26, 0, 0, 1, 0, 0, 0, 11, 0, 6, 1, 0, 17, 0, 1, (byte) 0xFF, 16, 0, 16, 0, 0, 0, 3};
+        byte[] optional = required.clone();
+        optional[25] = 0;
+        assertEquals(0x12, ask("SQLSERVER", new byte[0], required, true)[0]);
+        ask("SQLSERVER", new byte[0], optional, false);
+    }
+
+    @Test
+    void aMySqlServerIsAskedForEncryptionAfterItsGreeting() throws Exception {
+        byte[] request = ask("MYSQL", new byte[]{3, 0, 0, 0, 10, '8', 0}, new byte[0], false);
+        assertArrayEquals(new byte[]{32, 0, 0, 1}, Arrays.copyOf(request, 4));
+        assertEquals((byte) 0x8A, request[5]); // encryption, protocol 4.1 and secure password
     }
 }
