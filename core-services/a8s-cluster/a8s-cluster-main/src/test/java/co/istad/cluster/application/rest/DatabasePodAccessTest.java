@@ -94,6 +94,7 @@ class DatabasePodAccessTest {
         assertThat(controller.getUsage(shared, "ws-anna", ben).getBody()).containsEntry("reachable", false);
         assertThat(controller.restart(new DatabasePodController.PodRequest(shared, "ws-anna", "shop-0"), ben).getStatusCode())
                 .isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(controller.getLogs(shared, "ws-anna", "shop-0", 10, ben).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
         verifyNoInteractions(commands, agent);
 
         assertThat(run(shared, "shop-0", anna)).isEqualTo(HttpStatus.OK);
@@ -123,6 +124,8 @@ class DatabasePodAccessTest {
     void touchesNoPodThatIsNoDatabase() {
         assertThat(run(shared, "web-0", anna)).isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(run(shared, "missing-0", anna)).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(controller.getLogs(shared, "ws-anna", "web-0", 10, anna).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(controller.getLogs(shared, "ws-anna", "shop-0/../web-0", 10, anna).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         controller.restart(new DatabasePodController.PodRequest(shared, "ws-anna", "web-0"), anna);
         verify(agent, never()).sendApiRequest(any(), eq("DELETE"), any(), any(), any());
         verifyNoInteractions(commands);

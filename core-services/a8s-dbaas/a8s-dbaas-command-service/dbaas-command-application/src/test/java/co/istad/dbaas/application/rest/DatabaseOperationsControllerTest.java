@@ -82,6 +82,7 @@ class DatabaseOperationsControllerTest {
         List<MockHttpServletRequestBuilder> requests = new ArrayList<>(List.of(
                 patch(single), post(single + "/upgrade-version"), post(single + "/rotate-password"), post(single + "/restart"),
                 patch(single + "/settings"), get("/api/v1/databases/" + id + "/metrics"),
+                get("/api/v1/databases/" + id + "/logs"), get(CLUSTER + "/logs"),
                 patch(CLUSTER), post(CLUSTER + "/rotate-password"), patch(CLUSTER + "/settings"), get(CLUSTER + "/metrics")));
         for (MockHttpServletRequestBuilder request : requests) {
             http.perform(as(request, "{\"version\":\"8.4\"}")).andExpect(status().isForbidden());
@@ -137,6 +138,16 @@ class DatabaseOperationsControllerTest {
 
         when(pods.usage(any(), any(), any())).thenReturn(null);
         http.perform(as(get("/api/v1/databases/" + id + "/metrics"), "")).andExpect(status().isConflict());
+    }
+
+    @Test
+    void showsTheLogOfTheRightPod() throws Exception {
+        when(pods.logs("cluster-1", "ws-mine", "shop-0", 200, "Bearer t")).thenReturn("2026-01-01T00:00:00Z ready");
+        http.perform(as(get("/api/v1/databases/" + id + "/logs"), "")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.servers[0].name").value("shop-0"))
+                .andExpect(jsonPath("$.servers[0].log").value("2026-01-01T00:00:00Z ready"));
+        doReturn(null).when(runtime).fetchPods(any(), any(), any());
+        http.perform(as(get("/api/v1/databases/" + id + "/logs"), "")).andExpect(status().isConflict());
     }
 
     @Test

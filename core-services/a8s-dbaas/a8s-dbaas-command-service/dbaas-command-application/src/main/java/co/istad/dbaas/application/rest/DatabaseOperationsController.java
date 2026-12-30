@@ -48,6 +48,8 @@ public class DatabaseOperationsController {
     private static final String SINGLE_ALIAS = "/api/v1/database-deployments/{id}";
     private static final String CLUSTER = "/api/v1/cluster/namespaces/{namespace}/clusters/{clusterId}";
 
+    private static final int LOG_LINES = 200;
+
     private static final Map<String, Object> APPLIED_SOON =
             Map.of("status", "UPDATING", "message", "Saved. The cluster applies it within a few minutes and restarts the database.");
 
@@ -141,6 +143,44 @@ public class DatabaseOperationsController {
         return ResponseEntity.ok(Map.of("servers", pod == null ? List.of() : List.of(shown(pod))));
     }
 
+    @GetMapping(SINGLE + "/logs")
+    public ResponseEntity<?> getLogs(
+            @PathVariable UUID id,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication user
+    ) {
+        requireOwner(id, user);
+        Map<String, Object> database = requireSingle(id);
+        Map<String, Object> pod = runtime.findPod(database, podsOf(database, authHeader));
+        return ResponseEntity.ok(Map.of("servers", logsOf(database, pod == null ? List.of() : List.of(pod), authHeader)));
+    }
+
+    @GetMapping(CLUSTER + "/logs")
+    public ResponseEntity<?> getClusterLogs(
+            @PathVariable String namespace,
+            @PathVariable String clusterId,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
+            Authentication user
+    ) {
+        requireNamespace(namespace, user);
+        Map<String, Object> cluster = gitOps.getCluster(namespace, clusterId).orElseThrow();
+        return ResponseEntity.ok(Map.of("servers",
+                logsOf(cluster, runtime.findServers(cluster, podsOf(cluster, authHeader)), authHeader)));
+    }
+
+    private List<Map<String, Object>> logsOf(Map<String, Object> database, List<Map<String, Object>> found, String authHeader) {
+        return found.stream().map(pod -> Map.<String, Object>of("name", text(pod, "name"), "log", pods.logs(
+                text(database, "targetClusterName"), text(database, "namespace"), text(pod, "name"), LOG_LINES, authHeader))).toList();
+    }
+
+    private List<Map<String, Object>> podsOf(Map<String, Object> database, String authHeader) {
+        List<Map<String, Object>> found = runtime.fetchPods(text(database, "namespace"), text(database, "targetClusterName"), authHeader);
+        if (found == null) {
+            throw new DatabaseCommandException("The cluster cannot be reached right now. Please try again.");
+        }
+        return found;
+    }
+
     @PatchMapping(CLUSTER)
     public ResponseEntity<?> editCluster(
             @PathVariable String namespace, @PathVariable String clusterId, @RequestBody ClusterEditRequest request, Authentication user
@@ -206,11 +246,7 @@ public class DatabaseOperationsController {
     }
 
     private String findPod(Map<String, Object> database, String authHeader) {
-        List<Map<String, Object>> found = runtime.fetchPods(text(database, "namespace"), text(database, "targetClusterName"), authHeader);
-        if (found == null) {
-            throw new DatabaseCommandException("The cluster cannot be reached right now. Please try again.");
-        }
-        Map<String, Object> pod = runtime.findPod(database, found);
+        Map<String, Object> pod = runtime.findPod(database, podsOf(database, authHeader));
         if (pod == null) {
             throw new DatabaseCommandException("The database does not run on the cluster.");
         }

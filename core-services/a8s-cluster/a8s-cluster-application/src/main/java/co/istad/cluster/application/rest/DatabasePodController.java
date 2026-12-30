@@ -62,6 +62,22 @@ public class DatabasePodController {
         return ResponseEntity.ok(databases.usage(clusterId, namespace));
     }
 
+    @GetMapping("/logs")
+    public ResponseEntity<Map<String, Object>> getLogs(
+            @RequestParam UUID clusterId, @RequestParam String namespace, @RequestParam String pod,
+            @RequestParam(defaultValue = "200") int lines, Authentication authentication
+    ) {
+        if (!namespace.matches(NAME) || !pod.matches(NAME)) {
+            return ResponseEntity.badRequest().build();
+        }
+        HttpStatus refusal = refusal(clusterId, namespace, pod, authentication);
+        if (refusal != null) {
+            return ResponseEntity.status(refusal).build();
+        }
+        String log = databases.logs(clusterId, namespace, pod, Math.clamp(lines, 1, 1000));
+        return ResponseEntity.ok(Map.of("log", log == null ? "" : log));
+    }
+
     @PostMapping("/run")
     public ResponseEntity<Map<String, Object>> run(@Valid @RequestBody CommandRequest request, Authentication authentication) {
         HttpStatus refusal = refusal(request.clusterId(), request.namespace(), request.pod(), authentication);

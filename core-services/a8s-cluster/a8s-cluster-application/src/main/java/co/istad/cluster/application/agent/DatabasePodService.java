@@ -51,6 +51,18 @@ public class DatabasePodService {
         return commands.run(clusterId, namespace, pod, container, script, COMMAND_TIMEOUT);
     }
 
+    /** The last lines of the database itself, each after its time; null when the cluster has none. */
+    public String logs(UUID clusterId, String namespace, String pod, int lines) {
+        String path = "/api/v1/namespaces/" + namespace + "/pods/" + pod;
+        JsonNode found = get(clusterId, path);
+        if (found == null) {
+            return null;
+        }
+        AgentProxyPort.K8sApiResponse response = agents.sendApiRequest(clusterId, "GET", path + "/log?timestamps=true&tailLines=" + lines
+                + "&container=" + found.path("spec").path("containers").path(0).path("name").asText(), null, null);
+        return response.statusCode() == 200 ? response.body() : null;
+    }
+
     /** Kubernetes starts a new pod with the same disk. */
     public boolean restart(UUID clusterId, String namespace, String pod) {
         int status = agents.sendApiRequest(

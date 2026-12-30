@@ -50,6 +50,21 @@ public class DatabasePodClient {
         }
     }
 
+    /** The last lines of one database pod, each after its time; empty when there are none yet. */
+    public String logs(String targetClusterName, String namespace, String pod, int lines, String authHeader) {
+        try {
+            URI uri = UriComponentsBuilder.fromUriString(url("/logs"))
+                    .queryParam("clusterId", "{clusterId}").queryParam("namespace", "{namespace}")
+                    .queryParam("pod", "{pod}").queryParam("lines", "{lines}")
+                    .encode().buildAndExpand(idOf(targetClusterName), namespace, pod, lines).toUri();
+            Map<?, ?> body = restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<>(headers(authHeader)), Map.class).getBody();
+            return body != null && body.get("log") instanceof String log ? log : "";
+        } catch (RuntimeException ex) {
+            log.warn("Could not read the log of pod {}/{}: {}", namespace, pod, ex.getMessage());
+            return "";
+        }
+    }
+
     /** @throws DatabaseCommandException when the script did not succeed */
     public void run(String targetClusterName, String namespace, String pod, String container, String script, String authHeader) {
         Map<?, ?> result = post("/run", Map.of("clusterId", idOf(targetClusterName), "namespace", namespace, "pod", pod,
