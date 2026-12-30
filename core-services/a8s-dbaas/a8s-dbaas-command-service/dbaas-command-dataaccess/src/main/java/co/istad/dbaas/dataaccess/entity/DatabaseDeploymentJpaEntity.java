@@ -47,4 +47,17 @@ public class DatabaseDeploymentJpaEntity {
 
     @Column(name = "updated_at")
     private Instant updatedAt;
+
+    /** Nobody who saves a deployment knows its time, but the table refuses one without it. */
+    @PrePersist
+    void setCreatedAt() {
+        if (createdAt == null) {
+            createdAt = Instant.now();
+        }
+    }
+
+    @PreUpdate
+    void setUpdatedAt() {
+        updatedAt = Instant.now();
+    }
 }
