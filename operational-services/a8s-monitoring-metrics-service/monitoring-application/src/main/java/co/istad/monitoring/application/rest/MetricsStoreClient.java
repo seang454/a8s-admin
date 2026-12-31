@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -40,13 +41,20 @@ public class MetricsStoreClient {
         }
     }
 
-    private static final int MAX_AT_ONCE = 16;
+    /** The central Prometheus is small: with more at once it stops answering and gets restarted. */
+    private static final int MAX_AT_ONCE = 6;
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
+    private static final Duration KEEP = Duration.ofSeconds(30);
+    private static final Duration RETRY_PAUSE = Duration.ofSeconds(1);
+
+    private record Kept(CompletableFuture<JsonNode> answer, Instant until) {
+    }
 
     private final ObjectMapper json;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
     private final Semaphore free = new Semaphore(MAX_AT_ONCE);
+    private final Map<String, Kept> kept = new ConcurrentHashMap<>();
     private final String baseUrl;
     private final String login;
 
@@ -78,7 +86,7 @@ public class MetricsStoreClient {
 
     /** The points of the first series: a timestamp and a value. */
     public CompletableFuture<List<Map<String, Object>>> askRange(String promql, long rangeSeconds, long stepSeconds) {
-        long end = Instant.now().getEpochSecond();
+        long end = Instant.now().getEpochSecond() / 60 * 60; // a full minute, so the same question is asked once
         String path = "/api/v1/query_range?query=" + encode(promql)
                 + "&start=" + (end - rangeSeconds) + "&end=" + end + "&step=" + stepSeconds;
         return start(path, promql).thenApply(result -> {
@@ -93,7 +101,15 @@ public class MetricsStoreClient {
         });
     }
 
+    /** Everybody who asks the same within half a minute shares one answer. A failed one is not kept. */
     private CompletableFuture<JsonNode> start(String path, String promql) {
+        Instant now = Instant.now();
+        kept.values().removeIf(entry -> entry.until().isBefore(now) || entry.answer().isCompletedExceptionally());
+        // A copy, so a caller that gives up waiting does not end the answer of the others.
+        return kept.computeIfAbsent(path, key -> new Kept(send(path, promql), now.plus(KEEP))).answer().copy();
+    }
+
+    private CompletableFuture<JsonNode> send(String path, String promql) {
         CompletableFuture<JsonNode> answer = new CompletableFuture<>();
         threads.execute(() -> {
             try {
@@ -114,7 +130,27 @@ public class MetricsStoreClient {
         return answer;
     }
 
+    /**
+     * When one of its sources does not answer, Thanos still reports success, with a warning and whatever is left.
+     * Nothing at all then means "could not look", not "there is nothing".
+     */
     private JsonNode get(String path) throws IOException, InterruptedException {
+        JsonNode answer = request(path);
+        if (isIncomplete(answer)) {
+            Thread.sleep(RETRY_PAUSE);
+            answer = request(path);
+            if (isIncomplete(answer)) {
+                throw new IOException("incomplete: " + answer.path("warnings").path(0).asText());
+            }
+        }
+        return answer.path("data").path("result");
+    }
+
+    private static boolean isIncomplete(JsonNode answer) {
+        return !answer.path("warnings").isEmpty() && answer.path("data").path("result").isEmpty();
+    }
+
+    private JsonNode request(String path) throws IOException, InterruptedException {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(TIMEOUT);
         if (login != null) {
             request.header("Authorization", login);
@@ -123,7 +159,7 @@ public class MetricsStoreClient {
         if (response.statusCode() != 200) {
             throw new IOException("status " + response.statusCode());
         }
-        return json.readTree(response.body()).path("data").path("result");
+        return json.readTree(response.body());
     }
 
     private static double number(JsonNode value) {

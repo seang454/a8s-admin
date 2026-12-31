@@ -114,21 +114,26 @@ public class WorkspaceCommandApplicationServiceImpl implements
 
         commandGateway.sendAndWait(axonCommand);
 
-        return projectRepositoryPort.findById(projectId).orElseGet(() -> ProjectAggregate.builder()
-                .id(projectId)
-                .workspaceId(command.workspaceId())
-                .userUuid(command.userUuid())
-                .name(command.name())
-                .architectureType(command.architectureType())
-                .repoUrl(command.repoUrl())
-                .repoFullName(command.repoFullName())
-                .repoProvider("github")
-                .branch(command.branch())
-                .framework(command.framework())
-                .appPort(command.appPort())
-                .status("INITIALIZING")
-                .autoDeployEnabled(command.autoDeployEnabled())
-                .build());
+        return projectRepositoryPort.findById(projectId).orElseGet(() -> {
+            java.time.Instant now = java.time.Instant.now();
+            return ProjectAggregate.builder()
+                    .id(projectId)
+                    .workspaceId(command.workspaceId())
+                    .userUuid(command.userUuid())
+                    .name(command.name())
+                    .architectureType(command.architectureType())
+                    .repoUrl(command.repoUrl())
+                    .repoFullName(command.repoFullName())
+                    .repoProvider(command.repoProvider() != null ? command.repoProvider() : "github")
+                    .branch(command.branch())
+                    .framework(command.framework())
+                    .appPort(command.appPort())
+                    .status("INITIALIZING")
+                    .autoDeployEnabled(command.autoDeployEnabled())
+                    .createdAt(now)
+                    .updatedAt(now)
+                    .build();
+        });
     }
 
     @Override

@@ -128,7 +128,7 @@ a8s:
 argocd:
   enabled: ${ARGOCD_ENABLED:true}
   bootstrap-enabled: ${ARGOCD_BOOTSTRAP_ENABLED:true}
-  version: ${ARGOCD_VERSION:v2.12.6}
+  version: ${ARGOCD_VERSION:v3.6.7}
   manifest-url-template: ${ARGOCD_MANIFEST_URL_TEMPLATE:https://raw.githubusercontent.com/argoproj/argo-cd/%s/manifests/install.yaml}
   server-url: ${ARGOCD_SERVER_URL:https://argocd-production.seang.shop}
   token: ${ARGOCD_TOKEN:}

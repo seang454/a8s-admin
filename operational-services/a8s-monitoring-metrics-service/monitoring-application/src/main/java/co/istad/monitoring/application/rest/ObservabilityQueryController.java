@@ -131,6 +131,24 @@ public class ObservabilityQueryController {
         return ResponseEntity.ok(response);
     }
 
+    /** The charts of one project: its CPU, memory and network over time. */
+    @GetMapping("/project-history")
+    public ResponseEntity<Map<String, Object>> getProjectHistory(
+            Authentication authentication,
+            @RequestParam(value = "namespace", required = false, defaultValue = "") String namespace,
+            @RequestParam(value = "workloads", required = false, defaultValue = "") List<String> workloads,
+            @RequestParam(value = "releases", required = false, defaultValue = "") List<String> releases,
+            @RequestParam(value = "range", required = false, defaultValue = "1h") String range
+    ) {
+        EffectiveScope scope = resolveEffectiveScope(authentication, namespace);
+        try {
+            return ResponseEntity.ok(metricsOverview.history(new MetricsOverview.HistoryRequest(
+                    scope.promNamespaceMatcher(), workloads.stream().limit(60).toList(), releases.stream().limit(5).toList(), range)));
+        } catch (MetricsOverview.UnavailableException ex) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", ex.getMessage()));
+        }
+    }
+
     // =========================================================================
     // 2. STRUCTURED LOGS (Loki via Grafana Proxy + OpenSearch Error/Audit Logs)
     // =========================================================================

@@ -39,6 +39,15 @@ public class MetricsOverview {
     public record Request(String namespaceMatcher, String namespaces, String cluster, boolean series, boolean projects) {
     }
 
+    /**
+     * @param workloads the deployments or stateful sets of one project
+     * @param releases  releases whose workloads get their own suffix, such as a database
+     * @param range     1h, 6h or 24h
+     */
+    public record HistoryRequest(String namespaceMatcher, List<String> workloads, List<String> releases, String range) {
+    }
+
+    private static final Pattern K8S_NAME = Pattern.compile("^[a-z0-9]([a-z0-9-]{0,250}[a-z0-9])?$");
     private static final int MAX_PROJECTS = 200;
     /** Together less than 30 seconds, after which front-bff stops waiting. */
     private static final long WAIT_FOR_PODS = 20;
@@ -142,6 +151,50 @@ public class MetricsOverview {
         overview.put("projects", request.projects() ? workloads(found) : List.of());
         overview.put("telemetry", telemetry);
         return overview;
+    }
+
+    /** How one project did over time. */
+    public Map<String, Object> history(HistoryRequest request) {
+        long[] range = switch (request.range()) { // seconds, and seconds between two points
+            case "24h" -> new long[]{86_400, 900};
+            case "6h" -> new long[]{21_600, 300};
+            default -> new long[]{3_600, 60};
+        };
+        Map<String, Object> history = new LinkedHashMap<>();
+        history.put("stepSeconds", range[1]);
+        String podNames = podNames(request.workloads(), request.releases());
+        if (podNames.isEmpty()) {
+            history.putAll(Map.of("cpuCores", List.of(), "memoryBytes", List.of(), "networkBytesPerSecond", List.of()));
+            return history;
+        }
+        String pods = join(request.namespaceMatcher(), "pod=~\"" + podNames + "\"");
+        var cpu = store.askRange("sum(rate(container_cpu_usage_seconds_total{" + join(pods, CONTAINERS) + "}[5m]))", range[0], range[1]);
+        var memory = store.askRange("sum(container_memory_working_set_bytes{" + join(pods, CONTAINERS) + "})", range[0], range[1]);
+        var network = store.askRange("sum(rate(container_network_receive_bytes_total{" + pods + "}[5m]))"
+                + " + sum(rate(container_network_transmit_bytes_total{" + pods + "}[5m]))", range[0], range[1]);
+        try {
+            CompletableFuture.allOf(cpu, memory, network).orTimeout(WAIT_FOR_PODS, TimeUnit.SECONDS).join();
+        } catch (CompletionException ex) {
+            throw new UnavailableException(ex.getCause());
+        }
+        history.put("cpuCores", cpu.join());
+        history.put("memoryBytes", memory.join());
+        history.put("networkBytesPerSecond", network.join());
+        return history;
+    }
+
+    /** Also finds pods that are gone by now. The names come from the page, so anything but a Kubernetes name is dropped. */
+    private static String podNames(List<String> workloads, List<String> releases) {
+        List<String> patterns = new ArrayList<>();
+        String names = String.join("|", workloads.stream().filter(name -> K8S_NAME.matcher(name).matches()).toList());
+        if (!names.isEmpty()) {
+            patterns.add("(" + names + ")(-[a-z0-9]{5,10}-[a-z0-9]{5}|-[0-9]+)");
+        }
+        String databases = String.join("|", releases.stream().filter(name -> K8S_NAME.matcher(name).matches()).toList());
+        if (!databases.isEmpty()) {
+            patterns.add("(" + databases + ")-.+");
+        }
+        return String.join("|", patterns);
     }
 
     private static final class Pod {

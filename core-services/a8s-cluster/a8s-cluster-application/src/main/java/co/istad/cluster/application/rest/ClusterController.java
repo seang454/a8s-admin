@@ -841,4 +841,262 @@ public class ClusterController {
         UUID callerUserId = resolveCallerUserId(authentication);
         return callerUserId != null && callerUserId.equals(cluster.getWorkspaceId());
     }
+
+    /**
+     * Only the user's own dedicated (bought) or imported (BYOC) clusters may be explored
+     * in the tenant Kubernetes Resource Explorer. Shared platform quota clusters ("MANAGED")
+     * are strictly excluded for non-admin users.
+     */
+    private boolean canExploreOwnedCluster(ClusterAggregate cluster, Authentication authentication) {
+        if (isAdmin(authentication)) {
+            return true;
+        }
+        if ("MANAGED".equalsIgnoreCase(cluster.getOwnershipType())) {
+            return false;
+        }
+        UUID callerUserId = resolveCallerUserId(authentication);
+        return callerUserId != null && callerUserId.equals(cluster.getWorkspaceId());
+    }
+
+    // ------------------------------------------------------------------
+    // User-Scoped Kubernetes Resource Explorer (Owned & Imported Clusters)
+    // ------------------------------------------------------------------
+
+    @GetMapping("/{id}/health")
+    public ResponseEntity<ClusterHealthAgentService.ClusterHealthResponse> getClusterHealth(
+            @PathVariable UUID id,
+            Authentication authentication
+    ) {
+        return getClusterUseCase.getClusterById(id)
+                .map(cluster -> {
+                    if (!canExploreOwnedCluster(cluster, authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<ClusterHealthAgentService.ClusterHealthResponse>build();
+                    }
+                    if (clusterHealthAgentService == null) {
+                        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).<ClusterHealthAgentService.ClusterHealthResponse>build();
+                    }
+                    return ResponseEntity.ok(clusterHealthAgentService.fetchClusterHealth(cluster.getId()));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @GetMapping("/{id}/k8s/overview")
+    public ResponseEntity<ClusterHealthAgentService.K8sDashboardOverview> getK8sOverview(
+            @PathVariable UUID id,
+            @RequestParam(required = false) String namespace,
+            Authentication authentication
+    ) {
+        return getClusterUseCase.getClusterById(id)
+                .map(cluster -> {
+                    if (!canExploreOwnedCluster(cluster, authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<ClusterHealthAgentService.K8sDashboardOverview>build();
+                    }
+                    if (clusterHealthAgentService == null) {
+                        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).<ClusterHealthAgentService.K8sDashboardOverview>build();
+                    }
+                    return ResponseEntity.ok(clusterHealthAgentService.fetchDashboardOverview(cluster.getId(), namespace));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @GetMapping("/{id}/k8s/resources")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceListResponse> getK8sResources(
+            @PathVariable UUID id,
+            @RequestParam String kind,
+            @RequestParam(required = false) String namespace,
+            Authentication authentication
+    ) {
+        return getClusterUseCase.getClusterById(id)
+                .map(cluster -> {
+                    if (!canExploreOwnedCluster(cluster, authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<ClusterHealthAgentService.K8sResourceListResponse>build();
+                    }
+                    if (clusterHealthAgentService == null) {
+                        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).<ClusterHealthAgentService.K8sResourceListResponse>build();
+                    }
+                    return ResponseEntity.ok(clusterHealthAgentService.fetchResources(cluster.getId(), kind, namespace));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @GetMapping("/{id}/k8s/pods/{namespace}/{podName}/logs")
+    public ResponseEntity<ClusterHealthAgentService.K8sPodLogsResponse> getK8sPodLogs(
+            @PathVariable UUID id,
+            @PathVariable String namespace,
+            @PathVariable String podName,
+            @RequestParam(required = false) String container,
+            @RequestParam(defaultValue = "200") int tailLines,
+            Authentication authentication
+    ) {
+        return getClusterUseCase.getClusterById(id)
+                .map(cluster -> {
+                    if (!canExploreOwnedCluster(cluster, authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<ClusterHealthAgentService.K8sPodLogsResponse>build();
+                    }
+                    if (clusterHealthAgentService == null) {
+                        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).<ClusterHealthAgentService.K8sPodLogsResponse>build();
+                    }
+                    return ResponseEntity.ok(clusterHealthAgentService.fetchPodLogs(cluster.getId(), namespace, podName, container, tailLines));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @DeleteMapping("/{id}/k8s/pods/{namespace}/{podName}")
+    public ResponseEntity<ClusterHealthAgentService.K8sActionResponse> deleteK8sPod(
+            @PathVariable UUID id,
+            @PathVariable String namespace,
+            @PathVariable String podName,
+            Authentication authentication
+    ) {
+        return getClusterUseCase.getClusterById(id)
+                .map(cluster -> {
+                    if (!canExploreOwnedCluster(cluster, authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<ClusterHealthAgentService.K8sActionResponse>build();
+                    }
+                    if (clusterHealthAgentService == null) {
+                        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).<ClusterHealthAgentService.K8sActionResponse>build();
+                    }
+                    return ResponseEntity.ok(clusterHealthAgentService.deletePod(cluster.getId(), namespace, podName));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    private ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> runOwnedResourceOp(
+            UUID id,
+            Authentication authentication,
+            java.util.function.Supplier<ClusterHealthAgentService.K8sResourceResponse> operation
+    ) {
+        var clusterOpt = getClusterUseCase.getClusterById(id);
+        if (clusterOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!canExploreOwnedCluster(clusterOpt.get(), authentication)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(
+                    new ClusterHealthAgentService.K8sResourceResponse(false, 403,
+                            "You can only manage Kubernetes resources on your own bought or imported clusters.", ""));
+        }
+        if (clusterHealthAgentService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(
+                    new ClusterHealthAgentService.K8sResourceResponse(false, 503,
+                            "Cluster health agent service is unavailable.", ""));
+        }
+        ClusterHealthAgentService.K8sResourceResponse result = operation.get();
+        int status = result.success() ? 200 : (result.statusCode() >= 400 && result.statusCode() < 600 ? result.statusCode() : 502);
+        return ResponseEntity.status(status).body(result);
+    }
+
+    @GetMapping("/{id}/k8s/resource")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> getK8sResource(
+            @PathVariable UUID id,
+            @RequestParam String kind,
+            @RequestParam(required = false) String namespace,
+            @RequestParam String name,
+            Authentication authentication
+    ) {
+        return runOwnedResourceOp(id, authentication,
+                () -> clusterHealthAgentService.getResource(id, kind, namespace, name));
+    }
+
+    @PutMapping("/{id}/k8s/resource")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> updateK8sResource(
+            @PathVariable UUID id,
+            @RequestParam String kind,
+            @RequestParam(required = false) String namespace,
+            @RequestParam String name,
+            @RequestBody String body,
+            Authentication authentication
+    ) {
+        return runOwnedResourceOp(id, authentication,
+                () -> clusterHealthAgentService.updateResource(id, kind, namespace, name, body));
+    }
+
+    @DeleteMapping("/{id}/k8s/resource")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> deleteK8sResource(
+            @PathVariable UUID id,
+            @RequestParam String kind,
+            @RequestParam(required = false) String namespace,
+            @RequestParam String name,
+            Authentication authentication
+    ) {
+        return runOwnedResourceOp(id, authentication,
+                () -> clusterHealthAgentService.deleteResource(id, kind, namespace, name));
+    }
+
+    public record K8sScaleRequest(String kind, String namespace, String name, Integer replicas) {}
+
+    @PostMapping("/{id}/k8s/resource/scale")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> scaleK8sResource(
+            @PathVariable UUID id,
+            @RequestBody K8sScaleRequest req,
+            Authentication authentication
+    ) {
+        int replicas = req.replicas() == null ? -1 : req.replicas();
+        return runOwnedResourceOp(id, authentication,
+                () -> clusterHealthAgentService.scaleResource(id, req.kind(), req.namespace(), req.name(), replicas));
+    }
+
+    public record K8sResourceRef(String kind, String namespace, String name, Boolean flag) {}
+
+    @PostMapping("/{id}/k8s/resource/restart")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> restartK8sResource(
+            @PathVariable UUID id,
+            @RequestBody K8sResourceRef req,
+            Authentication authentication
+    ) {
+        return runOwnedResourceOp(id, authentication,
+                () -> clusterHealthAgentService.restartResource(id, req.kind(), req.namespace(), req.name()));
+    }
+
+    @PostMapping("/{id}/k8s/resource/trigger")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> triggerK8sCronJob(
+            @PathVariable UUID id,
+            @RequestBody K8sResourceRef req,
+            Authentication authentication
+    ) {
+        return runOwnedResourceOp(id, authentication,
+                () -> clusterHealthAgentService.triggerCronJob(id, req.namespace(), req.name()));
+    }
+
+    @PostMapping("/{id}/k8s/resource/suspend")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> suspendK8sCronJob(
+            @PathVariable UUID id,
+            @RequestBody K8sResourceRef req,
+            Authentication authentication
+    ) {
+        boolean suspend = req.flag() == null || req.flag();
+        return runOwnedResourceOp(id, authentication,
+                () -> clusterHealthAgentService.setCronJobSuspend(id, req.namespace(), req.name(), suspend));
+    }
+
+    @PostMapping("/{id}/k8s/resource/cordon")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceResponse> cordonK8sNode(
+            @PathVariable UUID id,
+            @RequestBody K8sResourceRef req,
+            Authentication authentication
+    ) {
+        boolean unschedulable = req.flag() == null || req.flag();
+        return runOwnedResourceOp(id, authentication,
+                () -> clusterHealthAgentService.setNodeUnschedulable(id, req.name(), unschedulable));
+    }
+
+    @GetMapping("/{id}/k8s/workloads/{kind}/{namespace}/{name}/pods")
+    public ResponseEntity<ClusterHealthAgentService.K8sResourceListResponse> getK8sWorkloadPods(
+            @PathVariable UUID id,
+            @PathVariable String kind,
+            @PathVariable String namespace,
+            @PathVariable String name,
+            Authentication authentication
+    ) {
+        return getClusterUseCase.getClusterById(id)
+                .map(cluster -> {
+                    if (!canExploreOwnedCluster(cluster, authentication)) {
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN).<ClusterHealthAgentService.K8sResourceListResponse>build();
+                    }
+                    if (clusterHealthAgentService == null) {
+                        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).<ClusterHealthAgentService.K8sResourceListResponse>build();
+                    }
+                    return ResponseEntity.ok(clusterHealthAgentService.fetchWorkloadPods(cluster.getId(), kind, namespace, name));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
 }

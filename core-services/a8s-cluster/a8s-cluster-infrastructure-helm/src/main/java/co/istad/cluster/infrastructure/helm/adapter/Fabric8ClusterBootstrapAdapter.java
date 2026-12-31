@@ -852,7 +852,31 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .build();
             client.apps().daemonSets().inNamespace("a8s-system").resource(traefikDs).serverSideApply();
 
-            log.info("Successfully provisioned Traefik Ingress Controller into 'a8s-system'");
+            // Also expose Traefik via a LoadBalancer Service so managed K8s clusters (KCloud/EKS/GKE/AKS)
+            // auto-provision a public IP for 80/443, while self-managed VMs continue using hostPort 80/443.
+            Service traefikSvc = new ServiceBuilder()
+                    .withNewMetadata()
+                    .withName("traefik-ingress")
+                    .withNamespace("a8s-system")
+                    .withLabels(labels)
+                    .endMetadata()
+                    .withNewSpec()
+                    .withType("LoadBalancer")
+                    .withSelector(Map.of("app.kubernetes.io/name", "traefik-ingress"))
+                    .addNewPort().withName("web").withPort(80).withTargetPort(new IntOrString(80)).withProtocol("TCP").endPort()
+                    .addNewPort().withName("websecure").withPort(443).withTargetPort(new IntOrString(443)).withProtocol("TCP").endPort()
+                    .addNewPort().withName("pgsql").withPort(5432).withTargetPort(new IntOrString(5432)).withProtocol("TCP").endPort()
+                    .addNewPort().withName("mysql").withPort(3306).withTargetPort(new IntOrString(3306)).withProtocol("TCP").endPort()
+                    .addNewPort().withName("mongodb").withPort(27017).withTargetPort(new IntOrString(27017)).withProtocol("TCP").endPort()
+                    .addNewPort().withName("redis").withPort(6379).withTargetPort(new IntOrString(6379)).withProtocol("TCP").endPort()
+                    .addNewPort().withName("cassandra").withPort(9042).withTargetPort(new IntOrString(9042)).withProtocol("TCP").endPort()
+                    .addNewPort().withName("oracle").withPort(1521).withTargetPort(new IntOrString(1521)).withProtocol("TCP").endPort()
+                    .addNewPort().withName("mssql").withPort(1433).withTargetPort(new IntOrString(1433)).withProtocol("TCP").endPort()
+                    .endSpec()
+                    .build();
+            client.services().inNamespace("a8s-system").resource(traefikSvc).serverSideApply();
+
+            log.info("Successfully provisioned Traefik Ingress Controller (DaemonSet + LoadBalancer Service) into 'a8s-system'");
         } catch (Exception ex) {
             log.warn("Failed provisioning Traefik Ingress Controller: {}", ex.getMessage());
         }
@@ -3516,7 +3540,7 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
 
         String version = (argoCdProperties.getVersion() != null && !argoCdProperties.getVersion().isBlank())
                 ? argoCdProperties.getVersion().trim()
-                : "v2.12.6";
+                : "v3.6.7";
         String manifestUrl = String.format(argoCdProperties.getManifestUrlTemplate(), version);
         log.info("Installing Argo CD {} into namespace 'argocd' on cluster '{}' from {} (Kubespray argocd_enabled: true parity)...",
                 version, cluster.getName(), manifestUrl);
@@ -4013,6 +4037,19 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                     .build();
             spokeClient.configMaps().inNamespace("argocd").resource(argocdCm).forceConflicts().serverSideApply();
             log.info("Ensured 'argocd/argocd-cm' has kustomize.buildOptions=--enable-helm --load-restrictor LoadRestrictionsNone on spoke '{}'.", agentIdentity);
+
+            // Disable server-side diff so .status.* schema differences across Kubernetes versions never crash Argo CD comparison
+            ConfigMap argocdCmdParamsCm = new ConfigMapBuilder()
+                    .withNewMetadata()
+                    .withName("argocd-cmd-params-cm")
+                    .withNamespace("argocd")
+                    .addToLabels("app.kubernetes.io/name", "argocd-cmd-params-cm")
+                    .addToLabels("app.kubernetes.io/part-of", "argocd")
+                    .endMetadata()
+                    .addToData("controller.diff.server.side", "false")
+                    .build();
+            spokeClient.configMaps().inNamespace("argocd").resource(argocdCmdParamsCm).forceConflicts().serverSideApply();
+            log.info("Ensured 'argocd/argocd-cmd-params-cm' has controller.diff.server.side=false on spoke '{}'.", agentIdentity);
 
             syncRegistryPullSecretToSpoke(spokeClient, agentIdentity);
 

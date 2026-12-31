@@ -41,9 +41,9 @@ spring:
 
 # S3 / MinIO Object Storage Configuration
 minio:
-  endpoint: ${MINIO_ENDPOINT:http://localhost:9000}
+  endpoint: ${MINIO_ENDPOINT:minio-production.seang.shop}
   access-key: minioadmin
-  secret-key: minioadmin
+  secret-key: e8436a92aebe6e70a31096f5e0f26a8a
   bucket-name: a8s-database-backups
 
 eureka:

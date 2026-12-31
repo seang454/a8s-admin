@@ -10,7 +10,7 @@ import org.springframework.context.annotation.Configuration;
 public class ArgoCdProperties {
     private boolean enabled = true;
     private boolean bootstrapEnabled = true;
-    private String version = "v2.12.6";
+    private String version = "v3.6.7";
     private String manifestUrlTemplate = "https://raw.githubusercontent.com/argoproj/argo-cd/%s/manifests/install.yaml";
     private String serverUrl = "https://argocd-production.seang.shop";
     private String token;

@@ -30,6 +30,8 @@ class MetricsOverviewTest {
     private final List<String> logins = new CopyOnWriteArrayList<>();
     private volatile long delay;
     private volatile String broken = "nothing";
+    private volatile String warnings = "";
+    private volatile int warnTimes = Integer.MAX_VALUE;
     private HttpServer server;
     private MetricsOverview overview;
 
@@ -47,7 +49,9 @@ class MetricsOverviewTest {
                 Thread.currentThread().interrupt();
             }
             String series = answers.entrySet().stream().filter(e -> query.contains(e.getKey())).map(Map.Entry::getValue).findFirst().orElse("");
-            byte[] body = ("{\"data\":{\"result\":[" + series + "]}}").getBytes(StandardCharsets.UTF_8);
+            boolean incomplete = !warnings.isEmpty() && warnTimes-- > 0;
+            byte[] body = ("{\"data\":{\"result\":[" + (incomplete ? "" : series) + "]}" + (incomplete ? ",\"warnings\":[\"" + warnings + "\"]" : "") + "}")
+                    .getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(query.contains(broken) ? 500 : 200, body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
@@ -134,9 +138,31 @@ class MetricsOverviewTest {
 
     @Test
     void asksEverythingAtTheSameTime() {
-        delay = 400;
-        assertTimeout(Duration.ofSeconds(3), () -> load(""));
+        delay = 300;
+        assertTimeout(Duration.ofSeconds(3), () -> load("")); // one after another would take over 5 seconds
         assertTrue(asked.size() >= 15);
+    }
+
+    @Test
+    void sharesOneAnswerBetweenPagesThatAskTheSame() {
+        load("");
+        int first = asked.size();
+        load("");
+        assertEquals(first, asked.size());
+    }
+
+    @Test
+    void doesNotTakeAnIncompleteAnswerForAnEmptyOne() {
+        warnings = "receive series: deadline exceeded";
+        assertThrows(MetricsOverview.UnavailableException.class, () -> load(""));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void asksAgainWhenASourceWasAwayForAMoment() {
+        warnings = "receive series: deadline exceeded";
+        warnTimes = 3;
+        assertEquals(3L, ((Map<String, Object>) load("").get("namespaceMetrics")).get("totalPods"));
     }
 
     @Test
@@ -150,6 +176,28 @@ class MetricsOverviewTest {
     void missingExtrasDoNotHideTheRest() {
         broken = "histogram_quantile";
         assertEquals(3L, ((Map<String, Object>) load("").get("namespaceMetrics")).get("totalPods"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void historyOnlyAsksAboutThePodsOfTheProject() {
+        Map<String, Object> history = overview.history(new MetricsOverview.HistoryRequest(
+                NS, List.of("shop-api", "shop-db", "x\"} or up{a=\"", "Bad Name"), List.of("shop-pg"), "6h"));
+
+        assertEquals(300L, history.get("stepSeconds"));
+        assertEquals(3, asked.size());
+        for (String query : asked) {
+            assertTrue(query.contains(NS + ",pod=~\"(shop-api|shop-db)(-[a-z0-9]{5,10}-[a-z0-9]{5}|-[0-9]+)|(shop-pg)-.+\""), query);
+            assertTrue(query.contains("&step=300"), query);
+        }
+    }
+
+    @Test
+    void historyOfAnUnknownProjectIsEmptyInsteadOfEverything() {
+        Map<String, Object> history = overview.history(new MetricsOverview.HistoryRequest(NS, List.of(""), List.of(), "1h"));
+
+        assertEquals(List.of(), history.get("cpuCores"));
+        assertTrue(asked.isEmpty());
     }
 
     @Test
