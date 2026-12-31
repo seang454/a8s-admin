@@ -1587,6 +1587,14 @@ public class Fabric8ClusterBootstrapAdapter implements ClusterBootstrapPort {
                             kind: OperatorConfig
                             metadata:
                               name: operator-config
+                            health:
+                              healthProbeBindAddress: :8081
+                            metrics:
+                              bindAddress: :8080
+                            webhook:
+                              port: 9443
+                            leaderElection:
+                              leaderElect: false
                             imageConfigFile: /configs/image_config.yaml
                             """)
                     .addToData("image_config.yaml", """

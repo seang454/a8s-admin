@@ -89,8 +89,12 @@ public class DatabasePodService {
         if (found == null) {
             return new Disks(false, List.of());
         }
-        if (!found.isEmpty() && engine != null) {
-            leaveWith(found.getFirst(), clusterId, namespace, release + "-" + engine.toLowerCase(Locale.ROOT));
+        String database = engine == null ? null : release + "-" + engine.toLowerCase(Locale.ROOT);
+        if ("CASSANDRA".equalsIgnoreCase(engine)) {
+            cleanupCassandraResources(clusterId, namespace, database);
+        }
+        if (!found.isEmpty() && database != null) {
+            leaveWith(found.getFirst(), clusterId, namespace, database);
         }
         boolean all = true;
         for (String name : namesOf(found)) {
@@ -98,6 +102,55 @@ public class DatabasePodService {
             all &= status >= 200 && status < 300 || status == 404;
         }
         return new Disks(all, namesOf(found));
+    }
+
+    /**
+     * K8ssandra leaves CassandraDatacenter, its StatefulSet/pods, and TLS secrets behind when K8ssandraCluster is
+     * deleted, which otherwise keeps the PVCs stuck in Terminating forever.
+     */
+    private void cleanupCassandraResources(UUID clusterId, String namespace, String database) {
+        String dcBase = "/apis/cassandra.datastax.com/v1beta1/namespaces/" + namespace + "/cassandradatacenters";
+        JsonNode dcs = get(clusterId, dcBase);
+        if (dcs != null) {
+            for (JsonNode dc : dcs.path("items")) {
+                String dcName = dc.path("metadata").path("name").asText();
+                String clusterName = dc.path("spec").path("clusterName").asText();
+                String k8ssLabel = dc.path("metadata").path("labels").path("k8ssandra.io/cluster-name").asText();
+                if (!dcName.isEmpty() && (database.equals(clusterName) || database.equals(k8ssLabel))) {
+                    agents.sendApiRequest(clusterId, "DELETE", dcBase + "/" + dcName, null, "application/json");
+                }
+            }
+        }
+
+        String stsBase = "/apis/apps/v1/namespaces/" + namespace + "/statefulsets";
+        JsonNode stsList = get(clusterId, stsBase);
+        if (stsList != null) {
+            for (JsonNode sts : stsList.path("items")) {
+                String stsName = sts.path("metadata").path("name").asText();
+                JsonNode labels = sts.path("metadata").path("labels");
+                if (!stsName.isEmpty() && (database.equals(labels.path("cassandra.datastax.com/cluster").asText())
+                        || database.equals(labels.path("app.kubernetes.io/instance").asText()))) {
+                    agents.sendApiRequest(clusterId, "DELETE", stsBase + "/" + stsName, null, "application/json");
+                }
+            }
+        }
+
+        for (String secretName : List.of(
+                database + "-public-tls",
+                database + "-credentials",
+                "cassandra-server-keystore-secret",
+                "cassandra-client-trust-secret"
+        )) {
+            String path = "/api/v1/namespaces/" + namespace + "/secrets/" + secretName;
+            if (get(clusterId, path) != null) {
+                agents.sendApiRequest(clusterId, "DELETE", path, null, "application/json");
+            }
+        }
+
+        String caPath = "/api/v1/namespaces/" + namespace + "/configmaps/" + database + "-client-ca";
+        if (get(clusterId, caPath) != null) {
+            agents.sendApiRequest(clusterId, "DELETE", caPath, null, "application/json");
+        }
     }
 
     /**

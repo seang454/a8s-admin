@@ -159,6 +159,29 @@ class DatabasePodAccessTest {
     }
 
     @Test
+    void deletesOrphanedCassandraDatacenterStatefulSetAndSecrets() {
+        answer("/api/v1/namespaces/ws-anna/persistentvolumeclaims", new AgentProxyPort.K8sApiResponse(200,
+                "{\"items\":[" + disk("server-data-shop-0", "cassandra.datastax.com/cluster", "shop-cassandra") + "]}"));
+        answer("/apis/cassandra.datastax.com/v1beta1/namespaces/ws-anna/cassandradatacenters", new AgentProxyPort.K8sApiResponse(200,
+                "{\"items\":[{\"metadata\":{\"name\":\"dc1\",\"labels\":{\"k8ssandra.io/cluster-name\":\"shop-cassandra\"}},\"spec\":{\"clusterName\":\"shop-cassandra\"}}]}"));
+        answer("/apis/apps/v1/namespaces/ws-anna/statefulsets", new AgentProxyPort.K8sApiResponse(200,
+                "{\"items\":[{\"metadata\":{\"name\":\"shop-cassandra-dc1-default-sts\",\"labels\":{\"cassandra.datastax.com/cluster\":\"shop-cassandra\"}}}]}"));
+        answer("/api/v1/namespaces/ws-anna/secrets/shop-cassandra-public-tls", new AgentProxyPort.K8sApiResponse(200, "{\"metadata\":{}}"));
+        answer("/api/v1/namespaces/ws-anna/secrets/cassandra-server-keystore-secret", new AgentProxyPort.K8sApiResponse(200, "{\"metadata\":{}}"));
+        when(agent.sendApiRequest(any(), eq("DELETE"), any(), any(), any())).thenReturn(new AgentProxyPort.K8sApiResponse(200, "{}"));
+
+        var response = controller.deleteDisks(new DatabasePodController.DisksRequest(shared, "ws-anna", "shop", "CASSANDRA"), anna);
+        assertThat(response.getBody().reachable()).isTrue();
+        assertThat(response.getBody().names()).containsExactly("server-data-shop-0");
+
+        verify(agent).sendApiRequest(eq(shared), eq("DELETE"), eq("/apis/cassandra.datastax.com/v1beta1/namespaces/ws-anna/cassandradatacenters/dc1"), any(), any());
+        verify(agent).sendApiRequest(eq(shared), eq("DELETE"), eq("/apis/apps/v1/namespaces/ws-anna/statefulsets/shop-cassandra-dc1-default-sts"), any(), any());
+        verify(agent).sendApiRequest(eq(shared), eq("DELETE"), eq("/api/v1/namespaces/ws-anna/secrets/shop-cassandra-public-tls"), any(), any());
+        verify(agent).sendApiRequest(eq(shared), eq("DELETE"), eq("/api/v1/namespaces/ws-anna/secrets/cassandra-server-keystore-secret"), any(), any());
+        verify(agent).sendApiRequest(eq(shared), eq("DELETE"), eq("/api/v1/namespaces/ws-anna/persistentvolumeclaims/server-data-shop-0"), any(), any());
+    }
+
+    @Test
     void aPermitIsGoodForOneDatabaseOnly() {
         DatabaseAccess access = new DatabaseAccess(clusters, workspaces);
         DatabaseBackupJobController backups = new DatabaseBackupJobController(access, mock(DatabaseJobService.class));
